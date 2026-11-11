@@ -40,6 +40,9 @@ env/
 *.swp
 *.swo
 
+# Local AI assistant data
+.claude/
+
 # Environment files
 .env
 .env.local
