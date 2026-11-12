@@ -3,6 +3,8 @@ CaseSync Database Module
 Handles SQLAlchemy engine, session management, and database dependencies.
 """
 
+import logging
+
 from sqlalchemy import create_engine
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session
@@ -10,8 +12,10 @@ from typing import Generator
 
 from core.config import settings
 
+logger = logging.getLogger(__name__)
 
-# Create SQLAlchemy engine 
+
+# Create SQLAlchemy engine
 # Different settings for SQLite vs PostgreSQL
 if settings.DATABASE_URL.startswith("sqlite"):
     # SQLite settings
@@ -19,6 +23,7 @@ if settings.DATABASE_URL.startswith("sqlite"):
         settings.DATABASE_URL,
         pool_pre_ping=True,
         echo=settings.DEBUG,  # Log SQL queries in debug mode
+        hide_parameters=True,  # Never log bound values (transcripts, names)
         connect_args={"check_same_thread": False}  # Required for SQLite
     )
 else:
@@ -28,7 +33,8 @@ else:
         pool_pre_ping=True,
         pool_size=10,
         max_overflow=20,
-        echo=settings.DEBUG  # Log SQL queries in debug mode
+        echo=settings.DEBUG,  # Log SQL queries in debug mode
+        hide_parameters=True  # Never log bound values (transcripts, names)
     )
 
 # SessionLocal class for creating database sessions
@@ -48,12 +54,12 @@ def get_db() -> Generator[Session, None, None]:
     """
     FastAPI dependency that provides a database session.
     Ensures proper cleanup after request completion.
-    
+
     Usage in routes:
         @app.get("/items")
         def get_items(db: Session = Depends(get_db)):
             ...
-    
+
     Yields:
         Session: SQLAlchemy database session
     """
@@ -71,10 +77,10 @@ def init_db() -> None:
     """
     # Import all models to ensure they are registered with Base
     from models import models  # noqa: F401
-    
+
     # Create all tables
     Base.metadata.create_all(bind=engine)
-    print("Database tables created successfully.")
+    logger.info("Database tables created successfully.")
 
 
 def drop_db() -> None:
@@ -83,4 +89,4 @@ def drop_db() -> None:
     Use with caution - only for development/testing.
     """
     Base.metadata.drop_all(bind=engine)
-    print("Database tables dropped.")
+    logger.warning("Database tables dropped.")

@@ -3,6 +3,7 @@ NER (Named Entity Recognition) Routes
 Handles entity extraction from transcripts using multilingual BERT.
 """
 
+import logging
 from uuid import UUID
 from fastapi import APIRouter, HTTPException, Depends
 from sqlalchemy.orm import Session
@@ -13,6 +14,9 @@ from schemas.schemas import (
     EntityResponse, EntityUpdate, NERExtractionRequest, NERExtractionResponse
 )
 from services.ner_service import ner_service
+from core.errors import internal_error
+
+logger = logging.getLogger(__name__)
 
 
 router = APIRouter()
@@ -26,17 +30,17 @@ async def extract_entities(
 ):
     """
     Extract named entities from case transcript.
-    
+
     Uses multilingual BERT to extract:
     - Person names
     - Locations
     - Dates
     - Incident description
-    
+
     Args:
         case_id: UUID of the case
         request: Optional request with custom text to process
-        
+
     Returns:
         Extracted entities stored in database
     """
@@ -44,12 +48,12 @@ async def extract_entities(
         case_uuid = UUID(case_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid case ID format")
-    
+
     # Get case
     case = db.query(Case).filter(Case.id == case_uuid).first()
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
-    
+
     # Get transcript text
     if request and request.text:
         # Use provided text
@@ -60,7 +64,7 @@ async def extract_entities(
         if not transcript:
             raise HTTPException(status_code=404, detail="Transcript not found for this case")
         text_to_process = transcript.text
-    
+
     # Extract entities using NER service
     try:
         extracted = await ner_service.extract_entities(
@@ -68,14 +72,11 @@ async def extract_entities(
             language=case.language.value
         )
     except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Entity extraction failed: {str(e)}"
-        )
-    
+        raise internal_error(logger, "Entity extraction", e)
+
     # Check if entities already exist for this case
     existing_entity = db.query(Entity).filter(Entity.case_id == case_uuid).first()
-    
+
     if existing_entity:
         # Update existing entity record
         existing_entity.person_names = extracted['person_names']
@@ -83,7 +84,7 @@ async def extract_entities(
         existing_entity.dates = extracted['dates']
         existing_entity.incident = extracted['incident']
         existing_entity.raw_entities = extracted.get('raw_entities', [])
-        
+
         db.commit()
         db.refresh(existing_entity)
         entity = existing_entity
@@ -101,7 +102,7 @@ async def extract_entities(
         db.commit()
         db.refresh(new_entity)
         entity = new_entity
-    
+
     return NERExtractionResponse(
         success=True,
         case_id=case_uuid,
@@ -116,10 +117,10 @@ async def get_entities(
 ):
     """
     Get extracted entities for a case.
-    
+
     Args:
         case_id: UUID of the case
-        
+
     Returns:
         Stored entities for the case
     """
@@ -127,16 +128,16 @@ async def get_entities(
         case_uuid = UUID(case_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid case ID format")
-    
+
     # Query entities
     entity = db.query(Entity).filter(Entity.case_id == case_uuid).first()
-    
+
     if not entity:
         raise HTTPException(
             status_code=404,
             detail="Entities not found. Please run entity extraction first."
         )
-    
+
     return entity
 
 
@@ -149,11 +150,11 @@ async def update_entities(
     """
     Update/correct extracted entities.
     Allows officers to fix NER mistakes.
-    
+
     Args:
         case_id: UUID of the case
         entity_update: Updated entity values
-        
+
     Returns:
         Updated entity record
     """
@@ -161,32 +162,32 @@ async def update_entities(
         case_uuid = UUID(case_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid case ID format")
-    
+
     # Query entities
     entity = db.query(Entity).filter(Entity.case_id == case_uuid).first()
-    
+
     if not entity:
         raise HTTPException(
             status_code=404,
             detail="Entities not found. Please run entity extraction first."
         )
-    
+
     # Update only provided fields
     if entity_update.person_names is not None:
         entity.person_names = entity_update.person_names
-    
+
     if entity_update.locations is not None:
         entity.locations = entity_update.locations
-    
+
     if entity_update.dates is not None:
         entity.dates = entity_update.dates
-    
+
     if entity_update.incident is not None:
         entity.incident = entity_update.incident
-    
+
     db.commit()
     db.refresh(entity)
-    
+
     return entity
 
 
@@ -198,7 +199,7 @@ async def delete_entities(
     """
     Delete extracted entities for a case.
     Allows re-extraction with different settings.
-    
+
     Args:
         case_id: UUID of the case
     """
@@ -206,14 +207,14 @@ async def delete_entities(
         case_uuid = UUID(case_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid case ID format")
-    
+
     # Query and delete entities
     entity = db.query(Entity).filter(Entity.case_id == case_uuid).first()
-    
+
     if not entity:
         raise HTTPException(status_code=404, detail="Entities not found")
-    
+
     db.delete(entity)
     db.commit()
-    
+
     return {"success": True, "message": "Entities deleted successfully"}

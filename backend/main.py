@@ -12,13 +12,22 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
+import logging
 import time
 
 from core.config import settings
+from core.errors import INTERNAL_ERROR_MESSAGE, describe_error_location
 from database import init_db
 
 # Import routers
 from routes import upload, ner, fir, review, pdf
+from services.whisper_service import whisper_service
+
+logging.basicConfig(
+    level=logging.DEBUG if settings.DEBUG else logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
+logger = logging.getLogger("casesync")
 
 
 @asynccontextmanager
@@ -28,14 +37,25 @@ async def lifespan(app: FastAPI):
     Handles startup and shutdown events.
     """
     # Startup: Initialize database
-    print(f"Starting {settings.APP_NAME} v{settings.APP_VERSION}")
-    init_db()
-    print("Application startup complete.")
-    
+    logger.info("Starting %s v%s", settings.APP_NAME, settings.APP_VERSION)
+    try:
+        init_db()
+    except Exception as exc:
+        # A database error message can contain the connection URL, host or
+        # user. Log only type and location, and stop startup with a clean
+        # error ("from None" keeps the original message out of the server's
+        # startup traceback).
+        logger.error(
+            "Database initialisation failed: %s at %s",
+            type(exc).__name__, describe_error_location(exc)
+        )
+        raise RuntimeError("Database initialisation failed; see the application log.") from None
+    logger.info("Application startup complete.")
+
     yield  # Application runs here
-    
+
     # Shutdown: Cleanup resources
-    print("Application shutting down...")
+    logger.info("Application shutting down...")
 
 
 # Initialize FastAPI application
@@ -43,10 +63,10 @@ app = FastAPI(
     title=settings.APP_NAME,
     description="""
     ## CaseSync - AI-Powered FIR Generation System
-    
+
     A production-ready application for Indian law enforcement that automates
     First Information Report (FIR) generation from audio recordings.
-    
+
     ### Features:
     - **Multilingual Support**: Hindi and English audio processing
     - **Speech-to-Text**: Whisper-based audio transcription
@@ -54,7 +74,7 @@ app = FastAPI(
     - **Template-Based FIR**: Deterministic FIR generation (no hallucination)
     - **Officer Review**: Edit, review, and approve workflow
     - **PDF Export**: Professional FIR document generation
-    
+
     ### Supported Languages:
     - English (en)
     - Hindi (hi)
@@ -75,34 +95,58 @@ app.add_middleware(
 )
 
 
-# Request timing middleware
+def _safe_error_response(request: Request, exc: Exception) -> JSONResponse:
+    """
+    Log an unhandled error and build the generic 500 response.
+
+    Exception messages can carry complaint data, SQL values or secrets, so
+    they are never logged and never returned to the client - in any mode,
+    including DEBUG. What is logged is diagnostic but value-free: the
+    exception type, the route, and where in the code it was raised
+    (file:line in function). Only the URL path is logged, never the query.
+    """
+    logger.error(
+        "Unhandled %s on %s %s at %s",
+        type(exc).__name__, request.method, request.url.path, describe_error_location(exc)
+    )
+    return JSONResponse(
+        status_code=500,
+        content={
+            "success": False,
+            "message": INTERNAL_ERROR_MESSAGE,
+            "detail": None
+        }
+    )
+
+
+# Request timing + unhandled error middleware
 @app.middleware("http")
 async def add_process_time_header(request: Request, call_next):
-    """Add processing time to response headers for monitoring."""
+    """
+    Add processing time to response headers for monitoring.
+
+    Unhandled errors are converted to the generic response here, so they do
+    not propagate to the ASGI server, which would otherwise log the full
+    traceback including the exception message.
+    """
     start_time = time.time()
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        response = _safe_error_response(request, exc)
     process_time = time.time() - start_time
     response.headers["X-Process-Time"] = str(process_time)
     return response
 
 
-# Global exception handler
+# Global exception handler (fallback for errors raised outside the middleware)
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     """
     Global exception handler for unhandled errors.
-    Logs the error and returns a generic error response.
+    Logs the error safely and returns a generic error response.
     """
-    # In production, log to monitoring service
-    print(f"Unhandled error: {exc}")
-    return JSONResponse(
-        status_code=500,
-        content={
-            "success": False,
-            "message": "An internal server error occurred.",
-            "detail": str(exc) if settings.DEBUG else None
-        }
-    )
+    return _safe_error_response(request, exc)
 
 
 # Include API routers with prefixes
@@ -148,7 +192,8 @@ async def health_check():
         "status": "healthy",
         "app_name": settings.APP_NAME,
         "version": settings.APP_VERSION,
-        "speech_service": "deepgram_api"
+        "speech_service": "deepgram_api",
+        "speech_service_configured": whisper_service.is_configured()
     }
 
 

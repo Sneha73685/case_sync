@@ -41,7 +41,7 @@ class CaseCreate(CaseBase):
 class CaseResponse(CaseBase):
     """Schema for case response with all fields."""
     model_config = ConfigDict(from_attributes=True)
-    
+
     id: UUID
     status: CaseStatusEnum
     created_at: datetime
@@ -71,7 +71,7 @@ class TranscriptCreate(TranscriptBase):
 class TranscriptResponse(TranscriptBase):
     """Schema for transcript response."""
     model_config = ConfigDict(from_attributes=True)
-    
+
     id: UUID
     case_id: UUID
     audio_filename: Optional[str] = None
@@ -103,7 +103,7 @@ class EntityCreate(EntityBase):
 class EntityResponse(EntityBase):
     """Schema for entity response."""
     model_config = ConfigDict(from_attributes=True)
-    
+
     id: UUID
     case_id: UUID
     raw_entities: Optional[Any] = None
@@ -134,7 +134,7 @@ class FIRDraftCreate(FIRDraftBase):
 class FIRDraftResponse(FIRDraftBase):
     """Schema for FIR draft response."""
     model_config = ConfigDict(from_attributes=True)
-    
+
     id: UUID
     case_id: UUID
     status: CaseStatusEnum
@@ -149,6 +149,14 @@ class FIRDraftUpdate(BaseModel):
     """Schema for updating FIR draft content."""
     content: str = Field(..., min_length=1)
     officer_notes: Optional[str] = None
+
+
+class FIREditRequest(BaseModel):
+    """Request body for direct FIR edits (never sent in the URL)."""
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(..., min_length=1, description="New FIR content")
+    officer_notes: Optional[str] = Field(None, description="Optional notes about the edit")
 
 
 # ============== Audio Upload Schemas ==============
@@ -184,7 +192,7 @@ class FIRGenerateRequest(BaseModel):
     # Optional overrides for entity data
     complainant_name: Optional[str] = None
     complainant_address: Optional[str] = None
-    police_station: Optional[str] = Field(default="Central Police Station")
+    police_station: Optional[str] = None
 
 
 class FIRGenerateResponse(BaseModel):

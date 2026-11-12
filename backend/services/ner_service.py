@@ -13,6 +13,7 @@ Real Implementation:
 - Custom incident extraction logic
 """
 
+import logging
 import re
 import json
 from typing import Dict, Any, List, Optional
@@ -20,14 +21,16 @@ from datetime import datetime
 
 from core.config import settings
 
+logger = logging.getLogger(__name__)
+
 
 def convert_numpy_types(obj):
     """
     Recursively convert numpy types to Python native types for JSON serialization.
-    
+
     Args:
         obj: Object that may contain numpy types
-        
+
     Returns:
         Object with numpy types converted to Python types
     """
@@ -43,35 +46,56 @@ def convert_numpy_types(obj):
         return obj
 
 
+# Model entities scoring below this are kept in raw_entities for traceability
+# but are not promoted into the person/location/date lists.
+NER_MIN_CONFIDENCE = 0.6
+
+
+def _unique(items: List[str]) -> List[str]:
+    """Remove duplicates while preserving first-seen (source) order."""
+    return list(dict.fromkeys(items))
+
+
 class NERService:
     """
-    Named Entity Recognition service using multilingual BERT.
-    Extracts person names, locations, dates, and incident descriptions.
+    Named Entity Recognition service.
+    Extracts person names, locations, dates, and the incident statement.
+
+    Correctness rules:
+    - Every extracted value is a span of the input text. Nothing is filled in
+      when the text does not contain it; empty lists stay empty.
+    - Each value is recorded in raw_entities with its character offsets in the
+      input text, its source ('model' or 'regex') and, for the model, its
+      confidence score, so it can be traced back to the transcript.
+    - Low-confidence model output is recorded but not promoted.
     """
-    
+
     def __init__(self):
-        """Initialize NER service."""
+        """
+        Initialize NER service.
+        The model is NOT loaded here: it is loaded lazily on first extraction
+        so that importing/starting the application needs no model download.
+        """
         self.model = None
         self.tokenizer = None
         self.ner_pipeline = None
+        self._model_load_attempted = False
         self.model_name = settings.NER_MODEL
         self.use_mock = False  # Always use real NER processing
-        
-        self._load_model()
-    
+
     def _load_model(self):
         """
-        Load the multilingual BERT NER model.
-        
-        Real implementation requires:
-        - pip install transformers torch
-        - Model: bert-base-multilingual-cased or xlm-roberta-base
+        Load the BERT NER model (called lazily, once).
+
+        Requires: pip install transformers torch
+        If loading fails, extraction falls back to regex patterns only.
         """
+        self._model_load_attempted = True
         try:
-            from transformers import pipeline, AutoTokenizer, AutoModelForTokenClassification
-            
-            print(f"Loading NER model: {self.model_name}")
-            
+            from transformers import pipeline
+
+            logger.info("Loading NER model")
+
             # Use a pre-trained NER model
             # For production, fine-tune on Indian legal documents
             self.ner_pipeline = pipeline(
@@ -80,56 +104,74 @@ class NERService:
                 tokenizer="dslim/bert-base-NER",
                 aggregation_strategy="simple"
             )
-            
-            print("NER model loaded successfully.")
+
+            logger.info("NER model loaded successfully.")
         except ImportError:
-            print("Transformers not installed. Will use basic entity extraction for real text.")
+            logger.warning("Transformers not installed. Using regex entity extraction only.")
             self.ner_pipeline = None
         except Exception as e:
-            print(f"Error loading NER model: {e}. Will use basic entity extraction.")
+            logger.warning("NER model could not be loaded (%s). Using regex entity extraction only.", type(e).__name__)
             self.ner_pipeline = None
-    
+
+    def _get_pipeline(self):
+        """Return the NER pipeline, loading it on first use (may be None)."""
+        if self.ner_pipeline is None and not self._model_load_attempted:
+            self._load_model()
+        return self.ner_pipeline
+
     async def extract_entities(self, text: str, language: str = 'en') -> Dict[str, Any]:
         """
         Extract named entities from text.
-        
+
         Args:
             text: Input text (transcript)
             language: Language code ('hi' or 'en')
-            
+
         Returns:
             Dict containing:
             - person_names: List of person names
             - locations: List of locations
             - dates: List of dates
-            - incident: Incident summary
-            - raw_entities: Raw NER output
+            - incident: Incident statement (verbatim input text)
+            - raw_entities: Per-entity provenance (offsets, source, score)
         """
         return await self._real_extract(text, language)
-    
+
     def _mock_extract(self, text: str, language: str) -> Dict[str, Any]:
         """
-        Mock entity extraction using regex patterns.
-        Provides realistic output for development.
+        Regex-based entity extraction (no model required).
         """
-        entities = {
-            'person_names': [],
-            'locations': [],
-            'dates': [],
-            'incident': '',
-            'raw_entities': []
-        }
-        
         if language == 'hi':
             entities = self._extract_hindi_entities(text)
         else:
             entities = self._extract_english_entities(text)
-        
-        # Extract incident summary
+
         entities['incident'] = self._extract_incident_summary(text, language)
-        
+
         return entities
-    
+
+    def _collect(self, entities: Dict[str, Any], key: str, group: str,
+                 patterns: List[str], text: str) -> None:
+        """
+        Run regex patterns over text and record every match as a span of the
+        source text, with its character offsets, in entities.
+        """
+        for pattern in patterns:
+            for match in re.finditer(pattern, text):
+                index = 1 if match.re.groups else 0
+                value = match.group(index)
+                if not value or len(value.strip()) < 2:
+                    continue
+                entities[key].append(value)
+                entities['raw_entities'].append({
+                    'entity_group': group,
+                    'word': value,
+                    'start': match.start(index),
+                    'end': match.end(index),
+                    'score': None,
+                    'source': 'regex'
+                })
+
     def _extract_english_entities(self, text: str) -> Dict[str, Any]:
         """Extract entities from English text using regex patterns."""
         entities = {
@@ -138,62 +180,42 @@ class NERService:
             'dates': [],
             'raw_entities': []
         }
-        
-        # Extract person names (capitalized words patterns)
-        # Pattern: "My name is X" or "I am X" or common Indian names
+
+        # Person names: an introducing phrase (any case) followed by
+        # Capitalized words. The name itself is matched case-sensitively so
+        # that ordinary words ("I am going ...") are not taken as names.
         name_patterns = [
-            r"(?:my name is|i am|name is)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)",
-            r"(?:Mr\.|Mrs\.|Ms\.|Shri|Smt\.)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)",
+            r"(?i:my name is|i am|name is)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)",
+            r"(?i:Mr\.|Mrs\.|Ms\.|Shri|Smt\.)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)",
         ]
-        
-        for pattern in name_patterns:
-            matches = re.findall(pattern, text, re.IGNORECASE)
-            entities['person_names'].extend(matches)
-        
-        # Common Indian names that might appear
-        indian_names = ['Rajesh Kumar', 'Ramesh', 'Sunil', 'Priya', 'Amit', 'Sunita']
-        for name in indian_names:
-            if name.lower() in text.lower():
-                if name not in entities['person_names']:
-                    entities['person_names'].append(name)
-        
-        # Extract locations
+        self._collect(entities, 'person_names', 'PER', name_patterns, text)
+
+        # Locations: preposition (any case) + Capitalized place name
         location_patterns = [
-            r"(?:near|at|in|from|towards?)\s+(?:the\s+)?([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*(?:\s+(?:Market|Nagar|Colony|Sector|Road|Street|Bank|Station))?)",
-            r"Sector\s+\d+(?:,?\s+[A-Z][a-z]+)?",
-            r"(?:Gurugram|Delhi|Mumbai|Bangalore|Chennai|Kolkata|Hyderabad|Noida|Ghaziabad)",
-            r"House\s+No\.?\s*\d+",
+            r"\b(?i:near|at|in|from|towards?)\s+(?i:the\s+)?([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*(?:\s+(?:Market|Nagar|Colony|Sector|Road|Street|Bank|Station))?)",
+            r"(?i)Sector\s+\d+(?:,?\s+[A-Z][a-z]+)?",
+            r"(?i)\b(?:Gurugram|Delhi|Mumbai|Bangalore|Chennai|Kolkata|Hyderabad|Noida|Ghaziabad)\b",
+            r"(?i)House\s+No\.?\s*\d+",
         ]
-        
-        for pattern in location_patterns:
-            matches = re.findall(pattern, text, re.IGNORECASE)
-            for match in matches:
-                if isinstance(match, str) and len(match) > 2:
-                    if match not in entities['locations']:
-                        entities['locations'].append(match)
-        
-        # Extract dates
+        self._collect(entities, 'locations', 'LOC', location_patterns, text)
+
+        # Dates and times
         date_patterns = [
-            r"\b(\d{1,2}(?:st|nd|rd|th)?\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)(?:\s*,?\s*\d{4})?)\b",
-            r"\b((?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:st|nd|rd|th)?(?:\s*,?\s*\d{4})?)\b",
+            r"(?i)\b(\d{1,2}(?:st|nd|rd|th)?\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)(?:\s*,?\s*\d{4})?)\b",
+            r"(?i)\b((?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:st|nd|rd|th)?(?:\s*,?\s*\d{4})?)\b",
             r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\b",
-            r"\b(\d{1,2}:\d{2}\s*(?:AM|PM|am|pm)?)\b",
-            r"(?:at\s+)?(\d{1,2}(?::\d{2})?\s*(?:AM|PM|am|pm))",
+            r"(?i)\b(\d{1,2}:\d{2}(?:\s*(?:AM|PM))?)",
+            r"(?i)\b(\d{1,2}\s*(?:AM|PM))\b",
         ]
-        
-        for pattern in date_patterns:
-            matches = re.findall(pattern, text, re.IGNORECASE)
-            for match in matches:
-                if match and match not in entities['dates']:
-                    entities['dates'].append(match)
-        
-        # Deduplicate
-        entities['person_names'] = list(set(entities['person_names']))[:5]
-        entities['locations'] = list(set(entities['locations']))[:5]
-        entities['dates'] = list(set(entities['dates']))[:5]
-        
+        self._collect(entities, 'dates', 'DATE', date_patterns, text)
+
+        # Deduplicate, keeping the order in which values were found
+        entities['person_names'] = _unique(entities['person_names'])
+        entities['locations'] = _unique(entities['locations'])
+        entities['dates'] = _unique(entities['dates'])
+
         return entities
-    
+
     def _extract_hindi_entities(self, text: str) -> Dict[str, Any]:
         """Extract entities from Hindi text using regex patterns."""
         entities = {
@@ -202,25 +224,15 @@ class NERService:
             'dates': [],
             'raw_entities': []
         }
-        
+
         # Hindi name patterns
         name_patterns = [
             r"(?:मेरा नाम|नाम)\s+([^\s]+(?:\s+[^\s]+)?)\s+(?:है|हूं)",
             r"श्री\s+([^\s]+(?:\s+[^\s]+)?)",
             r"श्रीमती\s+([^\s]+(?:\s+[^\s]+)?)",
         ]
-        
-        for pattern in name_patterns:
-            matches = re.findall(pattern, text)
-            entities['person_names'].extend(matches)
-        
-        # Common Hindi transliterated names
-        hindi_names = ['राजेश कुमार', 'रमेश', 'सुनील', 'प्रिया', 'अमित']
-        for name in hindi_names:
-            if name in text:
-                if name not in entities['person_names']:
-                    entities['person_names'].append(name)
-        
+        self._collect(entities, 'person_names', 'PER', name_patterns, text)
+
         # Hindi location patterns
         location_patterns = [
             r"(?:सेक्टर|Sector)\s*\d+",
@@ -230,125 +242,65 @@ class NERService:
             r"(?:बैंक शाखा|Bank)",
             r"मकान नंबर\s*\d+",
         ]
-        
-        for pattern in location_patterns:
-            matches = re.findall(pattern, text)
-            for match in matches:
-                if match and match not in entities['locations']:
-                    entities['locations'].append(match)
-        
+        self._collect(entities, 'locations', 'LOC', location_patterns, text)
+
         # Hindi date patterns
         date_patterns = [
-            r"\b(\d{1,2}\s+(?:जनवरी|फरवरी|मार्च|अप्रैल|मई|जून|जुलाई|अगस्त|सितंबर|अक्टूबर|नवंबर|दिसंबर)\s*\d{0,4})\b",
+            r"(\d{1,2}\s+(?:जनवरी|फरवरी|मार्च|अप्रैल|मई|जून|जुलाई|अगस्त|सितंबर|अक्टूबर|नवंबर|दिसंबर)(?:\s*\d{4})?)",
             r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\b",
             r"(?:शाम|सुबह|दोपहर|रात)\s*(?:लगभग\s*)?(\d{1,2}(?::\d{2})?\s*बजे)",
         ]
-        
-        for pattern in date_patterns:
-            matches = re.findall(pattern, text)
-            for match in matches:
-                if match and match not in entities['dates']:
-                    entities['dates'].append(match)
-        
+        self._collect(entities, 'dates', 'DATE', date_patterns, text)
+
         # Add English entities found in Hindi text (common in Indian documents)
         english_entities = self._extract_english_entities(text)
-        
-        # Merge English entities
-        for name in english_entities['person_names']:
-            if name not in entities['person_names']:
-                entities['person_names'].append(name)
-        
-        for loc in english_entities['locations']:
-            if loc not in entities['locations']:
-                entities['locations'].append(loc)
-        
-        for date in english_entities['dates']:
-            if date not in entities['dates']:
-                entities['dates'].append(date)
-        
-        # Deduplicate
-        entities['person_names'] = list(set(entities['person_names']))[:5]
-        entities['locations'] = list(set(entities['locations']))[:5]
-        entities['dates'] = list(set(entities['dates']))[:5]
-        
+        for key in ('person_names', 'locations', 'dates', 'raw_entities'):
+            entities[key].extend(english_entities[key])
+
+        # Deduplicate, keeping the order in which values were found
+        entities['person_names'] = _unique(entities['person_names'])
+        entities['locations'] = _unique(entities['locations'])
+        entities['dates'] = _unique(entities['dates'])
+
         return entities
-    
+
     def _extract_incident_summary(self, text: str, language: str) -> str:
         """
-        Extract the full incident description from text.
-        Returns the complete incident details, not just a summary.
+        Return the incident statement.
+
+        The statement is the input text verbatim (trimmed). It is deliberately
+        not summarised, trimmed to "relevant" sentences or cleaned of phrases:
+        the complainant's own words are what goes into the FIR draft.
         """
-        # Clean up the text first
-        text = text.strip()
-        
-        # Remove common introductory phrases to get to the main incident
-        intro_patterns = [
-            r'(?:my name is|मेरा नाम|i am|मैं)\s+[^.।]+[.।]\s*',
-            r'(?:hello|हैंलो|नमस्ते)[.।,]*\s*',
-            r'(?:sir|माननीय|जी)[.।,]*\s*',
-            r'(?:i want to|मैं चाहता|मैं चाहती|i would like to)[^.।]+[.।]\s*'
-        ]
-        
-        cleaned_text = text
-        for pattern in intro_patterns:
-            cleaned_text = re.sub(pattern, '', cleaned_text, flags=re.IGNORECASE)
-        
-        # If we have significant content after cleaning, use it
-        if len(cleaned_text.strip()) > len(text) * 0.3:  # Keep at least 30% of original
-            text = cleaned_text.strip()
-        
-        # Look for incident-specific content and include everything from that point
-        if language == 'hi':
-            # Hindi incident markers
-            incident_markers = [
-                r'(?:यह घटना|घटना|शिकायत|समस्या|मुसीबत|परेशानी)',
-                r'(?:मेरे साथ|हमारे साथ|उसके साथ)',
-                r'(?:हुई|हुआ|था|थी|है)',
-                r'(?:\d+\s*(?:मार्च|अप्रैल|मई|जून|जुलाई|अगस्त|सितंबर|अक्टूबर|नवंबर|दिसंबर))',
-                r'(?:सुबह|शाम|दोपहर|रात|बजे)'
-            ]
-        else:
-            # English incident markers  
-            incident_markers = [
-                r'(?:incident|happened|occurred|took place)',
-                r'(?:on \d+|at \d+|around \d+)',
-                r'(?:yesterday|today|last|this)',
-                r'(?:morning|evening|afternoon|night|pm|am)',
-                r'(?:march|april|may|june|july|august|september|october|november|december)'
-            ]
-        
-        # Find the start of the main incident description
-        incident_start = -1
-        for pattern in incident_markers:
-            match = re.search(pattern, text, re.IGNORECASE)
-            if match:
-                # Look backwards from the match to find sentence beginning
-                start_pos = match.start()
-                # Find the beginning of the sentence containing the incident marker
-                sentence_start = text.rfind('.', 0, start_pos)
-                sentence_start = text.rfind('।', 0, max(sentence_start, start_pos))
-                if sentence_start == -1:
-                    sentence_start = 0
-                else:
-                    sentence_start += 1  # Move past the delimiter
-                
-                incident_start = sentence_start
-                break
-        
-        # If we found an incident marker, return everything from that point
-        if incident_start >= 0:
-            incident_text = text[incident_start:].strip()
-            if incident_text:
-                return incident_text
-        
-        # Fallback: return the full text if no specific markers found
-        # This ensures we capture the complete incident even if pattern matching fails
-        return text
-    
+        return (text or '').strip()
+
+    @staticmethod
+    def _source_span(text: str, start: Any, end: Any) -> Optional[tuple]:
+        """
+        Validate model offsets against the source text.
+
+        Returns (start, end) trimmed of surrounding whitespace, or None when
+        the offsets are missing, not integers, out of range or empty.
+        """
+        if isinstance(start, bool) or isinstance(end, bool):
+            return None
+        if not isinstance(start, int) or not isinstance(end, int):
+            return None
+        if not (0 <= start < end <= len(text)):
+            return None
+        while start < end and text[start].isspace():
+            start += 1
+        while end > start and text[end - 1].isspace():
+            end -= 1
+        if start == end:
+            return None
+        return start, end
+
     async def _real_extract(self, text: str, language: str) -> Dict[str, Any]:
         """
-        Real entity extraction using BERT NER pipeline.
-        
+        Entity extraction using the BERT NER pipeline when it is available,
+        supplemented by regex patterns.
+
         Note: For production, fine-tune model on Indian legal documents
         for better accuracy with Indian names and locations.
         """
@@ -359,50 +311,79 @@ class NERService:
             'incident': '',
             'raw_entities': []
         }
-        
-        # Run NER pipeline
-        ner_results = self.ner_pipeline(text)
-        
-        # Convert numpy types to Python types for JSON serialization
-        entities['raw_entities'] = convert_numpy_types(ner_results)
-        
+
+        text = text or ''
+
+        # Run NER pipeline (if the model is available)
+        ner_pipeline = self._get_pipeline()
+        ner_results = convert_numpy_types(ner_pipeline(text)) if ner_pipeline and text.strip() else []
+
+        category_by_type = {
+            'PER': 'person_names', 'PERSON': 'person_names', 'B-PER': 'person_names', 'I-PER': 'person_names',
+            'LOC': 'locations', 'LOCATION': 'locations', 'GPE': 'locations', 'B-LOC': 'locations', 'I-LOC': 'locations',
+            'DATE': 'dates', 'TIME': 'dates', 'B-DATE': 'dates', 'I-DATE': 'dates',
+        }
+
         # Process NER results
-        for entity in entities['raw_entities']:
+        for entity in ner_results:
+            entity = dict(entity)
             entity_type = entity.get('entity_group', entity.get('entity', ''))
-            word = entity.get('word', '')
-            
-            # Map entity types to our categories
-            if entity_type in ['PER', 'PERSON', 'B-PER', 'I-PER']:
-                if word not in entities['person_names']:
-                    entities['person_names'].append(word)
-            elif entity_type in ['LOC', 'LOCATION', 'GPE', 'B-LOC', 'I-LOC']:
-                if word not in entities['locations']:
-                    entities['locations'].append(word)
-            elif entity_type in ['DATE', 'TIME', 'B-DATE', 'I-DATE']:
-                if word not in entities['dates']:
-                    entities['dates'].append(word)
-        
+            tokenizer_word = str(entity.get('word', ''))
+            score = entity.get('score')
+
+            # The authoritative value is the span of the source text, never
+            # the word reconstructed by the tokenizer (which can alter
+            # spacing, apostrophes and hyphens). Entities whose offsets do not
+            # identify a span of the text cannot be grounded and are skipped.
+            span = self._source_span(text, entity.get('start'), entity.get('end'))
+            if span is None:
+                continue
+            start, end = span
+            word = text[start:end]
+
+            entity['source'] = 'model'
+            entity['word'] = word
+            entity['start'] = start
+            entity['end'] = end
+
+            # A span that starts or ends inside a word is a fragment
+            fragment = (
+                '##' in tokenizer_word
+                or (start > 0 and text[start - 1].isalnum() and word[0].isalnum())
+                or (end < len(text) and text[end].isalnum() and word[-1].isalnum())
+            )
+
+            # Only confident, whole-word model output is promoted to a value;
+            # everything else stays in raw_entities marked as not promoted.
+            confident = (
+                not fragment
+                and isinstance(score, (int, float))
+                and not isinstance(score, bool)
+                and score >= NER_MIN_CONFIDENCE
+            )
+            category = category_by_type.get(entity_type)
+            entity['promoted'] = bool(confident and category)
+            entities['raw_entities'].append(entity)
+
+            if entity['promoted'] and word not in entities[category]:
+                entities[category].append(word)
+
         # Supplement with regex extraction for missed entities
         regex_entities = self._mock_extract(text, language)
-        
-        for name in regex_entities.get('person_names', []):
-            if name not in entities['person_names']:
-                entities['person_names'].append(name)
-        
-        for loc in regex_entities.get('locations', []):
-            if loc not in entities['locations']:
-                entities['locations'].append(loc)
-        
-        for date in regex_entities.get('dates', []):
-            if date not in entities['dates']:
-                entities['dates'].append(date)
-        
-        # Extract incident summary
-        entities['incident'] = self._extract_incident_summary(text, language)
-        
+
+        for key in ('person_names', 'locations', 'dates'):
+            for value in regex_entities.get(key, []):
+                if value not in entities[key]:
+                    entities[key].append(value)
+
+        entities['raw_entities'].extend(regex_entities.get('raw_entities', []))
+
+        # Incident statement (verbatim)
+        entities['incident'] = regex_entities['incident']
+
         # Ensure all data is JSON-serializable
         return convert_numpy_types(entities)
 
 
-# Singleton instance
+# Singleton instance (the model is loaded on first extraction, not here)
 ner_service = NERService()

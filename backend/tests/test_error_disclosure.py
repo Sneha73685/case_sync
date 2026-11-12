@@ -1,0 +1,432 @@
+"""
+No HTTP 500 response exposes exception text - on any route, in any mode.
+
+Every failure is injected with a synthetic exception whose message contains a
+fake secret, a fake path, a fake database URL and fake complaint data.
+"""
+
+import ast
+import logging
+import os
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from conftest import BACKEND_DIR
+from core.config import settings
+
+SECRET_MESSAGE = (
+    "exploded-detail-text /srv/private/casesync/uploads/recording.wav password=hunter2 "
+    "postgresql://admin:S3cretPw@db.internal:5432/casesync "
+    "complainant Zubeida Marfatia token=dg-live-0000"
+)
+SECRET_FRAGMENTS = (
+    "exploded-detail-text", "/srv/private", "recording.wav", "hunter2", "postgresql://", "S3cretPw",
+    "db.internal", "Zubeida", "Marfatia", "dg-live-0000",
+    "Traceback", "File \"", "RuntimeError",
+)
+
+
+class SyntheticFailure(RuntimeError):
+    pass
+
+
+def boom(*args, **kwargs):
+    raise SyntheticFailure(SECRET_MESSAGE)
+
+
+async def async_boom(*args, **kwargs):
+    raise SyntheticFailure(SECRET_MESSAGE)
+
+
+def app_logs(caplog) -> str:
+    """Everything the application logged (the HTTP test client's own logger excluded)."""
+    assert all(record.exc_info is None for record in caplog.records if record.name != "httpx")
+    return "\n".join(
+        f"{record.levelname} {record.name} {record.getMessage()}"
+        for record in caplog.records if record.name != "httpx"
+    )
+
+
+def error_records(caplog):
+    return [r for r in caplog.records if r.levelno >= logging.ERROR and r.name != "httpx"]
+
+
+def assert_generic_500(response, caplog, expected_detail):
+    assert response.status_code == 500
+    assert response.json() == {"detail": expected_detail}
+    for fragment in SECRET_FRAGMENTS + ("SyntheticFailure",):
+        assert fragment not in response.text, fragment
+
+    logs = app_logs(caplog)
+    for fragment in SECRET_FRAGMENTS:
+        assert fragment not in logs, fragment
+    # Logged exactly once, with type and code location but no message
+    assert len(error_records(caplog)) == 1, logs
+    assert "SyntheticFailure at " in logs
+    assert "test_error_disclosure.py" in logs
+
+
+@pytest.fixture(params=[False, True], ids=["debug_off", "debug_on"])
+def debug(request, monkeypatch):
+    monkeypatch.setattr(settings, "DEBUG", request.param)
+    return request.param
+
+
+@pytest.fixture()
+def fir_case(client, make_case):
+    case = make_case(entities={"incident": "Synthetic incident."})
+    assert client.post(f"/api/fir/generate/{case.id}").status_code == 200
+    return case
+
+
+# ---------------------------------------------------------------- audio processing
+
+def test_audio_processing_failure_is_generic(client, db, monkeypatch, caplog, debug):
+    from models.models import Case
+    from services.whisper_service import whisper_service
+
+    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
+    monkeypatch.setattr(whisper_service, "transcribe", async_boom)
+    files_before = set(os.listdir(settings.UPLOAD_DIR))
+    cases_before = db.query(Case).count()
+
+    with caplog.at_level(logging.DEBUG):
+        response = client.post(
+            "/api/upload/audio",
+            files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
+        )
+
+    assert_generic_500(response, caplog, "Audio processing failed due to an internal error.")
+    assert "dg-synthetic-key-not-real" not in response.text + app_logs(caplog)
+    # Cleanup and rollback still happen
+    assert set(os.listdir(settings.UPLOAD_DIR)) == files_before
+    db.expire_all()
+    assert db.query(Case).count() == cases_before
+
+
+def test_audio_database_failure_is_generic_and_cleans_up(client, monkeypatch, caplog, debug):
+    """Failure after transcription (while saving) - upstream text must not leak either."""
+    from services.whisper_service import whisper_service
+    import routes.upload as upload_routes
+
+    async def fake_transcribe(path, language=None):
+        return {"text": "Zubeida Marfatia synthetic transcript", "language": "en", "duration": 1.0}
+
+    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
+    monkeypatch.setattr(whisper_service, "transcribe", fake_transcribe)
+    monkeypatch.setattr(upload_routes, "Transcript", boom)
+    files_before = set(os.listdir(settings.UPLOAD_DIR))
+
+    with caplog.at_level(logging.DEBUG):
+        response = client.post(
+            "/api/upload/audio",
+            files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
+        )
+
+    assert_generic_500(response, caplog, "Audio processing failed due to an internal error.")
+    assert set(os.listdir(settings.UPLOAD_DIR)) == files_before
+
+
+# ---------------------------------------------------------------- entity extraction
+
+def test_entity_extraction_failure_is_generic(client, make_case, monkeypatch, caplog, debug):
+    from services.ner_service import ner_service
+
+    case = make_case(text="Zubeida Marfatia synthetic transcript")
+    monkeypatch.setattr(ner_service, "extract_entities", async_boom)
+
+    with caplog.at_level(logging.DEBUG):
+        response = client.post(f"/api/ner/extract/{case.id}")
+
+    assert_generic_500(response, caplog, "Entity extraction failed due to an internal error.")
+
+
+# ---------------------------------------------------------------- FIR generation
+
+@pytest.mark.parametrize("route", ["/api/fir/generate/{id}", "/api/fir/regenerate/{id}"])
+def test_fir_generation_failure_is_generic(client, db, fir_case, monkeypatch, caplog, debug, route):
+    from models.models import FIRDraft
+    from services.fir_service import fir_service
+
+    original = db.query(FIRDraft).filter(FIRDraft.case_id == fir_case.id).one().content
+    monkeypatch.setattr(fir_service, "generate_fir_draft", boom)
+
+    with caplog.at_level(logging.DEBUG):
+        response = client.post(route.format(id=fir_case.id))
+
+    assert_generic_500(response, caplog, "FIR generation failed due to an internal error.")
+    db.expire_all()
+    assert db.query(FIRDraft).filter(FIRDraft.case_id == fir_case.id).one().content == original
+
+
+# ---------------------------------------------------------------- PDF generation
+
+@pytest.mark.parametrize("method,route", [("get", "/api/pdf/generate/{id}"), ("post", "/api/pdf/regenerate/{id}")])
+def test_pdf_generation_failure_is_generic(client, fir_case, monkeypatch, caplog, debug, method, route):
+    from services.pdf_service import pdf_service
+
+    monkeypatch.setattr(pdf_service, "generate_pdf", boom)
+
+    with caplog.at_level(logging.DEBUG):
+        response = getattr(client, method)(route.format(id=fir_case.id))
+
+    assert_generic_500(response, caplog, "PDF generation failed due to an internal error.")
+
+
+def test_pdf_missing_after_generation_and_failed_delete_are_generic(client, fir_case, monkeypatch, debug):
+    from services.pdf_service import pdf_service
+
+    hidden = "/srv/private/casesync/pdfs/hidden-location.pdf"
+    monkeypatch.setattr(pdf_service, "generate_pdf", lambda **kwargs: hidden)
+    response = client.get(f"/api/pdf/generate/{fir_case.id}")
+    assert response.status_code == 500
+    assert response.json() == {"detail": "PDF file not found after generation"}
+    assert "/srv/private" not in response.text
+
+    monkeypatch.undo()
+    monkeypatch.setattr(settings, "DEBUG", debug)
+    path = Path(pdf_service.generate_pdf("Synthetic FIR", str(fir_case.id), "en"))
+    monkeypatch.setattr(pdf_service, "delete_pdf", lambda p: False)
+    response = client.delete(f"/api/pdf/{fir_case.id}")
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Failed to delete PDF"}
+    assert str(path.parent) not in response.text
+    path.unlink()
+
+
+# ---------------------------------------------------------------- case deletion
+
+@pytest.mark.parametrize("endpoint", ["/api/review/case/{id}", "/api/upload/audio/{id}"])
+def test_case_deletion_failure_is_generic_and_restores_files(client, db, make_case, monkeypatch, caplog, debug, endpoint):
+    from database import SessionLocal, get_db
+    from main import app
+    from models.models import Case
+
+    case = make_case()
+    case_id = case.id
+    audio = Path(settings.UPLOAD_DIR) / f"{case_id}.wav"
+    audio.write_bytes(b"synthetic audio bytes")
+
+    def failing_session():
+        session = SessionLocal()
+        session.commit = boom
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app.dependency_overrides[get_db] = failing_session
+    try:
+        with caplog.at_level(logging.DEBUG):
+            response = client.delete(endpoint.format(id=case_id))
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Case was not deleted: database error. No data was changed."}
+    logs = app_logs(caplog)
+    for fragment in SECRET_FRAGMENTS:
+        assert fragment not in response.text and fragment not in logs, fragment
+    assert len(error_records(caplog)) == 1
+    # Rollback and file restore still happened
+    assert audio.exists()
+    db.expire_all()
+    assert db.query(Case).filter(Case.id == case_id).first() is not None
+    audio.unlink()
+
+
+# ---------------------------------------------------------------- every route
+
+def all_api_routes():
+    from main import app
+
+    routes = []
+    for route in app.routes:
+        path = getattr(route, "path", "")
+        if path.startswith("/api/"):
+            for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
+                routes.append((method, path))
+    return sorted(routes)
+
+
+def test_every_route_returns_only_the_generic_body_on_an_unexpected_failure(caplog, debug):
+    """
+    Break the database dependency of every API route in turn. Whatever the
+    route, the response must be the generic body and nothing may be passed on
+    to the ASGI server (which would log the full traceback).
+    """
+    from database import get_db
+    from fastapi.testclient import TestClient
+    from main import app
+
+    routes = all_api_routes()
+    assert len(routes) >= 20
+
+    def broken_database():
+        raise SyntheticFailure(SECRET_MESSAGE)
+
+    strict_client = TestClient(app, raise_server_exceptions=True)
+    app.dependency_overrides[get_db] = broken_database
+    try:
+        for method, path in routes:
+            caplog.clear()
+            with caplog.at_level(logging.DEBUG):
+                response = strict_client.request(
+                    method, path.format(case_id=uuid4()),
+                    json={"content": "x", "status": "REVIEWED"},
+                )
+            label = f"{method} {path}"
+            assert response.status_code == 500, label
+            assert response.json() == {
+                "success": False,
+                "message": "An internal server error occurred.",
+                "detail": None,
+            }, label
+            logs = app_logs(caplog)
+            for fragment in SECRET_FRAGMENTS:
+                assert fragment not in response.text, f"{label}: {fragment}"
+                assert fragment not in logs, f"{label}: {fragment}"
+            assert len(error_records(caplog)) == 1, label
+            assert f"Unhandled SyntheticFailure on {method} " in logs, label
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+
+def test_no_handler_builds_a_response_from_an_exception_object():
+    """
+    Structural check of the real response paths (not a text search): inside
+    every `except ... as <name>` block of the application, no response,
+    HTTPException or return value may be built from the caught exception,
+    and it may not be passed to a logger except through type(...).
+    """
+    sources = [BACKEND_DIR / "main.py", BACKEND_DIR / "database.py"]
+    for folder in ("core", "routes", "services"):
+        sources += sorted((BACKEND_DIR / folder).glob("*.py"))
+
+    allowed_wrappers = {"type", "internal_error", "describe_error_location", "_safe_error_response", "_restore"}
+    handlers_seen = 0
+    violations = []
+
+    for path in sources:
+        tree = ast.parse(path.read_text())
+        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        for handler in [n for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler) and n.name]:
+            handlers_seen += 1
+            for node in ast.walk(handler):
+                if not (isinstance(node, ast.Name) and node.id == handler.name):
+                    continue
+                # Walk up to the nearest enclosing call and see what consumes the exception
+                parent = parents[node]
+                while not isinstance(parent, (ast.Call, ast.ExceptHandler)):
+                    parent = parents[parent]
+                consumer = None
+                if isinstance(parent, ast.Call):
+                    function = parent.func
+                    consumer = function.id if isinstance(function, ast.Name) else getattr(function, "attr", None)
+                if consumer not in allowed_wrappers:
+                    violations.append(f"{path.name}:{node.lineno} exception used via {consumer}")
+
+    assert handlers_seen >= 8  # the scan really covered the handlers
+    # The only tolerated uses are in the speech service, which re-raises
+    # internal exceptions (never responses) that the upload route then hides.
+    tolerated = [v for v in violations if v.startswith("whisper_service.py")]
+    assert violations == tolerated, violations
+
+
+def test_no_route_passes_dynamic_exception_text_as_detail():
+    """Every HTTPException in the route/service layer with a 5xx status has a constant detail."""
+    checked = 0
+    for folder in ("routes", "services"):
+        for path in sorted((BACKEND_DIR / folder).glob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text())):
+                if not (isinstance(node, ast.Call) and getattr(node.func, "id", None) == "HTTPException"):
+                    continue
+                keywords = {k.arg: k.value for k in node.keywords}
+                status = keywords.get("status_code")
+                if isinstance(status, ast.Constant) and status.value >= 500:
+                    checked += 1
+                    assert isinstance(keywords["detail"], ast.Constant), f"{path.name}:{node.lineno}"
+    assert checked >= 5
+
+
+# ---------------------------------------------------------------- expected errors unchanged
+
+def test_expected_client_errors_keep_their_status_codes_and_messages(client, make_case, monkeypatch):
+    unknown = uuid4()
+
+    for method, path in [
+        ("get", "/api/upload/transcript/not-a-uuid"), ("post", "/api/ner/extract/not-a-uuid"),
+        ("post", "/api/fir/generate/not-a-uuid"), ("get", "/api/pdf/generate/not-a-uuid"),
+        ("get", "/api/review/case/not-a-uuid"), ("delete", "/api/review/case/not-a-uuid"),
+    ]:
+        response = getattr(client, method)(path)
+        assert response.status_code == 400, path
+        assert response.json() == {"detail": "Invalid case ID format"}
+
+    assert client.post(f"/api/ner/extract/{unknown}").json() == {"detail": "Case not found"}
+    assert client.post(f"/api/fir/generate/{unknown}").status_code == 404
+    assert client.get(f"/api/pdf/generate/{unknown}").status_code == 404
+    assert client.get(f"/api/review/case/{unknown}").status_code == 404
+
+    case = make_case()
+    response = client.post(f"/api/fir/generate/{case.id}")
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Entities not found. Please run entity extraction first."}
+
+    response = client.post("/api/upload/audio", files={"file": ("notes.txt", b"x", "text/plain")})
+    assert response.status_code == 400
+    assert response.json()["detail"].startswith("Unsupported file format. Allowed:")
+
+    monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE", 4)
+    response = client.post("/api/upload/audio", files={"file": ("a.wav", b"12345", "audio/wav")})
+    assert response.status_code == 400 and response.json()["detail"].startswith("File too large")
+
+    assert client.put(f"/api/review/status/{case.id}", json={"status": "NOT_A_STATUS"}).status_code == 422
+    assert client.post("/api/upload/audio").status_code == 422
+
+
+def test_successful_routes_are_unchanged(client, make_case):
+    case = make_case(text="My name is Asha Verma. My bag was taken in Delhi.")
+
+    extracted = client.post(f"/api/ner/extract/{case.id}")
+    assert extracted.status_code == 200 and extracted.json()["entities"]["person_names"] == ["Asha Verma"]
+
+    generated = client.post(f"/api/fir/generate/{case.id}")
+    assert generated.status_code == 200 and generated.json()["success"] is True
+
+    pdf = client.get(f"/api/pdf/generate/{case.id}")
+    assert pdf.status_code == 200
+    assert pdf.headers["content-type"] == "application/pdf"
+    assert pdf.content.startswith(b"%PDF")
+    assert f"FIR_{case.id}_" in pdf.headers["content-disposition"]
+
+    assert client.get(f"/api/pdf/preview/{case.id}").json()["message"] == "PDF already exists"
+    assert client.delete(f"/api/pdf/{case.id}").status_code == 200
+    assert client.delete(f"/api/review/case/{case.id}").status_code == 200
+
+
+# ---------------------------------------------------------------- startup
+
+def test_startup_database_failure_does_not_expose_the_error_message(monkeypatch, caplog):
+    import traceback
+
+    import main
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(main, "init_db", boom)
+
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(RuntimeError) as raised:
+            with TestClient(main.app):
+                pass
+
+    # What the server would print for the failed startup
+    printed = "".join(traceback.format_exception(raised.value))
+    assert "Database initialisation failed" in printed
+    logs = app_logs(caplog)
+    for fragment in SECRET_FRAGMENTS[:-3]:
+        assert fragment not in printed, fragment
+        assert fragment not in logs, fragment
+    assert "Database initialisation failed: SyntheticFailure at " in logs

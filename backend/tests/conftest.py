@@ -1,0 +1,111 @@
+"""
+Shared test setup for the CaseSync backend.
+
+Isolation guarantees (established before any application module is imported):
+- No credentials: DEEPGRAM_API_KEY is empty and the working directory is a
+  temporary folder, so the developer's .env file is never read.
+- No real data: the database, upload and PDF directories all point into a
+  temporary folder. The real casesync.db / uploads/ are never opened.
+- No network: aiohttp sessions and the NER model download are blocked.
+"""
+
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+REPO_DIR = BACKEND_DIR.parent
+TEST_ROOT = Path(tempfile.mkdtemp(prefix="casesync-tests-"))
+
+os.environ["DEEPGRAM_API_KEY"] = ""
+os.environ["DATABASE_URL"] = f"sqlite:///{TEST_ROOT / 'test.db'}"
+os.environ["UPLOAD_DIR"] = str(TEST_ROOT / "uploads")
+os.environ["PDF_OUTPUT_DIR"] = str(TEST_ROOT / "pdfs")
+os.environ.pop("DEBUG", None)
+sys.path.insert(0, str(BACKEND_DIR))
+
+# The app loads ".env" relative to the working directory when settings are
+# first imported. Import them from the empty temp folder so the developer's
+# real .env (and the secrets in it) is never read by the test run.
+_original_cwd = os.getcwd()
+os.chdir(TEST_ROOT)
+try:
+    import core.config  # noqa: E402,F401
+finally:
+    os.chdir(_original_cwd)
+
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+
+class _NetworkBlocked:
+    def __init__(self, *args, **kwargs):
+        raise AssertionError("Network access attempted during tests")
+
+
+@pytest.fixture(autouse=True)
+def _isolation(monkeypatch):
+    """Block outbound HTTP and the NER model download for every test."""
+    import aiohttp
+    from core.config import settings
+    from services.ner_service import ner_service
+
+    # Hard stop if the app is somehow pointed at real data
+    assert Path(settings.UPLOAD_DIR).is_relative_to(TEST_ROOT)
+    assert Path(settings.PDF_OUTPUT_DIR).is_relative_to(TEST_ROOT)
+    assert str(TEST_ROOT) in settings.DATABASE_URL
+    assert settings.DEEPGRAM_API_KEY == ""
+
+    monkeypatch.setattr(aiohttp, "ClientSession", _NetworkBlocked)
+    # Regex-only extraction: never download/load the transformer model
+    monkeypatch.setattr(ner_service, "ner_pipeline", None)
+    monkeypatch.setattr(ner_service, "_model_load_attempted", True)
+    yield
+
+
+@pytest.fixture(scope="session")
+def client():
+    from main import app
+
+    with TestClient(app, raise_server_exceptions=False) as test_client:
+        yield test_client
+
+
+@pytest.fixture()
+def db():
+    from database import SessionLocal, init_db
+
+    init_db()
+    session = SessionLocal()
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+@pytest.fixture()
+def make_case(db):
+    """Create a synthetic case with transcript (and optionally entities)."""
+    from models.models import Case, Entity, LanguageEnum, Transcript
+
+    def _make(language="en", entities=None, text="Synthetic transcript.", case_id=None):
+        case = Case(language=LanguageEnum(language))
+        if case_id is not None:
+            case.id = case_id
+        db.add(case)
+        db.flush()
+        db.add(Transcript(case_id=case.id, text=text, audio_filename="synthetic.wav"))
+        if entities is not None:
+            db.add(Entity(
+                case_id=case.id,
+                person_names=entities.get("person_names", []),
+                locations=entities.get("locations", []),
+                dates=entities.get("dates", []),
+                incident=entities.get("incident", ""),
+                raw_entities=[],
+            ))
+        db.commit()
+        return case
+
+    return _make

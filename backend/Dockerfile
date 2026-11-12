@@ -27,11 +27,18 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application source
 COPY . .
 
-# Create directories used at runtime
-RUN mkdir -p uploads pdfs
+# All persistent application data (SQLite DB, uploaded audio, generated PDFs)
+# lives under /app/data, which is the ONLY path that should be mounted as a
+# data volume. Never mount a volume over /app itself: it would hide the code
+# shipped in the image behind a stale copy.
+ENV DATABASE_URL=sqlite:////app/data/casesync.db \
+    UPLOAD_DIR=/app/data/uploads \
+    PDF_OUTPUT_DIR=/app/data/pdfs
+RUN mkdir -p /app/data/uploads /app/data/pdfs
 
 # HuggingFace model cache — mount as a volume to persist across rebuilds
-ENV TRANSFORMERS_CACHE=/app/.hf_cache
+ENV HF_HOME=/app/.hf_cache \
+    TRANSFORMERS_CACHE=/app/.hf_cache
 RUN mkdir -p /app/.hf_cache
 
 EXPOSE 8000
