@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "casesync-asr-evaluation/manifest-row/1.0",
+  "title": "CaseSync ASR evaluation manifest row",
+  "description": "One row of manifest.csv (UTF-8, comma-separated, header row with exactly these columns in this order). CSV cells are strings, so every field is described as a string. Filenames are bare names inside fixed directories; see dataset_specification.md.",
+  "x-version": "1.0",
+  "x-file": "manifest.csv",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "recording_id",
+    "language",
+    "speaker_id",
+    "scenario",
+    "duration_seconds",
+    "original_filename",
+    "normalized_filename",
+    "original_sha256",
+    "normalized_sha256",
+    "recording_device",
+    "noise_condition",
+    "sample_rate",
+    "channels",
+    "reference_filename",
+    "entity_annotation_filename",
+    "annotation_status",
+    "consent_status"
+  ],
+  "properties": {
+    "recording_id": {
+      "type": "string",
+      "pattern": "^CS-(HI|EN|HG)-\\d{3}$",
+      "description": "Unique recording ID, e.g. CS-HI-001. The language code must agree with the language field."
+    },
+    "language": {
+      "type": "string",
+      "enum": ["hi", "en", "hg"],
+      "description": "hi = Hindi, en = English, hg = Hinglish (project label, not an ISO code)."
+    },
+    "speaker_id": {
+      "type": "string",
+      "pattern": "^SPK\\d{3}$",
+      "description": "Anonymous speaker ID (SPK001-SPK008 in the full design). Never a name."
+    },
+    "scenario": {
+      "type": "string",
+      "enum": [
+        "theft_missing_property",
+        "lost_mobile_phone",
+        "vehicle_incident",
+        "financial_fraud",
+        "harassment_altercation",
+        "missing_documents",
+        "property_damage",
+        "witness_description"
+      ],
+      "description": "Fictional scenario the speaker was asked to narrate."
+    },
+    "duration_seconds": {
+      "type": "string",
+      "pattern": "^\\d+(\\.\\d+)?$",
+      "description": "Duration in seconds. Must match the standardized WAV within 0.5 s. Target 45-90 s."
+    },
+    "original_filename": {
+      "type": "string",
+      "pattern": "^CS-(HI|EN|HG)-\\d{3}\\.[A-Za-z0-9]+$",
+      "description": "Bare filename in audio/original/, named <recording_id>.<ext>. The untouched recording as captured."
+    },
+    "normalized_filename": {
+      "type": "string",
+      "pattern": "^CS-(HI|EN|HG)-\\d{3}\\.wav$",
+      "description": "Bare filename in audio/normalized/, named <recording_id>.wav. WAV, PCM signed 16-bit, 16000 Hz, mono."
+    },
+    "original_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 of the original recording."
+    },
+    "normalized_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 of the standardized WAV."
+    },
+    "recording_device": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Device class and app, e.g. 'Android phone, built-in recorder'. No serial numbers or owner names."
+    },
+    "noise_condition": {
+      "type": "string",
+      "enum": ["quiet", "moderate_noise"],
+      "description": "Natural recording condition. No artificial noise in the primary dataset."
+    },
+    "sample_rate": {
+      "type": "string",
+      "pattern": "^[1-9]\\d{0,6}$",
+      "description": "Sample rate of the ORIGINAL recording in Hz (the standardized WAV is always 16000)."
+    },
+    "channels": {
+      "type": "string",
+      "pattern": "^[1-9]\\d{0,6}$",
+      "description": "Channel count of the ORIGINAL recording (the standardized WAV is always 1)."
+    },
+    "reference_filename": {
+      "type": "string",
+      "pattern": "^CS-(HI|EN|HG)-\\d{3}\\.txt$",
+      "description": "Bare filename in references/transcripts/, named <recording_id>.txt."
+    },
+    "entity_annotation_filename": {
+      "type": "string",
+      "pattern": "^CS-(HI|EN|HG)-\\d{3}\\.entities\\.json$",
+      "description": "Bare filename in references/entities/, named <recording_id>.entities.json."
+    },
+    "annotation_status": {
+      "type": "string",
+      "enum": ["pending", "transcribed", "reviewed", "adjudicated", "frozen"],
+      "description": "Annotation workflow state. Only 'frozen' is benchmark-ready."
+    },
+    "consent_status": {
+      "type": "string",
+      "enum": ["granted_local", "granted_local_and_external", "pending", "withdrawn"],
+      "description": "Only the two 'granted' values are valid for a recording present in the dataset. 'granted_local_and_external' additionally authorizes sending the audio to a named external ASR provider."
+    }
+  }
+}

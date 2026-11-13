@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "casesync-asr-evaluation/entity-annotation/1.0",
+  "title": "CaseSync ASR evaluation entity annotation file",
+  "description": "One file per recording: references/entities/<recording_id>.entities.json (UTF-8). Offsets are Unicode code point offsets into the canonical reference transcript (the transcript file content without its single trailing newline), start inclusive, end exclusive.",
+  "x-version": "1.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "recording_id", "transcript_sha256", "entities"],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "recording_id": {
+      "type": "string",
+      "pattern": "^CS-(HI|EN|HG)-\\d{3}$"
+    },
+    "transcript_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 of the reference transcript file the offsets were measured against. Ties the annotations to one frozen transcript."
+    },
+    "entities": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/entity" }
+    }
+  },
+  "$defs": {
+    "entity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "entity_id",
+        "recording_id",
+        "category",
+        "exact_text",
+        "start_offset",
+        "end_offset",
+        "normalized_value",
+        "annotation_notes"
+      ],
+      "properties": {
+        "entity_id": {
+          "type": "string",
+          "pattern": "^CS-(HI|EN|HG)-\\d{3}-E\\d{3}$",
+          "description": "<recording_id>-E001, unique within the file."
+        },
+        "recording_id": {
+          "type": "string",
+          "pattern": "^CS-(HI|EN|HG)-\\d{3}$",
+          "description": "Must equal the file-level recording_id."
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "PERSON",
+            "LOCATION",
+            "DATE",
+            "TIME",
+            "PHONE_NUMBER",
+            "AMOUNT",
+            "VEHICLE",
+            "OBJECT",
+            "INCIDENT"
+          ]
+        },
+        "exact_text": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Must equal transcript[start_offset:end_offset] exactly."
+        },
+        "start_offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_offset": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Exclusive. Must be greater than start_offset and at most the transcript length."
+        },
+        "normalized_value": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "description": "Canonical value when one applies (see annotation_guidelines.md), otherwise null."
+        },
+        "annotation_notes": {
+          "type": "string",
+          "description": "Free text for the annotator; may be empty."
+        }
+      }
+    }
+  }
+}

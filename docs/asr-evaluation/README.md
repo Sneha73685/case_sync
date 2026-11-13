@@ -1,0 +1,125 @@
+# ASR Evaluation Dataset: Standards and Tooling
+
+Standards and tooling for preparing the controlled Hindi, English and
+Hinglish corpus that will be used to benchmark local ASR engines for CaseSync.
+
+**The corpus itself does not exist yet and is never stored in this
+repository.** This directory contains only documentation, schemas, a validator
+and its tests. Nothing here is imported by the CaseSync application.
+
+## Contents
+
+| File | Purpose |
+|---|---|
+| `dataset_specification.md` | Corpus design, storage layout, manifest, freeze process, quality control, privacy and consent |
+| `annotation_guidelines.md` | How annotators write reference transcripts and entity annotations |
+| `benchmark_normalization.md` | Versioned text normalization and metrics policy (`casesync-asr-norm` 1.0) |
+| `manifest_schema.json` | JSON Schema for one row of `manifest.csv` |
+| `entity_annotation_schema.json` | JSON Schema for `<recording_id>.entities.json` |
+| `dataset_validator.py` | Read-only dataset validator (Python standard library only) |
+| `tests/test_dataset_validator.py` | Validator tests on synthetic fixtures |
+
+## Dataset location
+
+The dataset lives outside this repository, outside `backend/uploads/`, and
+outside production storage. Its location is supplied at run time, either as an
+argument or through an environment variable:
+
+```
+export CASESYNC_ASR_EVAL_DIR=/path/outside/the/repo/casesync-asr-evaluation
+```
+
+The validator refuses to run on a directory that is inside a Git work tree, on
+any path containing an `uploads` directory, or on a directory containing the
+application database.
+
+## Running the validator
+
+Requires Python 3.10 or later. No packages are needed.
+
+```
+# Benchmark-readiness check (default)
+python docs/asr-evaluation/dataset_validator.py /path/to/casesync-asr-evaluation
+
+# During preparation: unfrozen annotations and an incomplete corpus are warnings
+python docs/asr-evaluation/dataset_validator.py /path/to/dataset --allow-in-progress
+
+# Machine-readable output
+python docs/asr-evaluation/dataset_validator.py /path/to/dataset --format json
+python docs/asr-evaluation/dataset_validator.py /path/to/dataset --json-report report.json
+```
+
+| Option | Effect |
+|---|---|
+| `--profile auto\|full\|fallback` | Check against the 24-recording design, the 12-recording fallback, or detect from the row count (default) |
+| `--allow-in-progress` | Preparation mode. Consent checks are never relaxed |
+| `--format text\|json` | Report printed to standard output |
+| `--json-report FILE` | Also write the JSON report to a file |
+
+| Exit code | Meaning |
+|---|---|
+| 0 | No errors (warnings may be present) |
+| 1 | Validation errors |
+| 2 | Usage error, or the dataset location was refused |
+
+A dataset is ready for benchmarking only when the default mode exits with 0.
+
+Reports contain finding codes, well-formed recording IDs,
+convention-conforming paths, offsets and code point names. They never contain
+transcript text or free text copied from the manifest or annotation files. The
+one exception is the on-disk name of an unexpected file, shown so it can be
+found and removed.
+
+The validator never modifies the dataset. `--json-report` is refused if the
+path is inside the dataset anywhere other than `results/`.
+
+## Consent and privacy summary
+
+The authoritative text is `dataset_specification.md`, section 8. In short,
+every speaker gives written consent, before recording, covering:
+
+1. Recording.
+2. Transcription by project annotators.
+3. ASR benchmarking with local inference.
+4. Local storage on project-controlled storage.
+5. External processing: optional, and authorized separately **for each
+   recording** and for a named provider.
+6. Retention period.
+7. Withdrawal and deletion.
+
+- The default benchmark uses local inference only. Audio is never sent to
+  Deepgram or any other external provider unless that recording's
+  `consent_status` is `granted_local_and_external`.
+- A recording whose `consent_status` is `pending` or `withdrawn` fails
+  validation in every mode. Withdrawn recordings and everything derived from
+  them are deleted.
+- Consent forms and the speaker-ID-to-person mapping are kept outside the
+  dataset directory and outside Git.
+- All names, numbers and addresses in the corpus are invented. Phone numbers
+  use only the non-dialable placeholder form (ten digits beginning `000`).
+
+## Running the tests
+
+From the repository root:
+
+```
+backend/venv/bin/python -m pytest docs/asr-evaluation/tests -p no:cacheprovider
+```
+
+The tests generate small synthetic datasets in a temporary directory. They do
+not read `backend/uploads/`, the application database, `.env` files or any
+real recording, and they are separate from the backend test suite
+(`backend/pytest.ini` collects only `backend/tests`).
+
+## Preparation steps (manual, not yet done)
+
+1. Confirm the dataset owner, storage location and retention period.
+2. Prepare the consent form (all seven items above) and scenario prompts with
+   invented details and placeholder phone numbers.
+3. Record 24 recordings (or the 12-recording fallback) from consenting
+   speakers.
+4. Place originals in `audio/original/`, create the standardized WAVs, and
+   fill in `manifest.csv`.
+5. Transcribe, review and adjudicate each recording, then annotate entities.
+6. Generate `checksums/SHA256SUMS`, set `annotation_status` to `frozen`, and
+   run the validator in default mode.
