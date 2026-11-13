@@ -121,8 +121,8 @@ async def preview_pdf_info(
             detail="FIR draft not found. Please generate FIR first."
         )
 
-    # Check for existing PDF (ownership verified by full case ID / database)
-    existing_pdfs = find_case_pdfs(case_uuid, db)
+    # Check for existing PDF (ownership established by the full case ID only)
+    existing_pdfs = find_case_pdfs(case_uuid)
     existing_pdf = existing_pdfs[-1] if existing_pdfs else None
 
     return PDFGenerateResponse(
@@ -133,13 +133,36 @@ async def preview_pdf_info(
     )
 
 
+def _case_for_pdf_change(db: Session, case_uuid: UUID) -> Case:
+    """
+    Checks shared by every route that deletes or replaces a stored PDF. They
+    run before any file is touched: the case must exist and must not be
+    approved (an approved FIR is final, as in the FIR edit/regenerate routes).
+    """
+    case = db.query(Case).filter(Case.id == case_uuid).first()
+    if not case:
+        raise HTTPException(status_code=404, detail="Case not found")
+
+    fir_draft = db.query(FIRDraft).filter(FIRDraft.case_id == case_uuid).first()
+    if CaseStatusEnum.APPROVED in (case.status, fir_draft.status if fir_draft else None):
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot delete or replace the PDF of an approved FIR"
+        )
+
+    return case
+
+
 @router.post("/regenerate/{case_id}")
 async def regenerate_pdf(
     case_id: str,
     db: Session = Depends(get_db)
 ):
     """
-    Regenerate PDF (overwrites existing).
+    Regenerate PDF (replaces existing).
+
+    Nothing is deleted unless the case exists, is not approved, has an FIR
+    draft and the new PDF has been generated successfully.
 
     Args:
         case_id: UUID of the case
@@ -152,12 +175,28 @@ async def regenerate_pdf(
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid case ID format")
 
-    # Delete existing PDFs that verifiably belong to this case
-    for existing_pdf in find_case_pdfs(case_uuid, db):
-        pdf_service.delete_pdf(existing_pdf)
+    _case_for_pdf_change(db, case_uuid)
 
-    # Generate new PDF using the main endpoint
-    return await generate_pdf(case_id, db)
+    fir_draft = db.query(FIRDraft).filter(FIRDraft.case_id == case_uuid).first()
+    if not fir_draft:
+        raise HTTPException(
+            status_code=404,
+            detail="FIR draft not found. Please generate FIR first."
+        )
+
+    # PDFs named with this case's complete ID, as they are before regeneration
+    previous_pdfs = find_case_pdfs(case_uuid)
+
+    # Generate the new PDF first: if this fails, the existing PDFs remain
+    response = await generate_pdf(case_id, db)
+
+    # Only now remove the PDFs the new one replaces
+    new_pdf = os.path.abspath(str(response.path))
+    for previous_pdf in previous_pdfs:
+        if os.path.abspath(previous_pdf) != new_pdf:
+            pdf_service.delete_pdf(previous_pdf)
+
+    return response
 
 
 @router.delete("/{case_id}")
@@ -176,8 +215,10 @@ async def delete_pdf(
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid case ID format")
 
-    # Find and delete the PDFs that verifiably belong to this case
-    existing_pdfs = find_case_pdfs(case_uuid, db)
+    _case_for_pdf_change(db, case_uuid)
+
+    # Find and delete the PDFs named with this case's complete ID
+    existing_pdfs = find_case_pdfs(case_uuid)
 
     if not existing_pdfs:
         raise HTTPException(status_code=404, detail="PDF not found")

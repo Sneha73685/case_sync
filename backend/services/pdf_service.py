@@ -6,6 +6,8 @@ Supports Hindi (Devanagari) text rendering.
 
 import logging
 import os
+import tempfile
+import uuid
 from typing import Optional
 from datetime import datetime
 from pathlib import Path
@@ -22,7 +24,9 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 
 from core.config import settings
-from services.case_files import find_case_pdfs, pdf_filename_for_case
+from services.case_files import (
+    PDF_TEMP_PREFIX, PDF_TEMP_SUFFIX, find_case_pdfs, pdf_filename_for_case,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -151,34 +155,95 @@ class PDFService:
         Returns:
             str: Path to generated PDF file
         """
-        # Create output filename
-        # The filename carries the complete case UUID so that ownership of
-        # the file can be established exactly.
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        filename = pdf_filename_for_case(case_id, timestamp)
-        filepath = os.path.join(self.output_dir, filename)
-
         # Ensure output directory exists
         os.makedirs(self.output_dir, exist_ok=True)
 
-        # Create PDF document
-        doc = SimpleDocTemplate(
-            filepath,
-            pagesize=A4,
-            rightMargin=1*cm,
-            leftMargin=1*cm,
-            topMargin=1.5*cm,
-            bottomMargin=1.5*cm
+        # The PDF is never written to its final path. It is built in a
+        # uniquely named temporary file in the same directory (same
+        # filesystem, so it can be linked to its final name atomically) and
+        # only a complete PDF is given a final name. An existing PDF can therefore never be
+        # truncated or overwritten by a generation, successful or not.
+        fd, temp_path = tempfile.mkstemp(
+            prefix=PDF_TEMP_PREFIX, suffix=PDF_TEMP_SUFFIX, dir=self.output_dir
         )
+        os.close(fd)
 
-        # Build content elements
-        elements = self._build_pdf_elements(fir_content, case_id, language)
+        try:
+            # Create PDF document
+            doc = SimpleDocTemplate(
+                temp_path,
+                pagesize=A4,
+                rightMargin=1*cm,
+                leftMargin=1*cm,
+                topMargin=1.5*cm,
+                bottomMargin=1.5*cm
+            )
 
-        # Generate PDF
-        doc.build(elements, onFirstPage=self._add_header_footer, onLaterPages=self._add_header_footer)
+            # Build content elements
+            elements = self._build_pdf_elements(fir_content, case_id, language)
+
+            # Generate PDF
+            doc.build(elements, onFirstPage=self._add_header_footer, onLaterPages=self._add_header_footer)
+
+            filepath = self._finalize_pdf(temp_path, case_id)
+        except BaseException:
+            # Generation or finalization failed: remove the partial file.
+            # Previously generated PDFs have not been touched.
+            try:
+                os.remove(temp_path)
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup_error:
+                logger.error(
+                    "Temporary PDF file could not be removed (%s)",
+                    type(cleanup_error).__name__
+                )
+            raise
 
         logger.info("PDF generated: %s", os.path.basename(filepath))
         return filepath
+
+    def _finalize_pdf(self, temp_path: str, case_id: str) -> str:
+        """
+        Give a completely generated PDF its final name and return the path.
+
+        The filename carries the complete case UUID so that ownership of the
+        file can be established exactly, and a random 128-bit token so that
+        it cannot coincide with another generated PDF even when the
+        timestamps are identical.
+
+        The final name is created with os.link, which is atomic and fails
+        if the name already exists: there is no gap between checking for an
+        existing file and taking the name, so an existing PDF can never be
+        overwritten, whatever another process does. If the name is taken,
+        another token is tried. The temporary name is removed afterwards.
+        """
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        for _ in range(10):
+            filename = pdf_filename_for_case(case_id, timestamp, uuid.uuid4().hex)
+            filepath = os.path.join(self.output_dir, filename)
+            try:
+                os.link(temp_path, filepath)
+            except FileExistsError:
+                continue
+
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                # The temporary name could not be removed. Withdraw the final
+                # name this call created (and nothing else), so that a failed
+                # generation leaves no new PDF; the caller cleans up the
+                # temporary file.
+                try:
+                    os.remove(filepath)
+                except OSError as cleanup_error:
+                    logger.error(
+                        "Final PDF name could not be withdrawn (%s)",
+                        type(cleanup_error).__name__
+                    )
+                raise
+            return filepath
+        raise RuntimeError("Could not allocate a unique PDF filename")
 
     def _build_pdf_elements(self, fir_content: str, case_id: str, language: str) -> list:
         """
@@ -316,8 +381,7 @@ class PDFService:
         Find an existing PDF for a case (most recent first).
 
         Only files named with the complete case UUID are matched. Legacy
-        files named with a shortened ID need database verification: use
-        services.case_files.find_case_pdfs for those.
+        files named with a shortened ID are never attributed to a case.
 
         Args:
             case_id: Case identifier (complete UUID)

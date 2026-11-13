@@ -68,6 +68,17 @@ def assert_generic_500(response, caplog, expected_detail):
     assert "test_error_disclosure.py" in logs
 
 
+def assert_isolation_active():
+    """The autouse network and model-download blocks from conftest are in force."""
+    import aiohttp
+    from services.ner_service import ner_service
+
+    with pytest.raises(AssertionError, match="Network access attempted"):
+        aiohttp.ClientSession()
+    assert ner_service.ner_pipeline is None
+    assert ner_service._model_load_attempted is True
+
+
 @pytest.fixture(params=[False, True], ids=["debug_off", "debug_on"])
 def debug(request, monkeypatch):
     monkeypatch.setattr(settings, "DEBUG", request.param)
@@ -179,20 +190,24 @@ def test_pdf_missing_after_generation_and_failed_delete_are_generic(client, fir_
     from services.pdf_service import pdf_service
 
     hidden = "/srv/private/casesync/pdfs/hidden-location.pdf"
-    monkeypatch.setattr(pdf_service, "generate_pdf", lambda **kwargs: hidden)
-    response = client.get(f"/api/pdf/generate/{fir_case.id}")
+    # Scoped patch: only this one is reverted. monkeypatch.undo() would also
+    # lift the autouse network/model blocks for the rest of the test.
+    with monkeypatch.context() as patch:
+        patch.setattr(pdf_service, "generate_pdf", lambda **kwargs: hidden)
+        response = client.get(f"/api/pdf/generate/{fir_case.id}")
     assert response.status_code == 500
     assert response.json() == {"detail": "PDF file not found after generation"}
     assert "/srv/private" not in response.text
 
-    monkeypatch.undo()
-    monkeypatch.setattr(settings, "DEBUG", debug)
+    assert settings.DEBUG is debug
+    assert_isolation_active()
     path = Path(pdf_service.generate_pdf("Synthetic FIR", str(fir_case.id), "en"))
     monkeypatch.setattr(pdf_service, "delete_pdf", lambda p: False)
     response = client.delete(f"/api/pdf/{fir_case.id}")
     assert response.status_code == 500
     assert response.json() == {"detail": "Failed to delete PDF"}
     assert str(path.parent) not in response.text
+    assert_isolation_active()
     path.unlink()
 
 

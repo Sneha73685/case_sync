@@ -7,19 +7,28 @@ The database schema has no column for stored file paths, so the link is the
 filename itself:
 
 - Uploaded audio is stored as ``<case_id><ext>`` inside UPLOAD_DIR.
-- Generated PDFs are named ``FIR_<full case_id>_<timestamp>.pdf``.
+- Generated PDFs are named ``FIR_<full case_id>_<timestamp>_<token>.pdf``,
+  where the token is 32 random hex characters that make every generated file
+  name unique. PDFs written before the token was introduced are named
+  ``FIR_<full case_id>_<timestamp>.pdf`` and are matched as well.
+- While a PDF is being generated it is written to
+  ``.generating-<random>.tmp`` in the same directory. Such a file is never
+  matched by anything in this module: it is not a generated PDF and is not
+  attributed to any case.
 
 Ownership is established by the complete case UUID only. PDFs written by
 earlier versions carry just the first eight characters of the case ID
-(``FIR_<8 chars>_<timestamp>.pdf``); such a legacy file is attributed to a
-case only when the database shows that the case exists and that no other case
-shares those eight characters. Otherwise it is left untouched.
+(``FIR_<8 chars>_<timestamp>.pdf``). Eight characters cannot prove ownership:
+the current database cannot rule out that the file was written for a case
+that has since been deleted. Such a legacy file is therefore never attributed
+to a case automatically - it is never returned, replaced or deleted by this
+module and needs manual review.
 """
 
 import logging
 import os
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -41,54 +50,72 @@ def audio_path_for_case(case_id: UUID, extension: str) -> str:
     return os.path.join(settings.UPLOAD_DIR, f"{case_id}{extension.lower()}")
 
 
-def pdf_filename_for_case(case_id: UUID, timestamp: str) -> str:
-    """Filename of a generated PDF: carries the complete case UUID."""
-    return f"FIR_{UUID(str(case_id))}_{timestamp}.pdf"
+# Prefix/suffix of the file a PDF is written to while it is being generated
+PDF_TEMP_PREFIX = '.generating-'
+PDF_TEMP_SUFFIX = '.tmp'
 
 
-def _legacy_prefix_is_unambiguous(db: Session, case_id: UUID) -> bool:
+def pdf_filename_for_case(case_id: UUID, timestamp: str, token: str) -> str:
     """
-    True only if the database shows that this case exists and that it is the
-    only case whose ID starts with the same eight characters.
+    Filename of a generated PDF: carries the complete case UUID, plus a
+    random token (32 hex characters) so that two PDFs generated for the same
+    case within the same second still get different names.
     """
-    from models.models import Case
-
-    prefix = str(case_id)[:8]
-    sharing = [row[0] for row in db.query(Case.id).all() if str(row[0])[:8] == prefix]
-    return len(sharing) == 1 and str(sharing[0]) == str(case_id)
+    if not re.fullmatch(r"\d{8}_\d{6}", timestamp) or not re.fullmatch(r"[0-9a-f]{32}", token):
+        raise ValueError("Invalid PDF filename component")
+    return f"FIR_{UUID(str(case_id))}_{timestamp}_{token}.pdf"
 
 
-def find_case_pdfs(case_id: UUID, db: Optional[Session] = None) -> List[str]:
+# "<timestamp>.pdf" as written by earlier versions (legacy prefix files and
+# pre-token full-UUID files) ...
+_PDF_STAMP = r"_\d{8}_\d{6}\.pdf"
+# ... and with the optional uniqueness token of the current format
+_PDF_STAMP_TOKEN = r"_\d{8}_\d{6}(?:_[0-9a-f]{32})?\.pdf"
+
+
+def find_case_pdfs(case_id: UUID) -> List[str]:
     """
     Return the generated PDFs that belong to a case.
 
-    Files named with the complete case UUID always belong to it. Legacy files
-    named with only the first eight characters are included only when a
-    database session is given and ownership is unambiguous (see module
-    docstring). Staged ``.deleting`` files are never returned.
+    Only files named with the complete case UUID belong to it. Legacy files
+    named with the first eight characters only are never returned (see module
+    docstring), and neither are staged ``.deleting`` files or the temporary
+    files of a generation in progress.
     """
     case_id = UUID(str(case_id))
     pdf_dir = settings.PDF_OUTPUT_DIR
     if not os.path.isdir(pdf_dir):
         return []
 
-    stamp = r"_\d{8}_\d{6}\.pdf"
-    exact = re.compile(rf"FIR_{case_id}{stamp}")
-    legacy = re.compile(rf"FIR_{str(case_id)[:8]}{stamp}")
-
-    names = sorted(os.listdir(pdf_dir))
-    owned = [name for name in names if exact.fullmatch(name)]
-
-    # Legacy candidates are only attributed after database verification
-    legacy_candidates = [name for name in names if legacy.fullmatch(name)]
-    if legacy_candidates and db is not None and _legacy_prefix_is_unambiguous(db, case_id):
-        owned = sorted(owned + legacy_candidates)
-
-    paths = [os.path.join(pdf_dir, name) for name in owned]
+    exact = re.compile(rf"FIR_{case_id}{_PDF_STAMP_TOKEN}")
+    paths = [
+        os.path.join(pdf_dir, name)
+        for name in sorted(os.listdir(pdf_dir)) if exact.fullmatch(name)
+    ]
     return [path for path in paths if os.path.isfile(path)]
 
 
-def find_case_files(case_id: UUID, db: Optional[Session] = None) -> List[str]:
+def find_legacy_pdf_candidates(case_id: UUID) -> List[str]:
+    """
+    Legacy PDFs whose eight-character prefix matches this case ID.
+
+    For reporting only: a match does NOT establish ownership, so callers must
+    never delete, replace or serve these files on the strength of it.
+    """
+    case_id = UUID(str(case_id))
+    pdf_dir = settings.PDF_OUTPUT_DIR
+    if not os.path.isdir(pdf_dir):
+        return []
+
+    legacy = re.compile(rf"FIR_{str(case_id)[:8]}{_PDF_STAMP}")
+    paths = [
+        os.path.join(pdf_dir, name)
+        for name in sorted(os.listdir(pdf_dir)) if legacy.fullmatch(name)
+    ]
+    return [path for path in paths if os.path.isfile(path)]
+
+
+def find_case_files(case_id: UUID) -> List[str]:
     """
     Return the existing files that belong to a case (audio and generated PDFs).
     Missing files are simply not listed.
@@ -101,7 +128,7 @@ def find_case_files(case_id: UUID, db: Optional[Session] = None) -> List[str]:
         if os.path.isfile(path):
             files.append(path)
 
-    return files + find_case_pdfs(case_id, db)
+    return files + find_case_pdfs(case_id)
 
 
 def _find_stale_staged_files(case_id: UUID) -> List[str]:
@@ -118,7 +145,7 @@ def _find_stale_staged_files(case_id: UUID) -> List[str]:
 
     pdf_dir = settings.PDF_OUTPUT_DIR
     if os.path.isdir(pdf_dir):
-        pattern = re.compile(rf"FIR_{case_id}_\d{{8}}_\d{{6}}\.pdf{re.escape(STAGED_SUFFIX)}")
+        pattern = re.compile(rf"FIR_{case_id}{_PDF_STAMP_TOKEN}{re.escape(STAGED_SUFFIX)}")
         for name in sorted(os.listdir(pdf_dir)):
             path = os.path.join(pdf_dir, name)
             if pattern.fullmatch(name) and os.path.isfile(path):
@@ -162,7 +189,7 @@ def delete_case_and_files(db: Session, case: Any) -> Dict[str, int]:
     stale_staged = _find_stale_staged_files(case_id)
 
     try:
-        for path in find_case_files(case_id, db):
+        for path in find_case_files(case_id):
             staged_path = path + STAGED_SUFFIX
             os.replace(path, staged_path)
             staged[path] = staged_path
@@ -205,4 +232,11 @@ def delete_case_and_files(db: Session, case: Any) -> Dict[str, int]:
         "Case %s deleted: files_deleted=%d files_pending_cleanup=%d",
         case_id, deleted, pending
     )
+    legacy_left = len(find_legacy_pdf_candidates(case_id))
+    if legacy_left:
+        logger.warning(
+            "Case %s deleted: %d legacy PDF(s) sharing its eight-character prefix "
+            "were left untouched (ownership cannot be established; review manually)",
+            case_id, legacy_left
+        )
     return {"files_deleted": deleted, "files_pending_cleanup": pending}
