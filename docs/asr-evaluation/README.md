@@ -4,8 +4,8 @@ Standards and tooling for preparing the controlled Hindi, English and
 Hinglish corpus that will be used to benchmark local ASR engines for CaseSync.
 
 **The corpus itself does not exist yet and is never stored in this
-repository.** This directory contains only documentation, schemas, a validator
-and its tests. Nothing here is imported by the CaseSync application.
+repository.** This directory contains only documentation, schemas, a
+validator, an intake tool and their tests. Nothing here is imported by the CaseSync application.
 
 ## Contents
 
@@ -18,6 +18,9 @@ and its tests. Nothing here is imported by the CaseSync application.
 | `entity_annotation_schema.json` | JSON Schema for `<recording_id>.entities.json` |
 | `dataset_validator.py` | Read-only dataset validator (Python standard library only) |
 | `tests/test_dataset_validator.py` | Validator tests on synthetic fixtures |
+| `dataset_intake.py`, `intake_audio.py`, `intake_manifest.py`, `intake_fs.py` | Incremental intake of new recordings: validation, conversion to the standardized WAV, checksums, and either formal registration (documented consent) or pilot staging outside the dataset (consent pending). Needs FFmpeg |
+| `dataset_intake.md` | How to run the intake, formal acceptance versus pilot staging, reports, errors and recovery |
+| `tests/test_dataset_intake.py` | Intake tests on synthetic tones |
 
 Recording preparation (templates and plans; no participant has been recorded):
 
@@ -101,6 +104,42 @@ found and removed.
 The validator never modifies the dataset. `--json-report` is refused if the
 path is inside the dataset anywhere other than `results/`.
 
+## Taking in recordings
+
+New recordings are placed in `<dataset>/incoming/`. Check them first; this
+writes nothing:
+
+```
+python docs/asr-evaluation/dataset_intake.py /path/to/casesync-asr-evaluation --dry-run
+```
+
+What happens next depends on consent:
+
+- **Consent pending: pilot staging.** The recordings are copied and converted
+  into a separate directory outside the dataset. They are not registered and
+  are not dataset recordings.
+
+  ```
+  python docs/asr-evaluation/dataset_intake.py /path/to/casesync-asr-evaluation \
+      --pending-staging-dir /path/to/casesync-pilot-staging
+  ```
+
+- **Consent documented: formal acceptance.** Only for recordings whose signed
+  consent form is on file, named one by one with `--only`. The tool refuses a
+  granted consent status without `--only`, and never registers a recording
+  whose consent is pending. See `dataset_intake.md`, section 5, for the
+  command.
+
+`granted_local_and_external` applies to one recording and the one provider
+named on its form. The initial benchmark is local-only regardless.
+
+The intake is incremental: registered and staged recordings are skipped and
+never overwritten. An ID named with `--only` that is neither in `incoming/`
+nor already registered is reported as a failure. Everything it creates is readable by the owner only (directories
+`0700`, files `0600`). It requires FFmpeg and ffprobe on `PATH`. Reports,
+error codes, permissions, recovery steps and known limitations are in
+`dataset_intake.md`.
+
 ## Consent and privacy summary
 
 The authoritative text is `dataset_specification.md`, section 8. In short,
@@ -146,8 +185,9 @@ real recording, and they are separate from the backend test suite
    invented details and placeholder phone numbers.
 3. Record 24 recordings (or the 12-recording fallback) from consenting
    speakers.
-4. Place originals in `audio/original/`, create the standardized WAVs, and
-   fill in `manifest.csv`.
+4. Put the recordings in `incoming/` and, for each recording with signed
+   consent, run `dataset_intake.py` with `--consent-status` and `--only`. It
+   fills `audio/original/`, `audio/normalized/` and `manifest.csv`.
 5. Transcribe, review and adjudicate each recording, then annotate entities.
 6. Generate `checksums/SHA256SUMS`, set `annotation_status` to `frozen`, and
    run the validator in default mode.
