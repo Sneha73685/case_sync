@@ -19,6 +19,34 @@ and its tests. Nothing here is imported by the CaseSync application.
 | `dataset_validator.py` | Read-only dataset validator (Python standard library only) |
 | `tests/test_dataset_validator.py` | Validator tests on synthetic fixtures |
 
+Recording preparation (templates and plans; no participant has been recorded):
+
+| File | Purpose |
+|---|---|
+| `participant_information_and_consent.md` | Participant information sheet and consent form template, with fields the project owner must complete |
+| `fictional_scenario_bank.md` | Eight fictional complaint-style scenarios (SCN-01 to SCN-08) with language notes and entity coverage |
+| `recording_instructions.md` | Participant-facing instructions for making and handing over recordings |
+| `recording_coverage_matrix.csv` | Which speaker records which scenario in which language and noise condition |
+| `recording_preparation_checklist.md` | Project-owner checklist from consent to hand-over for annotation |
+
+Policies fixed for the initial benchmark:
+
+- **Local-only.** No recording is sent to Deepgram or any other external
+  provider. The consent form keeps an optional section for a possible later
+  comparison; it needs separate authorisation for each specific recording and
+  one named provider, and a blank or unticked section means external
+  processing is prohibited.
+- **Publication.** Aggregate anonymised benchmark metrics may appear in
+  academic reports and research papers. Raw recordings and identifiable
+  transcripts are not published. Transcript excerpts need separate optional
+  consent.
+- **Rotation.** Eight speakers each record one Hindi, one English and one
+  Hinglish recording about three different scenarios. Scenario and speaker
+  variation must be taken into account when reading language-specific
+  results; see the methodological note in `fictional_scenario_bank.md`.
+- The consent form is a template with owner fields still to be completed. It
+  does not claim any institutional or ethics approval.
+
 ## Dataset location
 
 The dataset lives outside this repository, outside `backend/uploads/`, and
