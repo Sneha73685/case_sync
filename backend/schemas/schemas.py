@@ -69,7 +69,10 @@ class TranscriptCreate(TranscriptBase):
 
 
 class TranscriptResponse(TranscriptBase):
-    """Schema for transcript response."""
+    """
+    One transcript version. The first six fields are the original response;
+    the version fields were added compatibly.
+    """
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
@@ -77,6 +80,32 @@ class TranscriptResponse(TranscriptBase):
     audio_filename: Optional[str] = None
     duration_seconds: Optional[str] = None
     created_at: datetime
+
+    version_number: Optional[int] = Field(None, description="1, 2, 3 ... within the case")
+    origin: Optional[str] = Field(
+        None, description="ASR_ORIGINAL, HUMAN_CORRECTION or LEGACY_UNVERSIONED")
+    parent_version_id: Optional[UUID] = Field(
+        None, description="The version a correction was made from")
+    is_current: Optional[bool] = Field(
+        None, description="True for the highest-numbered version of the case")
+    author_label: Optional[str] = Field(
+        None, description="Free-text label typed by whoever made a correction; not an identity")
+    identity_assurance: Optional[str] = Field(
+        None, description="UNAUTHENTICATED for human corrections: nobody is authenticated")
+    correction_reason: Optional[str] = None
+    asr_metadata: Optional[Any] = Field(
+        None, description="Allowlisted ASR execution metadata (ASR_ORIGINAL versions only)")
+    version_created: Optional[bool] = Field(
+        None, description="Correction responses only: false when the text was identical "
+                          "to the current version and nothing was stored")
+
+
+class TranscriptVersionListResponse(BaseModel):
+    """Complete version history of a case's transcript, oldest first."""
+    case_id: UUID
+    current_version: int
+    total: int
+    versions: List[TranscriptResponse]
 
 
 class TranscriptUpdate(BaseModel):
@@ -169,6 +198,8 @@ class AudioUploadResponse(BaseModel):
     transcript: str
     detected_language: LanguageEnum
     audio_filename: str
+    transcript_id: Optional[UUID] = None
+    transcript_version: Optional[int] = None
 
 
 # ============== NER Extraction Schemas ==============

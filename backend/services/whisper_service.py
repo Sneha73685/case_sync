@@ -154,7 +154,13 @@ class DeepgramService:
 
                     result = await response.json()
 
-                    return self._process_deepgram_response(result)
+                    processed = self._process_deepgram_response(result)
+                    # Execution metadata for provenance (additive keys). Only
+                    # request parameters: never headers or the API key.
+                    processed['model'] = params.get('model')
+                    processed['requested_language'] = params.get('language')
+                    processed['request_options'] = dict(params)
+                    return processed
 
         except aiohttp.ClientError as e:
             raise Exception(f"Network error during transcription: {str(e)}")
@@ -213,7 +219,9 @@ class DeepgramService:
                 'duration': duration,
                 'word_count': word_count,
                 'is_real': True,
-                'service': 'deepgram'
+                'service': 'deepgram',
+                # The engine's own language report, before it is reduced to hi/en
+                'reported_language': metadata.get('detected_language'),
             }
 
         except Exception as e:

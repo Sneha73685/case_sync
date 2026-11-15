@@ -1,0 +1,171 @@
+# Database migrations (Alembic)
+
+Schema changes to the CaseSync database are made through the revisions in
+`versions/`. This directory is named `migrations`, not `alembic`, because a
+local `alembic/` folder would shadow the installed Alembic package.
+
+| File | Purpose |
+|---|---|
+| `../alembic.ini` | Script location only. Contains no database URL |
+| `env.py` | Migration environment. Takes the URL from `core.config.settings`, the same source as the application |
+| `versions/0001_baseline.py` | The four-table schema (`cases`, `transcripts`, `entities`, `fir_drafts`) exactly as `create_all()` produced it before migrations were introduced. **Frozen: never edit it** |
+| `versions/0002_transcript_versions.py` | Turns each `transcripts` row into one immutable version (M1.2). SQLite only |
+
+Run every command from `backend/`. The database URL and the `.env` file are
+both resolved relative to the working directory, so a command run from
+anywhere else would act on a different (new, empty) database.
+
+## Current status (M1.2)
+
+- Revisions `0001_baseline` and `0002_transcript_versions` exist and are
+  tested (`tests/test_migrations.py`, `tests/test_transcript_versions.py`),
+  on disposable databases only.
+- **`backend/casesync.db` has been adopted**: verified against the
+  baseline, backed up, stamped at `0001_baseline` and upgraded to
+  `0002_transcript_versions` on 2026-11-15
+  (`docs/architecture/m1_2_1_database_adoption_execution_report.md`).
+  No other installation (Docker volume, PostgreSQL) has been touched; each
+  still needs its own adoption.
+- **The models describe the `0002` schema.** The application cannot read or
+  write transcripts in a database that is still at the pre-migration
+  schema: such a database must be adopted (below) and upgraded to head
+  first. Startup does not detect this yet.
+- The application still calls `create_all()` at startup (see "Startup
+  transition" below). It does not run migrations. On a new, empty database
+  `create_all()` builds the current schema including the triggers.
+- Application connections to SQLite now enforce foreign keys
+  (`database.py`). Migrations run with enforcement off and check integrity
+  themselves.
+
+## Transcript versions (`0002_transcript_versions`)
+
+- Every row of `transcripts` is one version: `version_number` (1, 2, ...),
+  `origin` (`ASR_ORIGINAL`, `HUMAN_CORRECTION`, `LEGACY_UNVERSIONED`) and,
+  for corrections, `parent_version_id`.
+- Rows that exist when the migration runs become version 1 with origin
+  `LEGACY_UNVERSIONED`. They are never labelled `ASR_ORIGINAL`, and no ASR
+  metadata or author is invented for them. Text is copied unchanged.
+- The migration stops, changing nothing, if the foreign-key check finds a
+  violation (it reports only the count) or if a case has more than one
+  transcript row. It repairs and deletes nothing.
+- Three triggers are created as the last step: `transcripts_reject_update`
+  (no row can be updated), `transcripts_reject_replace` (an insert that
+  collides with an existing version's `id` or `(case_id, version_number)`
+  is aborted before SQLite resolves the conflict, so `INSERT OR REPLACE`
+  and `REPLACE INTO` cannot swap a row out) and
+  `transcripts_parent_is_previous_version` (a
+  correction's parent must be the previous version of the same case). There
+  is no delete trigger. `parent_version_id` uses `ON DELETE RESTRICT`: a
+  version that a later correction refers to cannot be deleted on its own.
+  Deleting a case through the application still removes all its versions.
+- **Any later revision that rebuilds `transcripts` must drop all three
+  triggers first and recreate them as its last step**, and must not use Alembic batch
+  mode with reflection (it would turn the declared `UUID` type into
+  `NUMERIC`). Use `0002` as the pattern.
+- Downgrade to the baseline is allowed only while every transcript is a
+  version-1 `LEGACY_UNVERSIONED` row; otherwise restore from a backup.
+- Limits of the triggers: they protect against changing or replacing a
+  row, not against someone with direct database access who drops a trigger
+  or deletes an unreferenced version and inserts a different one in its
+  place (deletion is deliberately not restricted).
+
+## Fresh installations
+
+A fresh installation has no database file yet (or an empty database).
+
+```
+cd backend
+alembic upgrade head
+```
+
+This creates the tables and triggers and records the revision in
+`alembic_version`.
+Running it again changes nothing. Start the application afterwards as usual.
+
+Until the startup transition below is made, a fresh install that skips this
+command still works (startup creates the tables), but it then counts as an
+existing unmanaged database and must go through the adoption procedure.
+
+## Existing installations (adoption)
+
+An existing database has the tables but no `alembic_version` table.
+`alembic upgrade` and `alembic stamp` both **refuse** such a database and
+change nothing. This is deliberate: stamping records "this database has the
+baseline schema", which must be proven first.
+
+Each installation is adopted separately (local SQLite file, Docker volume,
+any PostgreSQL database). Procedure, each step stopping on failure:
+
+1. **Identify the installation.** Confirm which database the command will
+   act on (dialect and location), and that it is the intended one.
+2. **Verify its schema against the baseline.** Build `0001_baseline` in a
+   scratch database of the same dialect and compare schema metadata only
+   (tables, columns, types, nullability, keys, foreign keys with their
+   `ON DELETE`, indexes, triggers). No application rows are read.
+3. **Stop if any difference is found.** Drift is resolved by an explicit,
+   reviewed change, never by stamping anyway.
+4. **Back up and verify the backup.** With the application stopped, copy the
+   database to a protected location outside the repository; record its size
+   and SHA-256 and run an integrity check on the copy.
+5. **Obtain owner approval** for this installation.
+6. **Stamp the baseline.** This writes only the `alembic_version` table; no
+   existing table is created, altered or dropped.
+7. **Verify the stamped database.** Revision is `0001_baseline`; every other
+   table is identical to before.
+8. **Upgrade to head** (`alembic upgrade head`), after a fresh verified
+   backup and with the application stopped. Then start the application.
+
+`adopt_database.py` performs steps 2, 3, 6 and 7 in one invocation, so the
+stamp cannot happen without the checks, and step 8 with its own
+verification. The database is always named explicitly:
+
+```
+cd backend
+python adopt_database.py verify  <database file>
+python adopt_database.py stamp   <database file> --expect-sha256 <hex> --backup <backup file>
+python adopt_database.py upgrade <database file>
+```
+
+`stamp` refuses unless the file's checksum is the reviewed one, the backup
+exists and is itself a sound baseline database, and the database verifies
+against the baseline at that moment. It reports schema differences and
+counts only, never rows. The migration environment allows stamping an
+unmanaged database only when the calling code sets
+`config.attributes["baseline_verified"] = True`, which this tool does after
+all checks have passed and which cannot be done from the `alembic` command
+line.
+
+## Startup transition (not done yet)
+
+Today `init_db()` (`database.py`) calls `Base.metadata.create_all()`. It is
+reached from application startup (`main.py`, lifespan), from the test
+fixture `db` (`tests/conftest.py`) and from a manual step in `README.md`.
+`drop_db()` (`drop_all()`) has no caller.
+
+`create_all()` creates missing tables and never alters existing ones. Once a
+later revision changes a table, it would leave an un-migrated database in a
+hybrid state. The planned transition, in a separately reviewed checkpoint
+**after** every existing database to be kept has been stamped:
+
+1. Startup stops calling `init_db()`. It performs a read-only check that the
+   database's `alembic_version` equals the code's head revision, and refuses
+   to start otherwise. It never migrates and never creates tables.
+2. The `db` test fixture builds its schema with `alembic upgrade head`.
+3. Setup scripts, `README.md`, `DATABASE_SETUP.md` and the Docker procedure
+   use `alembic upgrade head` for fresh installs.
+
+Doing step 1 before adoption would make the current, unstamped database
+unusable, which is why it is not part of M1.1.
+
+## Rules for new revisions
+
+- One revision per reviewed schema change; revision IDs continue the
+  sequence (`0002_...`).
+- Review autogenerated operations before accepting them. On SQLite,
+  autogenerate reports the `UUID` columns as changed type (SQLite reflects
+  them as `NUMERIC`); that report is an artefact, not a change.
+- On SQLite a migration runs in one transaction: if it fails, nothing of it
+  remains. Take a verified backup before migrating a database with data
+  regardless.
+- Downgrading below the baseline drops all tables and is refused while any
+  of them contains data.

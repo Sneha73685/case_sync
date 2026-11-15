@@ -13,6 +13,7 @@ from sqlalchemy import desc
 from database import get_db
 from models.models import Case, FIRDraft, CaseStatusEnum, Entity, Transcript
 from services.case_files import delete_case_and_files
+from services.transcript_versions import current_transcript_response
 from schemas.schemas import (
     ReviewStatusUpdate, ReviewResponse, CaseResponse, CaseListResponse,
     CaseDetailResponse, FIRDraftResponse, EntityResponse, TranscriptResponse,
@@ -241,13 +242,13 @@ async def get_case_detail(
         raise HTTPException(status_code=404, detail="Case not found")
 
     # Get related data
-    transcript = db.query(Transcript).filter(Transcript.case_id == case_uuid).first()
+    transcript = current_transcript_response(db, case_uuid)  # highest version number
     entity = db.query(Entity).filter(Entity.case_id == case_uuid).first()
     fir_draft = db.query(FIRDraft).filter(FIRDraft.case_id == case_uuid).first()
 
     return CaseDetailResponse(
         case=CaseResponse.model_validate(case),
-        transcript=TranscriptResponse.model_validate(transcript) if transcript else None,
+        transcript=transcript,
         entities=EntityResponse.model_validate(entity) if entity else None,
         fir_draft=FIRDraftResponse.model_validate(fir_draft) if fir_draft else None
     )

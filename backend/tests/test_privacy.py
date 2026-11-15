@@ -226,6 +226,7 @@ def test_no_endpoint_takes_sensitive_text_as_a_url_parameter(client):
     sensitive = {
         "content", "officer_notes", "notes", "text", "transcript", "incident",
         "complainant_name", "complainant_address", "officer_name", "person_names",
+        "author_label", "reason", "correction_reason",
     }
     schema = client.get("/openapi.json").json()
     checked = 0

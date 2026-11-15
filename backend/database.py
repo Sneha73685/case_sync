@@ -5,7 +5,7 @@ Handles SQLAlchemy engine, session management, and database dependencies.
 
 import logging
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session
 from typing import Generator
@@ -36,6 +36,16 @@ else:
         echo=settings.DEBUG,  # Log SQL queries in debug mode
         hide_parameters=True  # Never log bound values (transcripts, names)
     )
+
+if engine.dialect.name == "sqlite":
+    # SQLite does not enforce foreign keys unless each connection asks for it.
+    # Without this, ON DELETE RESTRICT on transcript versions would do nothing.
+    @event.listens_for(engine, "connect")
+    def _enforce_sqlite_foreign_keys(dbapi_connection, _record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
 
 # SessionLocal class for creating database sessions
 # autocommit=False: Manual transaction control

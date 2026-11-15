@@ -87,7 +87,7 @@ def db():
 @pytest.fixture()
 def make_case(db):
     """Create a synthetic case with transcript (and optionally entities)."""
-    from models.models import Case, Entity, LanguageEnum, Transcript
+    from models.models import Case, Entity, LanguageEnum, Transcript, TranscriptOrigin
 
     def _make(language="en", entities=None, text="Synthetic transcript.", case_id=None):
         case = Case(language=LanguageEnum(language))
@@ -95,7 +95,10 @@ def make_case(db):
             case.id = case_id
         db.add(case)
         db.flush()
-        db.add(Transcript(case_id=case.id, text=text, audio_filename="synthetic.wav"))
+        db.add(Transcript(
+            case_id=case.id, version_number=1, origin=TranscriptOrigin.ASR_ORIGINAL,
+            text=text, audio_filename="synthetic.wav",
+        ))
         if entities is not None:
             db.add(Entity(
                 case_id=case.id,

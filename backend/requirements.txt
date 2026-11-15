@@ -8,6 +8,7 @@ uvicorn[standard]>=0.24.0
 # Database
 sqlalchemy>=2.0.0
 psycopg2-binary>=2.9.0
+alembic>=1.13.0,<2.0  # schema migrations (see migrations/README.md)
 
 # Data Validation
 pydantic>=2.0.0

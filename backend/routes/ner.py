@@ -14,6 +14,7 @@ from schemas.schemas import (
     EntityResponse, EntityUpdate, NERExtractionRequest, NERExtractionResponse
 )
 from services.ner_service import ner_service
+from services.transcript_versions import get_current_transcript
 from core.errors import internal_error
 
 logger = logging.getLogger(__name__)
@@ -60,7 +61,8 @@ async def extract_entities(
         text_to_process = request.text
     else:
         # Get text from stored transcript
-        transcript = db.query(Transcript).filter(Transcript.case_id == case_uuid).first()
+        # The current version (highest version number), not an arbitrary one
+        transcript = get_current_transcript(db, case_uuid)
         if not transcript:
             raise HTTPException(status_code=404, detail="Transcript not found for this case")
         text_to_process = transcript.text

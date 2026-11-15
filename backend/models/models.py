@@ -4,7 +4,7 @@ SQLAlchemy ORM models for the FIR generation system.
 
 Tables:
 - Case: Main case record with language and status
-- Transcript: Audio transcription text
+- Transcript: One immutable version of a case's transcript
 - Entity: Extracted named entities (persons, locations, dates)
 - FIRDraft: Generated FIR content with review status
 """
@@ -12,10 +12,11 @@ Tables:
 import uuid
 from datetime import datetime
 from sqlalchemy import (
-    Column, String, Text, DateTime, Enum, ForeignKey, JSON
+    CheckConstraint, Column, DDL, DateTime, Enum, ForeignKey, Integer, JSON,
+    String, Text, UniqueConstraint, event
 )
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import object_session, relationship
 import enum
 
 from database import Base
@@ -73,10 +74,12 @@ class Case(Base):
     )
     
     # Relationships
-    transcript = relationship(
+    # Every transcript version of the case, oldest first. Deleting the case
+    # deletes all of its versions (newest first, see Transcript.parent).
+    transcripts = relationship(
         "Transcript",
         back_populates="case",
-        uselist=False,
+        order_by="Transcript.version_number",
         cascade="all, delete-orphan"
     )
     entities = relationship(
@@ -92,17 +95,86 @@ class Case(Base):
         cascade="all, delete-orphan"
     )
     
+    @property
+    def transcript(self):
+        """The current (highest-numbered) transcript version, or None."""
+        return self.transcripts[-1] if self.transcripts else None
+
     def __repr__(self):
         return f"<Case(id={self.id}, language={self.language}, status={self.status})>"
 
 
+class TranscriptOrigin:
+    """
+    Where a transcript version came from. Stored as text and constrained by
+    the database to exactly these values.
+    """
+    # Output of the ASR engine, stored by the upload operation and by nothing else.
+    ASR_ORIGINAL = "ASR_ORIGINAL"
+    # A correction made by a person from an identified parent version.
+    HUMAN_CORRECTION = "HUMAN_CORRECTION"
+    # A transcript that existed before versioning. Its text could have been
+    # edited in place, so it is never presented as original ASR output.
+    # Written only by migration 0002_transcript_versions.
+    LEGACY_UNVERSIONED = "LEGACY_UNVERSIONED"
+
+    ALL = (ASR_ORIGINAL, HUMAN_CORRECTION, LEGACY_UNVERSIONED)
+
+
+class IdentityAssurance:
+    """How far the author of a human correction has been identified."""
+    # The only level that exists: nobody is authenticated in this system.
+    UNAUTHENTICATED = "UNAUTHENTICATED"
+
+
+class ImmutableTranscriptError(RuntimeError):
+    """Raised when code tries to change a stored transcript version."""
+
+
 class Transcript(Base):
     """
-    Stores the raw transcription from Whisper ASR.
-    One transcript per case.
+    One immutable version of a case's transcript.
+
+    Version 1 is the ASR output (or a legacy transcript); every later version
+    is a human correction that names the version it was made from. Rows are
+    inserted and never updated: an ORM guard below and database triggers
+    reject any change. A correction is a new row.
     """
     __tablename__ = "transcripts"
-    
+    __table_args__ = (
+        UniqueConstraint("case_id", "version_number",
+                         name="uq_transcripts_case_id_version_number"),
+        CheckConstraint("version_number >= 1",
+                        name="ck_transcripts_version_number_positive"),
+        CheckConstraint(
+            "origin IN ('ASR_ORIGINAL', 'HUMAN_CORRECTION', 'LEGACY_UNVERSIONED')",
+            name="ck_transcripts_origin_valid"),
+        CheckConstraint(
+            "origin <> 'HUMAN_CORRECTION' OR parent_version_id IS NOT NULL",
+            name="ck_transcripts_correction_has_parent"),
+        CheckConstraint(
+            "(version_number = 1) = (parent_version_id IS NULL)",
+            name="ck_transcripts_only_first_version_has_no_parent"),
+        CheckConstraint(
+            "(origin = 'HUMAN_CORRECTION') = (version_number > 1)",
+            name="ck_transcripts_later_versions_are_corrections"),
+        CheckConstraint(
+            "parent_version_id IS NULL OR parent_version_id <> id",
+            name="ck_transcripts_not_its_own_parent"),
+        CheckConstraint(
+            "identity_assurance IS NULL OR identity_assurance IN ('UNAUTHENTICATED')",
+            name="ck_transcripts_identity_assurance_valid"),
+        CheckConstraint(
+            "(origin = 'HUMAN_CORRECTION') = (identity_assurance IS NOT NULL)",
+            name="ck_transcripts_identity_assurance_on_corrections_only"),
+        CheckConstraint(
+            "origin = 'HUMAN_CORRECTION' OR (author_label IS NULL AND correction_reason IS NULL)",
+            name="ck_transcripts_author_fields_on_corrections_only"),
+        CheckConstraint(
+            "asr_metadata IS NULL OR origin = 'ASR_ORIGINAL'",
+            name="ck_transcripts_asr_metadata_on_asr_original_only"),
+    )
+
     id = Column(
         UUID(as_uuid=True),
         primary_key=True,
@@ -113,8 +185,30 @@ class Transcript(Base):
         UUID(as_uuid=True),
         ForeignKey("cases.id", ondelete="CASCADE"),
         nullable=False,
-        unique=True,
         index=True
+    )
+    # No default on version_number or origin: whoever creates a version must
+    # state what it is.
+    version_number = Column(
+        Integer,
+        nullable=False,
+        comment="1, 2, 3 ... within a case; defines version order"
+    )
+    parent_version_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            "transcripts.id",
+            name="fk_transcripts_parent_version_id",
+            ondelete="RESTRICT"
+        ),
+        nullable=True,
+        index=True,
+        comment="The exact version this one was made from; NULL only for version 1"
+    )
+    origin = Column(
+        String(32),
+        nullable=False,
+        comment="ASR_ORIGINAL, HUMAN_CORRECTION or LEGACY_UNVERSIONED"
     )
     text = Column(
         Text,
@@ -131,17 +225,108 @@ class Transcript(Base):
         nullable=True,
         comment="Audio duration in seconds"
     )
+    asr_metadata = Column(
+        JSON(none_as_null=True),
+        nullable=True,
+        comment="ASR execution metadata; only on ASR_ORIGINAL rows"
+    )
+    author_label = Column(
+        String(255),
+        nullable=True,
+        comment="Free-text label of whoever made a correction; not an identity"
+    )
+    identity_assurance = Column(
+        String(32),
+        nullable=True,
+        comment="UNAUTHENTICATED for human corrections; NULL otherwise"
+    )
+    correction_reason = Column(
+        Text,
+        nullable=True,
+        comment="Optional reason given for a correction"
+    )
     created_at = Column(
         DateTime,
         default=datetime.utcnow,
         nullable=False
     )
-    
+
     # Relationship back to case
-    case = relationship("Case", back_populates="transcript")
-    
+    case = relationship("Case", back_populates="transcripts")
+
+    # The version this one was made from. Declaring it lets the session
+    # insert a parent before its correction and delete a correction before
+    # its parent, which ON DELETE RESTRICT requires.
+    parent = relationship("Transcript", remote_side=[id])
+
     def __repr__(self):
-        return f"<Transcript(id={self.id}, case_id={self.case_id})>"
+        return (
+            f"<Transcript(id={self.id}, case_id={self.case_id}, "
+            f"version={self.version_number}, origin={self.origin})>"
+        )
+
+
+@event.listens_for(Transcript, "before_update")
+def _reject_transcript_update(_mapper, _connection, target):
+    """Application-level immutability: a stored version is never changed."""
+    if object_session(target).is_modified(target, include_collections=False):
+        raise ImmutableTranscriptError(
+            "Transcript versions are immutable; create a new version instead."
+        )
+
+
+# Database-level safeguards (SQLite). Migration 0002_transcript_versions
+# creates the same triggers; a test keeps the definitions identical.
+TRANSCRIPT_TRIGGER_NO_UPDATE = """\
+CREATE TRIGGER transcripts_reject_update
+BEFORE UPDATE ON transcripts
+BEGIN
+    SELECT RAISE(ABORT, 'transcript versions are immutable');
+END"""
+
+TRANSCRIPT_TRIGGER_PARENT_IS_PREVIOUS_VERSION = """\
+CREATE TRIGGER transcripts_parent_is_previous_version
+BEFORE INSERT ON transcripts
+WHEN NEW.parent_version_id IS NOT NULL
+ AND NOT EXISTS (
+    SELECT 1 FROM transcripts AS parent
+    WHERE parent.id = NEW.parent_version_id
+      AND parent.case_id = NEW.case_id
+      AND parent.version_number = NEW.version_number - 1
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'transcript parent must be the previous version of the same case');
+END"""
+
+# INSERT OR REPLACE (and REPLACE INTO) would delete a conflicting row and
+# insert another without any UPDATE, so the update trigger alone does not
+# stop it. A BEFORE INSERT trigger runs before SQLite resolves the conflict
+# and aborts the statement while the existing row is still in place.
+TRANSCRIPT_TRIGGER_NO_REPLACE = """\
+CREATE TRIGGER transcripts_reject_replace
+BEFORE INSERT ON transcripts
+WHEN EXISTS (
+    SELECT 1 FROM transcripts AS existing
+    WHERE existing.id = NEW.id
+       OR (existing.case_id = NEW.case_id
+           AND existing.version_number = NEW.version_number)
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'transcript versions are immutable: an existing version cannot be replaced');
+END"""
+
+TRANSCRIPT_TRIGGERS = (
+    TRANSCRIPT_TRIGGER_NO_UPDATE,
+    TRANSCRIPT_TRIGGER_NO_REPLACE,
+    TRANSCRIPT_TRIGGER_PARENT_IS_PREVIOUS_VERSION,
+)
+
+for _trigger in TRANSCRIPT_TRIGGERS:
+    event.listen(
+        Transcript.__table__,
+        "after_create",
+        DDL(_trigger).execute_if(dialect="sqlite"),
+    )
 
 
 class Entity(Base):
