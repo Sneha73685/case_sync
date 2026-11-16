@@ -1,440 +1,279 @@
-# CaseSync - FIR Management System
+# CaseSync - AI-Assisted FIR Drafting
 
 ## Overview
 
-CaseSync is a comprehensive digital solution for First Information Report (FIR) management, designed specifically for law enforcement agencies. The system automates the process of creating, reviewing, and managing FIRs using advanced speech-to-text technology, natural language processing, and provides complete workflow management including draft deletion and case rejection capabilities.
+CaseSync helps police personnel prepare a First Information Report (FIR) draft from a recorded complaint. An audio recording is transcribed, names, places and dates are picked out of the transcript as suggestions, and a structured draft is produced from a fixed template. An officer then checks and edits the draft, marks it reviewed, approves it and downloads it as a PDF.
 
-## Key Features
+The system produces drafts. It does not register or approve an FIR by itself: review and approval are explicit actions by a person, and information that is missing from the complaint is marked as missing in the draft, never filled in.
 
-- **Audio-to-Text Conversion**: Upload audio recordings and automatically generate text transcriptions using Deepgram API
-- **Intelligent Form Population**: AI-powered extraction of key information from audio recordings
-- **Multi-language Support**: Handle recordings in multiple languages (English, Hindi)
-- **Complete Officer Review System**: Dedicated review workflow with approve, reject, and edit capabilities
-- **Draft Management**: Delete draft FIRs before submission
-- **Status Workflow**: DRAFT → REVIEWED → APPROVED/REJECTED status transitions
-- **Enhanced Dashboard**: Statistics grid showing all case statuses including rejected cases
-- **PDF Report Generation**: Create professional PDF reports for approved FIRs
-- **Secure File Management**: Organized storage and retrieval of audio files and documents
-- **Batch Automation**: Windows batch files for complete project lifecycle management
+This is an undergraduate project under development. Read [Current limitations](#current-limitations) before relying on any part of it.
 
-## Technology Stack
+## What works today
+
+- **Audio upload and transcription**: upload a recording (WAV, MP3, M4A, WebM, OGG; the API also accepts FLAC and MP4, up to 50 MB). It is transcribed by the Deepgram API with automatic Hindi/English detection.
+- **Entity suggestions**: person names, locations and dates/times are extracted from the transcript. The officer can correct the lists.
+- **Template-based FIR draft**: generated in English or Hindi from a fixed template. Values that are absent or unconfirmed are printed as explicit markers such as `[Not found in complaint]` or `[Unresolved - officer to confirm]`.
+- **Review workflow**: DRAFT, REVIEWED, APPROVED, REJECTED, enforced by the server (see [Review workflow](#review-workflow)).
+- **Recovery of partly processed cases**: if extraction or draft generation did not complete, the case page offers the missing step again without a new upload.
+- **PDF download** of the draft, in English and Hindi.
+- **Dashboard**: case list with status and language filters, counts per status, deletion of draft cases.
+- **Transcript versions**: the original transcript is never changed; a correction is stored as a new version (API only, see limitations).
+
+## Technology
 
 ### Backend
 
-- **FastAPI**: Modern, fast web framework for building APIs with Python 3.7+
-- **SQLite**: Lightweight, serverless database for efficient data storage
-- **SQLAlchemy**: Python SQL toolkit and Object-Relational Mapping (ORM) library
-- **Deepgram API**: Real-time speech-to-text service with high accuracy
-- **BERT NER**: Pre-trained multilingual NLP model for named entity recognition
-- **ReportLab**: Library for generating PDF documents
+- **Python 3.10+**, **FastAPI**
+- **SQLite** through **SQLAlchemy**, schema managed by **Alembic** migrations
+- **Deepgram API** (external service) for speech-to-text, called over HTTPS
+- **Entity extraction**: the pre-trained English model `dslim/bert-base-NER` (Hugging Face `transformers`) plus regular-expression patterns. The model is English only; Hindi text is covered by the patterns alone. The `NER_MODEL` setting is not used by the code.
+- **ReportLab** with **uharfbuzz** (HarfBuzz text shaping) and the bundled **Mukta** fonts for PDFs
 
 ### Frontend
 
-- **React**: JavaScript library for building user interfaces
-- **Vite**: Next-generation frontend tooling for fast development
-- **Tailwind CSS**: Utility-first CSS framework for rapid UI development
-- **Zustand**: Small, fast, and scalable state-management solution
+- **React 18**, **Vite**, **Tailwind CSS**, **Zustand**, **axios**
 
-### AI/ML Stack
-
-- **Deepgram SDK**: Real-time speech recognition and transcription
-- **BERT**: `dslim/bert-base-NER` for multilingual entity extraction
-- **NER Pipeline**: Automated named entity recognition for FIR data
-
-## Project Structure
+## Project structure
 
 ```
-CaseSync/
+case_sync/
 ├── backend/
-│   ├── main.py                 # FastAPI application entry point
-│   ├── database.py             # Database configuration and connection
-│   ├── requirements.txt        # Python dependencies
-│   ├── casesync.db            # SQLite database file
-│   ├── core/
-│   │   ├── __init__.py
-│   │   └── config.py          # Application configuration with Deepgram settings
-│   ├── models/
-│   │   ├── __init__.py
-│   │   └── models.py          # SQLAlchemy models with REJECTED status
-│   ├── routes/
-│   │   ├── __init__.py
-│   │   ├── upload.py          # File upload endpoints
-│   │   ├── fir.py             # FIR management endpoints
-│   │   ├── review.py          # Officer review endpoints with delete/reject
-│   │   ├── pdf.py             # PDF generation endpoints
-│   │   └── ner.py             # Named Entity Recognition endpoints
-│   ├── schemas/
-│   │   ├── __init__.py
-│   │   └── schemas.py         # Pydantic models for API validation
+│   ├── main.py                  # FastAPI application
+│   ├── database.py              # Engine and sessions
+│   ├── alembic.ini, migrations/ # Schema migrations (see migrations/README.md)
+│   ├── adopt_database.py        # Brings an existing database under Alembic
+│   ├── core/                    # Settings and error handling
+│   ├── models/models.py         # The four tables
+│   ├── schemas/schemas.py       # Request and response schemas
+│   ├── routes/                  # upload, ner, fir, review, pdf
 │   ├── services/
-│   │   ├── __init__.py
-│   │   ├── whisper_service.py # Legacy speech service (replaced by Deepgram)
-│   │   ├── ner_service.py     # Named Entity Recognition service
-│   │   ├── fir_service.py     # FIR business logic
-│   │   └── pdf_service.py     # PDF generation service
-│   ├── uploads/               # Uploaded audio files storage
-│   └── pdfs/                  # Generated PDF files storage
+│   │   ├── whisper_service.py   # Deepgram speech-to-text client (the file name is historical)
+│   │   ├── ner_service.py       # Entity extraction
+│   │   ├── fir_service.py       # FIR templates
+│   │   ├── pdf_service.py       # PDF rendering
+│   │   ├── case_status.py       # Approved-case and review rules
+│   │   ├── case_files.py        # Audio and PDF files of a case
+│   │   ├── transcript_versions.py
+│   │   └── fonts/               # Mukta fonts and their licence (OFL.txt)
+│   ├── tests/                   # Automated tests (pytest)
+│   ├── uploads/                 # Uploaded audio (not in Git)
+│   └── pdfs/                    # Generated PDFs (not in Git)
 ├── frontend/
-│   ├── package.json           # Node.js dependencies
-│   ├── vite.config.js         # Vite configuration with backend proxy
-│   ├── tailwind.config.js     # Tailwind CSS configuration
-│   ├── postcss.config.js      # PostCSS configuration
-│   ├── index.html             # Main HTML template
 │   └── src/
-│       ├── main.jsx           # React application entry point
-│       ├── App.jsx            # Main application component with routing
-│       ├── index.css          # Global styles with status badges
-│       ├── api/
-│       │   └── api.js         # API client with delete and reject functions
-│       ├── pages/
-│       │   ├── Upload.jsx     # File upload page
-│       │   ├── Dashboard.jsx  # Main dashboard with delete functionality
-│       │   └── Review.jsx     # Officer review page with reject buttons
-│       └── store/
-│           └── useStore.js    # Zustand state management
-├── setup-casesync.bat         # Initial project setup automation
-├── start-casesync.bat         # Start backend and frontend services
-├── stop-casesync.bat          # Stop all running services
-├── quick-start.bat            # Quick project launch
-├── DATABASE_SETUP.md          # Database setup instructions
-└── README.md                  # Project documentation
+│       ├── App.jsx              # Routing and layout
+│       ├── api/api.js           # API client
+│       ├── pages/               # Upload, Dashboard, Review
+│       └── store/useStore.js    # Client state
+├── docs/                        # Project and evaluation documents
+├── docker-compose.yml
+└── *.bat                        # Windows helper scripts
 ```
 
-## Installation & Setup
+## Setup
 
-### Option 1: Automated Setup (Recommended)
+### Prerequisites
 
-**Quick Start with Batch Files:**
+- Python 3.10 or higher
+- Node.js 18 or higher
+- A Deepgram API key (https://console.deepgram.com/). Without one the application starts, but audio upload is refused with a clear message.
 
-1. **Clone the repository**
+### Backend
 
-   ```bash
-   git clone <repository-url>
-   cd CaseSync
-   ```
+```bash
+cd backend
+python -m venv venv
+source venv/bin/activate        # Linux/macOS
+# venv\Scripts\activate         # Windows
 
-2. **Run automated setup** (Windows only)
+pip install -r requirements.txt
 
-   ```bash
-   setup-casesync.bat
-   ```
-
-   This will automatically:
-   - Set up Python virtual environment
-   - Install backend dependencies
-   - Install frontend dependencies
-   - Initialize the SQLite database
-   - Configure environment settings
-
-3. **Start the application**
-
-   ```bash
-   start-casesync.bat
-   ```
-
-   This launches both backend and frontend servers simultaneously.
-
-4. **Stop the application** (when done)
-   ```bash
-   stop-casesync.bat
-   ```
-
-### Option 2: Manual Setup
-
-#### Prerequisites
-
-- Python 3.8 or higher
-- Node.js 16 or higher
-- Git
-- Deepgram API key (sign up at deepgram.com)
-
-#### Backend Setup
-
-1. **Set up Python virtual environment**
-
-   ```bash
-   cd backend
-   python -m venv venv
-   venv\Scripts\activate  # On Windows
-   # or
-   source venv/bin/activate  # On Linux/Mac
-   ```
-
-2. **Install Python dependencies**
-
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-3. **Configure environment variables**
-   Copy the example environment file and update it with your credentials:
-
-   ```bash
-   cp .env.example .env
-   ```
-
-   Then edit the `.env` file and set your Deepgram API key:
-
-   ```env
-   DATABASE_URL=sqlite:///./casesync.db
-   DEEPGRAM_API_KEY=your_deepgram_api_key_here
-   DEBUG=True
-   ```
-
-4. **Initialize SQLite database**
-
-   ```bash
-   python -c "from database import init_db; init_db()"
-   ```
-
-5. **Start the backend server**
-   ```bash
-   uvicorn main:app --reload --port 8001
-   ```
-
-#### Frontend Setup
-
-1. **Install Node.js dependencies**
-
-   ```bash
-   cd frontend
-   npm install
-   ```
-
-2. **Start the development server**
-   ```bash
-   npm run dev
-   ```
-
-### Access Points
-
-- **Backend API**: http://localhost:8001
-- **Frontend**: http://localhost:5173
-- **API Documentation**: http://localhost:8001/docs
-
-## Usage Guide
-
-### 1. Upload Audio File
-
-- Navigate to the Upload page
-- Select an audio file (supported formats: WAV, MP3, MP4, M4A, WebM, OGG)
-- Choose the language (English/Hindi)
-- Click "Upload and Process"
-
-### 2. Review Generated FIR
-
-- The system will automatically:
-  - Convert audio to text using Deepgram API
-  - Extract entities using BERT NER
-  - Populate FIR form fields
-  - Set status to DRAFT
-
-### 3. Dashboard Management
-
-- **View Statistics**: 7-column grid showing Draft, Reviewed, Approved, Rejected totals
-- **Delete Drafts**: Use the delete (🗑️) button to remove draft FIRs
-- **Navigate to Review**: Click "Review" to examine pending cases
-
-### 4. Officer Review Process
-
-- **Edit Content**: Modify FIR details as needed
-- **Approve**: Mark FIR as approved for PDF generation
-- **Reject**: Mark FIR as rejected with reason
-- **Save Changes**: Update FIR information
-
-### 5. PDF Generation
-
-- Approved FIRs can be exported as professional PDF documents
-- PDFs include all FIR details, timestamps, and officer information
-
-## Case Status Workflow
-
-```mermaid
-graph TD
-    A[Upload Audio] --> B[DRAFT]
-    B --> C{Review Action}
-    C -->|Edit & Save| D[REVIEWED]
-    C -->|Delete| E[Deleted]
-    D --> F{Final Decision}
-    F -->|Approve| G[APPROVED]
-    F -->|Reject| H[REJECTED]
-    G --> I[PDF Generation Available]
+cp .env.example .env
+# edit .env and set DEEPGRAM_API_KEY
 ```
 
-**Status Definitions:**
+Create the database with Alembic (run from `backend/`):
 
-- **DRAFT**: Initial state after audio processing
-- **REVIEWED**: Officer has reviewed and edited the content
-- **APPROVED**: Case approved for final processing and PDF generation
-- **REJECTED**: Case rejected during review process
-
-## API Documentation
-
-### File Upload
-
-- `POST /upload/audio` - Upload and process audio files
-
-### FIR Management
-
-- `GET /fir/cases` - Retrieve all FIR cases with status filtering
-- `GET /fir/case/{case_id}` - Get specific FIR details
-- `PUT /fir/case/{case_id}` - Update FIR information
-- `POST /fir/case/{case_id}/approve` - Approve an FIR
-- `POST /fir/case/{case_id}/reject` - Reject an FIR
-
-### Case Management
-
-- `DELETE /review/case/{case_id}` - Delete draft FIR (DRAFT status only)
-
-### Named Entity Recognition
-
-- `POST /ner/extract` - Extract entities from text
-
-### PDF Generation
-
-- `GET /pdf/generate/{case_id}` - Generate PDF for approved FIR
-
-### Review System
-
-- `GET /review/pending` - Get cases pending review
-- `POST /review/case/{case_id}/status` - Update case status
-
-For complete API documentation, visit http://localhost:8001/docs when the backend is running.
-
-## Database Schema
-
-### Case Table (SQLite)
-
-- `id`: UUID primary key
-- `audio_filename`: Original audio file name
-- `text_content`: Transcribed text from Deepgram
-- `entities`: Extracted named entities (JSON)
-- `status`: Case status (DRAFT, REVIEWED, APPROVED, REJECTED)
-- `created_at`: ISO format timestamp with null handling
-- `updated_at`: Timestamp of last update
-
-### Status Transitions
-
-```
-DRAFT → REVIEWED → APPROVED ✓
-DRAFT → REVIEWED → REJECTED ✓
-DRAFT → [DELETE] ✓
-REVIEWED → APPROVED ✓
-REVIEWED → REJECTED ✓
+```bash
+alembic upgrade head
 ```
 
-## Environment Configuration
+This creates the tables and records the schema revision. Start the server:
 
-Key configuration in `backend/core/config.py`:
-
-```python
-# Database
-DATABASE_URL = "sqlite:///./casesync.db"
-
-# Deepgram API
-DEEPGRAM_API_KEY = "your_api_key"
-DEEPGRAM_API_URL = "https://api.deepgram.com/v1/listen"
-
-# NER Model
-NER_MODEL = "bert-base-multilingual-cased"
-
-# File Upload
-MAX_UPLOAD_SIZE = 50MB
-ALLOWED_AUDIO_TYPES = ["audio/wav", "audio/mpeg", "audio/mp3", "audio/mp4", "audio/x-m4a", "audio/webm", "audio/ogg"]
-
-# Languages
-SUPPORTED_LANGUAGES = ["en", "hi"]
+```bash
+uvicorn main:app --reload --port 8000
 ```
 
-## Development
+Keep the `.env` file out of version control and do not enable `DEBUG` outside local debugging (it logs SQL statements).
 
-### Frontend Components
+If the server is started on a database that does not exist yet without running `alembic upgrade head` first, it still creates the tables, but that database is then not tracked by Alembic and must be adopted before any later migration. See `backend/migrations/README.md`. An existing database from an earlier version is upgraded with the procedure described there, never by deleting it.
 
-- **Dashboard.jsx**: Enhanced with delete functionality and 7-column stats grid
-- **Review.jsx**: Reject buttons, improved date formatting with null safety
-- **Upload.jsx**: Deepgram integration for audio processing
+### Frontend
 
-### Backend Services
+```bash
+cd frontend
+npm install
+npm run dev
+```
 
-- **Deepgram Integration**: Real-time speech-to-text processing
-- **Enhanced Review System**: Delete draft cases, reject workflow
-- **Status Management**: Complete CRUD operations with status validation
+### Access
 
-### Adding New Features
+- Application: http://localhost:5173
+- Backend API: http://localhost:8000
+- Interactive API documentation: http://localhost:8000/docs
 
-1. Define database models in [models/models.py](backend/models/models.py)
-2. Create API schemas in [schemas/schemas.py](backend/schemas/schemas.py)
-3. Implement business logic in service files
-4. Add API endpoints in route files
-5. Update frontend components and API client
-6. Test with batch automation scripts
+The development server forwards `/api` requests to `http://localhost:8000` (`frontend/vite.config.js`). The backend must run on port 8000 for the application to work.
+
+### Windows helper scripts
+
+`setup-casesync.bat` installs dependencies and creates `backend\.env` from the sample; `start-casesync.bat` and `quick-start.bat` start both servers (backend on port 8000); `stop-casesync.bat` stops them. They do not run Alembic: on a new machine the database is created by the server at first start (see the note above).
+
+### Docker
+
+`docker compose up --build` builds both images; the application is then served on http://localhost with the API on port 8000. Set `DEEPGRAM_API_KEY` in the environment first. The database in the Docker volume is created by the server at first start and is not tracked by Alembic.
+
+### Tests
+
+```bash
+cd backend
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+The tests use a temporary database and temporary folders, never `casesync.db`, `uploads/` or `pdfs/`, and make no network calls. The frontend has no automated tests; `npm run build` checks that it compiles.
+
+## Using the application
+
+1. **New Case**: choose or drop an audio file and press "Process Audio & Generate FIR". The recording is transcribed, entities are extracted and the first draft is generated. The language is detected automatically; there is no language selector.
+2. **Case page**: shows the transcript, the extracted entities (editable lists) and the FIR draft.
+   - If extraction or draft generation did not complete, an "Extract information" or "Generate FIR draft" button appears. The stored transcript is used; nothing is uploaded again.
+   - "Edit FIR" opens the draft as text. "Save Changes" stores it. If saving fails, the text stays in the editor. While there are unsaved changes, the status buttons are disabled. Leaving the page with unsaved changes asks for confirmation first.
+   - Enter the officer name, then "Mark as Reviewed", and then "Approve FIR" or "Reject FIR".
+   - "Download PDF" produces a PDF of the draft as currently stored.
+3. **Dashboard**: lists cases, filters by status and language, and deletes cases that are still in DRAFT.
+
+## Review workflow
+
+```
+DRAFT ──review──▶ REVIEWED ──approve──▶ APPROVED (final)
+  ▲                  │
+  │                  ├──reject──▶ REJECTED ──return──▶ DRAFT
+  └──────return──────┘
+```
+
+- A draft can be approved only from REVIEWED.
+- **Changing the draft text invalidates the review.** Saving different text, or regenerating the draft, returns a REVIEWED or REJECTED draft to DRAFT and clears the reviewer's name; it must be reviewed again. Saving unchanged text or only notes does not.
+- Returning a draft to DRAFT clears the reviewer's name. Approval keeps it and records the approver.
+- **An approved case is final.** No request can change its transcript, entities, draft, status or stored PDFs, or delete it; such requests are refused with HTTP 400 and the message "This case is approved and can no longer be changed." Reading the case and downloading its PDF remain possible.
+- Only DRAFT cases can be deleted.
+
+The officer name is typed text, not a verified identity (see limitations).
+
+## API
+
+All routes are under `/api`. The complete, generated reference is at http://localhost:8000/docs.
+
+### Upload and transcript
+
+| Method | Route | Purpose |
+|---|---|---|
+| POST | `/api/upload/audio` | Upload a recording; creates the case and its original transcript |
+| GET | `/api/upload/transcript/{case_id}` | Current transcript (`?version=n` for an earlier one) |
+| GET | `/api/upload/transcript/{case_id}/versions` | Version history |
+| PUT | `/api/upload/transcript/{case_id}` | Store a correction as a new version (form fields `text`, `base_version`) |
+| DELETE | `/api/upload/audio/{case_id}` | Delete a DRAFT case and its files |
+
+### Entities
+
+| Method | Route | Purpose |
+|---|---|---|
+| POST | `/api/ner/extract/{case_id}` | Extract entities from the current transcript (replaces stored entities) |
+| GET | `/api/ner/entities/{case_id}` | Stored entities |
+| PUT | `/api/ner/entities/{case_id}` | Correct entities |
+| DELETE | `/api/ner/entities/{case_id}` | Delete entities |
+
+### FIR draft
+
+| Method | Route | Purpose |
+|---|---|---|
+| POST | `/api/fir/generate/{case_id}` | Generate the first draft. Refused with 409 if a draft already exists: an existing draft is never overwritten by this route |
+| POST | `/api/fir/regenerate/{case_id}` | Deliberately replace the draft (discarding edits); the new draft is in DRAFT |
+| GET | `/api/fir/draft/{case_id}` | Stored draft |
+| PUT | `/api/fir/draft/{case_id}` | Edit the draft text |
+
+### Review
+
+| Method | Route | Purpose |
+|---|---|---|
+| PUT | `/api/review/status/{case_id}` | Change status (`status`, optional `officer_name`, `notes`) |
+| PUT | `/api/review/edit/{case_id}` | Edit the draft text (same rules as `PUT /api/fir/draft`) |
+| GET | `/api/review/cases` | Case list (`status`, `language`, `skip`, `limit`) |
+| GET | `/api/review/case/{case_id}` | Case with transcript, entities and draft |
+| GET | `/api/review/stats` | Counts per status and language |
+| DELETE | `/api/review/case/{case_id}` | Delete a DRAFT case and its files |
+
+### PDF
+
+| Method | Route | Purpose |
+|---|---|---|
+| GET | `/api/pdf/generate/{case_id}` | Generate and download the PDF of the stored draft |
+| GET | `/api/pdf/preview/{case_id}` | Whether a PDF has been generated |
+| POST | `/api/pdf/regenerate/{case_id}` | Replace the stored PDFs of a case |
+| DELETE | `/api/pdf/{case_id}` | Delete the stored PDFs of a case |
+
+`GET /health` reports that the server is running and whether speech-to-text is configured.
+
+## Database
+
+SQLite file `backend/casesync.db`, four tables:
+
+| Table | Content |
+|---|---|
+| `cases` | One row per case: language, status, timestamps |
+| `transcripts` | Transcript versions of a case. Version 1 is the speech-to-text output; every later version is a human correction that names the version it was made from. Rows are never updated |
+| `entities` | One row per case: person names, locations, dates/times, the incident statement, raw extraction output |
+| `fir_drafts` | One row per case: draft text, status, officer notes, reviewer and approver names |
+
+`entities` and `fir_drafts` also have columns for the transcript version they were derived from. The application does not fill them yet. Schema changes are made only through Alembic migrations (`backend/migrations/README.md`). The current revision is `0003_transcript_provenance`.
+
+Uploaded audio is stored in `backend/uploads/` and generated PDFs in `backend/pdfs/`, named after the case ID.
+
+## Configuration
+
+Settings are read from environment variables or `backend/.env` (`backend/core/config.py`):
+
+| Setting | Meaning |
+|---|---|
+| `DEEPGRAM_API_KEY` | Required for transcription |
+| `DATABASE_URL` | Default `sqlite:///./casesync.db` (relative to the folder the server is started from) |
+| `CORS_ORIGINS` | Allowed frontend origins |
+| `UPLOAD_DIR`, `PDF_OUTPUT_DIR` | Storage folders |
+| `MAX_UPLOAD_SIZE` | Default 50 MB |
+| `FIR_LEGAL_REFERENCE_EN`, `FIR_LEGAL_REFERENCE_HI` | Legal provision printed under the FIR title. Unset by default: the draft then shows "[Legal provision - to be confirmed by officer]" |
+| `DEBUG` | Verbose logging; leave off |
+
+## PDF output and fonts
+
+All document text is set in Mukta (Regular and Bold), which covers Devanagari and Latin, with HarfBuzz text shaping so that Hindi vowel signs and conjuncts are drawn correctly. The fonts are bundled in `backend/services/fonts/` under the SIL Open Font License 1.1 (`OFL.txt` in that folder; Copyright (c) 2014, Girish Dalvi, Ek Type); nothing depends on fonts installed on the machine.
+
+If a font file or the `uharfbuzz` package is missing, PDF download is refused with HTTP 503 and the server log says what to install. There is no fallback to a font that cannot render Hindi.
+
+## Current limitations
+
+- **No authentication.** There is no login. Anyone who can reach the server can read, change, approve and delete cases, and the officer name on a review or approval is whatever was typed. Do not expose the application to a network you do not control, and do not use it with real complaint data.
+- **Transcription uses an external provider.** Recordings are sent to Deepgram for transcription. The request opts out of Deepgram's model-improvement programme, but the audio leaves the machine. Transcription accuracy for Hindi and English has not been measured in this project.
+- **Entity extraction is basic.** The model is English only and Hindi relies on patterns, so names and places are often missed, especially in Hindi. Extracted values are suggestions. The roles of persons (complainant, accused, witness) are not determined; the draft lists them as unresolved.
+- **No case registration form.** A case is created by uploading audio. Complainant details, police station, FIR number and officer details can only be typed into the draft text.
+- **Hindi PDFs.** Hindi rendering was checked by eye on generated pages of synthetic FIRs (vowel signs, conjuncts, punctuation, mixed Hindi-English text, numbers, wrapping). It has not been reviewed by an independent Hindi reader or tried with real statements.
+- **PDF status.** A PDF can be downloaded at any status and does not show the status, the reviewer or the approver; the template's "DRAFT" notice is part of the draft text.
+- **Corrections do not update the draft automatically.** After correcting entities, the draft changes only if it is regenerated through the API (which discards manual edits); the case page has no regenerate button.
+- **No transcript editor or in-browser recording** in the interface. Transcript correction exists in the API only.
+- **Not a legally validated FIR format.** No claim of legal compliance or production-grade security is made.
 
 ## Troubleshooting
 
-### Common Issues
-
-1. **Deepgram API Errors**
-   - Verify API key in configuration
-   - Check internet connection for API access
-   - Ensure audio file format is supported
-
-2. **Database Issues**
-   - SQLite database created automatically
-   - Check file permissions in project directory
-   - Verify database initialization completed
-
-3. **CORS Issues**
-   - Frontend proxy configured in vite.config.js
-   - Backend runs on port 8001, frontend on 5173
-   - Check CORS_ORIGINS in backend configuration
-
-4. **File Upload Problems**
-   - Check MAX_UPLOAD_SIZE (50MB default)
-   - Verify uploads directory exists
-   - Ensure audio format in ALLOWED_AUDIO_TYPES
-
-5. **Batch File Issues** (Windows)
-   - Run as administrator if permission errors
-   - Ensure Python and Node.js in system PATH
-   - Check project directory structure
-
-### Status-Related Issues
-
-- **Delete Button Not Working**: Ensure case status is DRAFT
-- **Reject Button Missing**: Verify case is in REVIEWED status
-- **Invalid Date Display**: Null dates handled with "Not available" fallback
-
-## Batch Automation (Windows)
-
-The project includes four batch files for complete lifecycle management:
-
-1. **setup-casesync.bat**: Initial setup and dependency installation
-2. **start-casesync.bat**: Launch backend and frontend servers
-3. **stop-casesync.bat**: Stop all running services
-4. **quick-start.bat**: Quick launch for regular development
-
-These scripts automate the entire development workflow and handle environment setup automatically.
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
-
-## License
-
-This project is licensed under the MIT License - see the LICENSE file for details.
-
-## Support
-
-For support and questions:
-
-- Create an issue in the GitHub repository
-- Contact the development team
-- Check the API documentation at `/docs` endpoint
-
----
-
-**Note**: This system is designed for law enforcement use and should be deployed with appropriate security measures in production environments. The Deepgram API key should be kept secure and not exposed in public repositories.
+- **Every request fails in the browser**: the backend is not running on port 8000.
+- **"Speech-to-text is not configured"**: set `DEEPGRAM_API_KEY` in `backend/.env` and restart the backend.
+- **First extraction is slow**: the entity model is downloaded and loaded the first time it is used.
+- **PDF download fails with 503**: run `pip install -r requirements.txt` in the backend environment (the `uharfbuzz` package is missing) or restore `backend/services/fonts/`.
+- **Delete button missing**: only DRAFT cases can be deleted.
+- **Approve button missing**: the draft must be REVIEWED first; editing the text returns it to DRAFT.

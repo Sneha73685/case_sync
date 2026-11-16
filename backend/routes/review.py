@@ -93,6 +93,14 @@ async def update_case_status(
     # Update FIR draft status and officer info
     fir_draft.status = new_status
 
+    # reviewed_by names the reviewer of a draft that is REVIEWED. A draft
+    # that goes back to DRAFT has no current review, so the name is cleared
+    # (as when its text is edited). It is kept on APPROVED (the review the
+    # approval rests on) and on REJECTED (who rejected), and nothing else
+    # (notes, approver) is touched.
+    if new_status == CaseStatusEnum.DRAFT:
+        fir_draft.reviewed_by = None
+
     if status_update.officer_name:
         if new_status == CaseStatusEnum.REVIEWED:
             fir_draft.reviewed_by = status_update.officer_name

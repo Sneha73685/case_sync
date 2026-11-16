@@ -18,7 +18,11 @@ pydantic-settings>=2.0.0
 python-multipart>=0.0.6
 
 # PDF Generation
-reportlab>=4.0.0
+# Hindi text needs shaping: ReportLab does it through uharfbuzz (HarfBuzz).
+# Verified with reportlab 4.5.0 and uharfbuzz 0.57.0. Fonts are bundled in
+# services/fonts/.
+reportlab>=4.5.0
+uharfbuzz>=0.50,<1.0
 
 # Speech-to-Text API
 deepgram-sdk>=3.2.0

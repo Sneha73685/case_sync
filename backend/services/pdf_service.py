@@ -1,9 +1,21 @@
 """
 PDF Generation Service
 Generates formatted FIR PDF documents using ReportLab.
-Supports Hindi (Devanagari) text rendering.
+
+Hindi and English text:
+- All document text is set in Mukta (Regular and Bold), bundled in
+  services/fonts/ under the SIL Open Font License. Mukta covers Devanagari
+  and Latin, so mixed Hindi-English lines need no second font, and nothing
+  depends on a font installed on the machine.
+- Devanagari must be shaped (vowel signs reordered, conjuncts formed); a font
+  alone prints the letters in the wrong order. ReportLab does this through
+  HarfBuzz (the ``uharfbuzz`` package) for styles that enable ``shaping``.
+- If a font file or the shaping library is missing, no PDF is produced:
+  generation raises PDFRenderingUnavailableError. There is no fallback to a
+  font that would print boxes or misordered text.
 """
 
+import functools
 import logging
 import os
 import tempfile
@@ -23,6 +35,8 @@ from reportlab.platypus import (
 )
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfbase import ttfonts as _rl_ttfonts
+from reportlab.platypus import paragraph as _rl_paragraph
 
 from core.config import settings
 from services.case_files import (
@@ -49,68 +63,120 @@ SECTION_HEADINGS = frozenset({
 })
 
 
+# OpenType features used when text is shaped. Kerning and standard ligatures
+# stay on. Discretionary ligatures are switched off: ReportLab enables them
+# by default, and Mukta then joins "st" and "ct" in English words into
+# decorative ligatures that do not belong in an official document. Devanagari
+# vowel signs and conjuncts do not depend on this feature.
+SHAPING_FEATURES = {"kern": True, "liga": True, "dlig": False}
+
+# ReportLab's Paragraph has no setting for the features, so the shaping
+# function it calls is bound to them here (a test checks the binding and
+# its effect, so a ReportLab upgrade that changes this is noticed).
+_rl_paragraph.shapeFragWord = functools.partial(
+    _rl_ttfonts.shapeFragWord, features=SHAPING_FEATURES
+)
+
+# Bundled fonts: registered name -> file in services/fonts/
+FONT_DIR = os.path.join(os.path.dirname(__file__), "fonts")
+FONT_REGULAR = "CaseSyncMukta"
+FONT_BOLD = "CaseSyncMukta-Bold"
+FONT_FILES = {
+    FONT_REGULAR: "Mukta-Regular.ttf",
+    FONT_BOLD: "Mukta-Bold.ttf",
+}
+
+
+class PDFRenderingUnavailableError(RuntimeError):
+    """
+    Raised when a PDF cannot be rendered correctly on this installation
+    (a bundled font file or the text-shaping library is missing). The
+    message says what to install; it contains no case data.
+    """
+
+
 class PDFService:
     """
     PDF generation service for FIR documents.
-    Supports bilingual content (Hindi and English).
+    Renders Hindi and English content with one shaped font family.
     """
 
     def __init__(self):
-        """Initialize PDF service and register fonts."""
+        """Register the bundled fonts, then build the styles that use them."""
         self.output_dir = settings.PDF_OUTPUT_DIR
         self.styles = getSampleStyleSheet()
-        self._setup_styles()
         self._register_fonts()
+        self._setup_styles()
+        problem = self.readiness_problem()
+        if problem:
+            # Start the application anyway (everything else works); PDF
+            # generation will refuse until this is fixed.
+            logger.error("PDF generation is unavailable: %s", problem)
 
     def _register_fonts(self):
         """
-        Register fonts for PDF generation.
-        Includes Hindi (Devanagari) font support.
+        Register the bundled Mukta fonts (services/fonts/).
+
+        Only the bundled files are used, so the result is the same on every
+        operating system. A missing file is not replaced by another font;
+        ensure_ready() reports it.
         """
-        try:
-            # Try to register Noto Sans Devanagari for Hindi
-            # User needs to download this font or use system font
-            font_paths = [
-                # Windows paths
-                "C:/Windows/Fonts/NotoSansDevanagari-Regular.ttf",
-                "C:/Windows/Fonts/Mangal.ttf",
-                "C:/Windows/Fonts/arial.ttf",
-                # Linux paths
-                "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
-                "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
-                # Local path
-                os.path.join(os.path.dirname(__file__), "fonts", "NotoSansDevanagari-Regular.ttf"),
-            ]
+        for name, filename in FONT_FILES.items():
+            path = os.path.join(FONT_DIR, filename)
+            if os.path.isfile(path):
+                pdfmetrics.registerFont(TTFont(name, path))
+        if all(name in pdfmetrics.getRegisteredFontNames() for name in FONT_FILES):
+            # Lets inline <b> markup in a paragraph select the bold face
+            pdfmetrics.registerFontFamily(
+                FONT_REGULAR, normal=FONT_REGULAR, bold=FONT_BOLD,
+                italic=FONT_REGULAR, boldItalic=FONT_BOLD
+            )
 
-            font_registered = False
-            for font_path in font_paths:
-                if os.path.exists(font_path):
-                    try:
-                        pdfmetrics.registerFont(TTFont('DevanagariFont', font_path))
-                        font_registered = True
-                        logger.info("Registered Hindi font: %s", font_path)
-                        break
-                    except Exception as e:
-                        logger.warning("Could not register font %s (%s)", os.path.basename(font_path), type(e).__name__)
-                        continue
+    def readiness_problem(self) -> Optional[str]:
+        """
+        What stops Hindi and English text from being rendered correctly, or
+        None when both bundled fonts are registered and shapable. The text
+        is fixed installation advice and contains no case data.
+        """
+        registered = pdfmetrics.getRegisteredFontNames()
+        for name, filename in FONT_FILES.items():
+            if name not in registered:
+                return (
+                    f"The bundled font file services/fonts/{filename} is missing. "
+                    "Restore it from the repository."
+                )
+            if not pdfmetrics.getFont(name).shapable:
+                return (
+                    "The text-shaping library 'uharfbuzz' is not installed, so Hindi text "
+                    "cannot be rendered correctly. Install the backend requirements "
+                    "(pip install -r requirements.txt)."
+                )
+        return None
 
-            if not font_registered:
-                logger.warning("Hindi font not found. Hindi text may not render correctly.")
-                logger.warning("Please install Noto Sans Devanagari font.")
-
-        except Exception as e:
-            logger.warning("Font registration error (%s)", type(e).__name__)
+    def ensure_ready(self) -> None:
+        """Raise PDFRenderingUnavailableError if readiness_problem() reports one."""
+        problem = self.readiness_problem()
+        if problem:
+            raise PDFRenderingUnavailableError(problem)
 
     def _setup_styles(self):
-        """Setup custom paragraph styles for FIR documents."""
+        """
+        Setup custom paragraph styles for FIR documents.
+
+        Every style that carries document text uses the bundled font with
+        shaping enabled, whatever the language of the FIR: an English FIR
+        can contain Hindi names and a Hindi FIR contains English terms.
+        """
         # Title style
         self.styles.add(ParagraphStyle(
             name='FIRTitle',
             parent=self.styles['Heading1'],
             fontSize=16,
+            leading=24,
             alignment=1,  # Center
             spaceAfter=20,
-            fontName='Helvetica-Bold'
+            fontName=FONT_BOLD,
+            shaping=1
         ))
 
         # Section header style
@@ -118,31 +184,24 @@ class PDFService:
             name='SectionHeader',
             parent=self.styles['Heading2'],
             fontSize=12,
+            leading=18,
             spaceBefore=15,
             spaceAfter=10,
-            fontName='Helvetica-Bold',
-            textColor=colors.darkblue
+            fontName=FONT_BOLD,
+            textColor=colors.darkblue,
+            shaping=1
         ))
 
-        # Normal text style
+        # Body text style (Hindi and English)
         self.styles.add(ParagraphStyle(
             name='FIRBody',
             parent=self.styles['Normal'],
-            fontSize=10,
-            leading=14,
-            spaceBefore=5,
-            spaceAfter=5
-        ))
-
-        # Hindi text style
-        self.styles.add(ParagraphStyle(
-            name='HindiText',
-            parent=self.styles['Normal'],
-            fontSize=11,
+            fontSize=10.5,
             leading=16,
             spaceBefore=5,
             spaceAfter=5,
-            fontName='DevanagariFont' if 'DevanagariFont' in pdfmetrics.getRegisteredFontNames() else 'Helvetica'
+            fontName=FONT_REGULAR,
+            shaping=1
         ))
 
         # Footer style
@@ -151,7 +210,9 @@ class PDFService:
             parent=self.styles['Normal'],
             fontSize=8,
             alignment=1,
-            textColor=colors.grey
+            textColor=colors.grey,
+            fontName=FONT_REGULAR,
+            shaping=1
         ))
 
     def generate_pdf(
@@ -173,6 +234,9 @@ class PDFService:
         Returns:
             str: Path to generated PDF file
         """
+        # Refuse before creating any file if the text cannot be rendered correctly
+        self.ensure_ready()
+
         # Ensure output directory exists
         os.makedirs(self.output_dir, exist_ok=True)
 
@@ -270,8 +334,8 @@ class PDFService:
         """
         elements = []
 
-        # Select text style based on language
-        text_style = 'HindiText' if language == 'hi' else 'FIRBody'
+        # One body style for both languages (see _setup_styles)
+        text_style = 'FIRBody'
 
         # Add title
         title = "प्रथम सूचना रिपोर्ट (FIR)" if language == 'hi' else "FIRST INFORMATION REPORT (FIR)"

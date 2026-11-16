@@ -7,9 +7,18 @@ PDF rendering of an FIR draft (services/pdf_service.py).
 - All text is escaped for the renderer: '&', '<' and '>' are printed, never
   interpreted as markup, and nothing is dropped or rewritten.
 
+- Hindi needs a font with Devanagari glyphs AND shaping (vowel signs
+  reordered, conjuncts formed). Both are checked here against the bundled
+  font: the fonts are present and registered, every text style uses them
+  with shaping on, the shaper produces the reordered/joined glyphs, the
+  generated PDF embeds the bundled fonts, and generation refuses clearly
+  when shaping is unavailable instead of printing boxes.
+
 The checks read the document structure the renderer builds (which paragraph
-has which style and text) and also build the real PDF. They do not judge how
-glyphs look on the page: that depends on the fonts installed.
+has which style and text), shape text with the bundled font, and build the
+real PDF. They cannot look at the page: how it reads to a person was checked
+by eye on rendered pages of synthetic FIRs when this was implemented, and
+must be checked again when the font or the PDF library is changed.
 """
 
 from pathlib import Path
@@ -46,7 +55,7 @@ def render(content, language="en"):
     paragraphs = [e for e in elements if isinstance(e, Paragraph)]
     headings = [p.getPlainText() for p in paragraphs if p.style.name == "SectionHeader"]
     body = "\n".join(
-        p.getPlainText() for p in paragraphs if p.style.name in ("FIRBody", "HindiText")
+        p.getPlainText() for p in paragraphs if p.style.name == "FIRBody"
     )
     return headings, body
 
@@ -199,3 +208,219 @@ def test_pdf_download_route_with_special_characters(client, make_case):
 
     assert response.status_code == 200
     assert response.content.startswith(b"%PDF")
+
+
+# ---------------------------------------------------------------- Hindi: fonts and shaping
+
+def test_bundled_fonts_and_licence_are_present():
+    from services.pdf_service import FONT_DIR, FONT_FILES
+
+    for filename in FONT_FILES.values():
+        path = Path(FONT_DIR) / filename
+        assert path.is_file(), filename
+        assert path.read_bytes()[:4] == b"\x00\x01\x00\x00"      # TrueType outlines
+    licence = (Path(FONT_DIR) / "OFL.txt").read_text()
+    assert "SIL OPEN FONT LICENSE Version 1.1" in licence
+    assert "Ek Type" in licence
+
+
+def test_fonts_are_registered_and_shapable():
+    from reportlab.pdfbase import pdfmetrics
+    from services.pdf_service import FONT_BOLD, FONT_REGULAR
+
+    for name in (FONT_REGULAR, FONT_BOLD):
+        assert name in pdfmetrics.getRegisteredFontNames()
+        assert pdfmetrics.getFont(name).shapable
+    assert pdf_service.readiness_problem() is None
+
+
+def test_bundled_font_covers_hindi_and_english():
+    from reportlab.pdfbase import pdfmetrics
+    from services.pdf_service import FONT_BOLD, FONT_REGULAR
+
+    needed = (
+        [chr(c) for c in range(0x0905, 0x093A)]                 # vowels and consonants
+        + list("\u093e\u093f\u0940\u0941\u0942\u0943\u0947\u0948\u094b\u094c\u094d\u0902\u0903\u0901\u093c")  # signs
+        + list("\u0964\u0965\u20b9")                           # danda, double danda, rupee
+        + list("ABCXYZabcxyz0123456789&<>\"'.,;:?!()[]/-@")
+    )
+    for name in (FONT_REGULAR, FONT_BOLD):
+        widths = pdfmetrics.getFont(name).face.charToGlyph
+        missing = [c for c in needed if ord(c) not in widths]
+        assert missing == [], (name, missing)
+
+
+def test_every_text_style_uses_the_bundled_font_with_shaping():
+    from services.pdf_service import FONT_BOLD, FONT_REGULAR
+
+    expected = {"FIRTitle": FONT_BOLD, "SectionHeader": FONT_BOLD, "FIRBody": FONT_REGULAR, "Footer": FONT_REGULAR}
+    for style_name, font in expected.items():
+        style = pdf_service.styles[style_name]
+        assert style.fontName == font, style_name
+        assert style.shaping, style_name
+
+
+@pytest.mark.parametrize("language", ["hi", "en"])
+def test_title_headings_and_body_all_use_shaped_styles(language):
+    """No paragraph of a document is left in a font without Devanagari."""
+    from services.pdf_service import FONT_BOLD, FONT_REGULAR
+
+    elements = pdf_service._build_pdf_elements(draft("मेरा नाम कृष्णा है। My name is Asha.", language), CASE_ID, language)
+    paragraphs = [e for e in elements if isinstance(e, Paragraph)]
+
+    assert {p.style.name for p in paragraphs} == {"FIRTitle", "SectionHeader", "FIRBody", "Footer"}
+    for paragraph in paragraphs:
+        assert paragraph.style.fontName in (FONT_REGULAR, FONT_BOLD)
+        assert paragraph.style.shaping
+
+
+def shape(text):
+    """Glyph names and source positions HarfBuzz produces for text, with the service's settings."""
+    import uharfbuzz
+    from services.pdf_service import FONT_DIR, FONT_FILES, FONT_REGULAR, SHAPING_FEATURES
+
+    face = uharfbuzz.Face(uharfbuzz.Blob((Path(FONT_DIR) / FONT_FILES[FONT_REGULAR]).read_bytes()))
+    font = uharfbuzz.Font(face)
+    buffer = uharfbuzz.Buffer()
+    buffer.add_str(text)
+    buffer.guess_segment_properties()
+    uharfbuzz.shape(font, buffer, SHAPING_FEATURES)
+    return [(font.glyph_to_string(i.codepoint), i.cluster) for i in buffer.glyph_infos]
+
+
+def test_vowel_sign_i_is_placed_before_its_consonant():
+    """कि is stored as ka + i-sign but must be drawn i-sign first."""
+    glyphs = shape("कि")
+
+    ka = shape("क")[0][0]
+
+    assert len(glyphs) == 2
+    assert glyphs[1][0] == ka          # the consonant is drawn second ...
+    assert glyphs[0][0] != ka          # ... after the vowel sign
+    # and the opposite for a sign that follows its consonant (की)
+    assert shape("की")[0][0] == ka
+
+
+@pytest.mark.parametrize("conjunct", ["क्ष", "ज्ञ", "त्र", "श्र", "द्व", "द्ध"])
+def test_conjuncts_are_formed(conjunct):
+    """Consonant + halant + consonant is drawn as a joined form, not three separate glyphs."""
+    glyphs = shape(conjunct)
+    separate = [shape(c)[0][0] for c in conjunct]
+
+    assert len(glyphs) < 3
+    assert [g for g, _ in glyphs] != separate
+
+
+def test_reph_is_formed():
+    """र् before a consonant (र्ट) becomes a mark above it, not a ra with a visible halant."""
+    names = [g for g, _ in shape("र्ट")]
+
+    assert shape("र")[0][0] not in names
+    assert shape("्")[-1][0] not in names
+
+
+def test_english_is_not_drawn_with_decorative_ligatures():
+    """One glyph per letter for "st"/"ct": discretionary ligatures are off."""
+    for word in ("st", "ct", "stole", "station", "facts"):
+        assert len(shape(word)) == len(word), word
+    # Standard ligatures (fi) remain, as in ordinary typesetting
+    assert len(shape("fi")) == 1
+
+
+def test_shaping_settings_are_bound_into_the_paragraph_renderer():
+    import reportlab.platypus.paragraph as paragraph_module
+    from services.pdf_service import SHAPING_FEATURES
+
+    assert SHAPING_FEATURES == {"kern": True, "liga": True, "dlig": False}
+    assert paragraph_module.shapeFragWord.keywords == {"features": SHAPING_FEATURES}
+
+
+def test_installed_reportlab_supports_shaping():
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.pdfbase import ttfonts
+
+    assert "shaping" in ParagraphStyle.defaults
+    assert ttfonts.uharfbuzz is not None
+
+
+def test_hindi_pdf_embeds_the_bundled_fonts():
+    statement = "मेरा नाम श्रीमती कृष्णा त्रिपाठी है। मैंने पुलिस को सूचना दी। Dell laptop, ₹15,000."
+
+    data = build_pdf(draft(statement, "hi"), "hi")
+
+    assert b"Mukta-Regular" in data
+    assert b"Mukta-Bold" in data
+
+
+def test_long_hindi_statement_with_paragraphs_builds():
+    sentence = "दिनांक 25 मार्च 2026 को रात लगभग 9:30 बजे एक अज्ञात व्यक्ति ने मेरे घर का ताला तोड़कर प्रवेश किया और संपत्ति चुरा ली। "
+    statement = "\n".join(sentence * 12 for _ in range(6))
+
+    headings, body = render(draft(statement, "hi"), "hi")
+
+    assert headings == HI_HEADINGS
+    assert body.count("अज्ञात व्यक्ति") == 72
+    assert len(build_pdf(draft(statement, "hi"), "hi")) > 10_000
+
+
+# ---------------------------------------------------------------- Hindi: no silent fallback
+
+@pytest.fixture()
+def without_shaping_library(monkeypatch):
+    """The state of an installation where uharfbuzz is not installed."""
+    from reportlab.pdfbase import ttfonts
+    monkeypatch.setattr(ttfonts, "uharfbuzz", None)
+
+
+def test_generation_refuses_clearly_without_the_shaping_library(without_shaping_library):
+    from services.pdf_service import PDFRenderingUnavailableError
+    from core.config import settings
+
+    before = set(Path(settings.PDF_OUTPUT_DIR).glob("*")) if Path(settings.PDF_OUTPUT_DIR).exists() else set()
+
+    with pytest.raises(PDFRenderingUnavailableError) as raised:
+        pdf_service.generate_pdf(draft("Synthetic statement."), CASE_ID, "en")
+
+    assert "uharfbuzz" in str(raised.value)
+    assert "pip install -r requirements.txt" in str(raised.value)
+    after = set(Path(settings.PDF_OUTPUT_DIR).glob("*")) if Path(settings.PDF_OUTPUT_DIR).exists() else set()
+    assert after == before                      # no partial or fallback file
+
+
+def test_generation_refuses_clearly_when_a_font_is_not_registered(monkeypatch):
+    from reportlab.pdfbase import pdfmetrics
+    from services.pdf_service import FONT_BOLD, PDFRenderingUnavailableError
+
+    registered = [n for n in pdfmetrics.getRegisteredFontNames() if n != FONT_BOLD]
+    monkeypatch.setattr(pdfmetrics, "getRegisteredFontNames", lambda: registered)
+
+    with pytest.raises(PDFRenderingUnavailableError) as raised:
+        pdf_service.generate_pdf(draft("Synthetic statement."), CASE_ID, "en")
+
+    assert "services/fonts/Mukta-Bold.ttf" in str(raised.value)
+
+
+def test_download_route_reports_unavailable_rendering(client, make_case, without_shaping_library, caplog):
+    import logging
+
+    case = make_case(entities={"incident": "Synthetic incident."})
+    assert client.post(f"/api/fir/generate/{case.id}").status_code == 200
+
+    with caplog.at_level(logging.ERROR):
+        response = client.get(f"/api/pdf/generate/{case.id}")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "PDF generation is not available on this server: a required font "
+                  "or the text-shaping component is not installed."
+    }
+    assert "uharfbuzz" in caplog.text           # the server log says what to install
+    assert "Synthetic incident" not in caplog.text
+
+
+def test_requirements_declare_the_shaping_library():
+    from tests.conftest import BACKEND_DIR
+
+    requirements = (BACKEND_DIR / "requirements.txt").read_text()
+    assert "\nuharfbuzz" in requirements
+    assert "\nreportlab>=4.5.0" in requirements

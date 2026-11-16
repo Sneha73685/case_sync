@@ -16,16 +16,18 @@ Run every command from `backend/`. The database URL and the `.env` file are
 both resolved relative to the working directory, so a command run from
 anywhere else would act on a different (new, empty) database.
 
-## Current status (M1.4, database layer)
+## Current status
 
 - Revisions `0001_baseline`, `0002_transcript_versions` and
   `0003_transcript_provenance` exist and are tested
   (`tests/test_migrations.py`, `tests/test_transcript_versions.py`,
   `tests/test_transcript_provenance.py`), on disposable databases only.
-- **`backend/casesync.db` has been adopted**: verified against the
-  baseline, backed up, stamped at `0001_baseline` and upgraded to
-  `0002_transcript_versions` on 2026-11-15
-  (`docs/architecture/m1_2_1_database_adoption_execution_report.md`).
+- **`backend/casesync.db` is at `0003_transcript_provenance`**, the head
+  revision. It was adopted (verified against the baseline, backed up and
+  stamped at `0001_baseline`) and upgraded to `0002_transcript_versions` on
+  2026-11-15 (`docs/architecture/m1_2_1_database_adoption_execution_report.md`),
+  and later upgraded to `0003_transcript_provenance` after a fresh verified
+  backup, with its existing rows preserved.
   No other installation (Docker volume, PostgreSQL) has been touched; each
   still needs its own adoption.
 - **The models describe the `0003` schema.** The application cannot read
@@ -33,9 +35,11 @@ anywhere else would act on a different (new, empty) database.
   nor transcripts in one at the pre-migration schema: such a database must
   be adopted (below) and upgraded to head first. Startup does not detect
   this yet.
-- **`backend/casesync.db` is still at `0002_transcript_versions`.** It has
-  not been upgraded to `0003`; that needs a fresh verified backup and the
-  owner's go-ahead, and must happen before this code is run against it.
+- **The provenance columns exist but are not populated.** `0003` added
+  `entities.source_transcript_id`, `entities.extracted_at` and
+  `fir_drafts.source_transcript_id`. No application code writes them:
+  every row, old or new, has NULL there. NULL means "not recorded", and
+  nothing fills it in afterwards by assumption.
 - The application still calls `create_all()` at startup (see "Startup
   transition" below). It does not run migrations. On a new, empty database
   `create_all()` builds the current schema including the triggers.
@@ -99,8 +103,10 @@ anywhere else would act on a different (new, empty) database.
   that refer to them and case deletion fails. Do not add a reverse
   relationship on `Transcript`; it would make the session set the
   provenance to NULL when a version is deleted.
-- Nothing writes provenance yet. Extraction and FIR generation start
-  recording it in later M1.4 steps.
+- Nothing writes provenance yet: the columns are in the schema, and
+  extraction and FIR generation leave them NULL. Recording them is not
+  scheduled; if it is added, it belongs in the two places that store an
+  extraction result and a generated draft.
 - Downgrade to `0002` is refused, changing nothing, while any entity or
   draft row carries provenance; otherwise restore from a backup.
 - The revision ID is shorter than the file name because Alembic stores it
@@ -175,8 +181,10 @@ line.
 ## Startup transition (not done yet)
 
 Today `init_db()` (`database.py`) calls `Base.metadata.create_all()`. It is
-reached from application startup (`main.py`, lifespan), from the test
-fixture `db` (`tests/conftest.py`) and from a manual step in `README.md`.
+reached from application startup (`main.py`, lifespan) and from the test
+fixture `db` (`tests/conftest.py`). `README.md` now tells fresh installs to
+run `alembic upgrade head`; the Windows batch scripts and the Docker image
+still rely on startup creating the tables.
 `drop_db()` (`drop_all()`) has no caller.
 
 `create_all()` creates missing tables and never alters existing ones. Once a

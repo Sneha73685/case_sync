@@ -37,18 +37,29 @@ api.interceptors.response.use(
   (response) => {
     return response;
   },
-  (error) => {
-    console.error(
-      "[API] Response error:",
-      error.response?.data || error.message,
-    );
+  async (error) => {
+    let data = error.response?.data;
 
-    // Extract error message
+    // A file download (responseType "blob") delivers an error response as a
+    // Blob too. The backend's errors are JSON, so read it back as such;
+    // anything that is not JSON is ignored.
+    if (data instanceof Blob) {
+      try {
+        data = JSON.parse(await data.text());
+      } catch {
+        data = null;
+      }
+    }
+
+    console.error("[API] Response error:", data || error.message);
+
+    // Only the backend's own message text is shown ("detail", or "message"
+    // of the generic error). Anything else falls back to a plain message.
+    const backendMessage = [data?.detail, data?.message].find(
+      (value) => typeof value === "string" && value.trim() !== "",
+    );
     const message =
-      error.response?.data?.detail ||
-      error.response?.data?.message ||
-      error.message ||
-      "An unexpected error occurred";
+      backendMessage || error.message || "An unexpected error occurred";
 
     return Promise.reject(new Error(message));
   },

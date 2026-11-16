@@ -4,9 +4,9 @@
  */
 
 import {
-  BrowserRouter,
-  Routes,
-  Route,
+  createBrowserRouter,
+  RouterProvider,
+  Outlet,
   Link,
   useLocation,
 } from "react-router-dom";
@@ -18,7 +18,7 @@ import useStore from "./store/useStore";
 // Navigation Header Component
 function Header() {
   const location = useLocation();
-  const { currentCase, reset } = useStore();
+  const currentCase = useStore((state) => state.currentCase);
 
   const isActive = (path) => location.pathname === path;
 
@@ -26,8 +26,15 @@ function Header() {
     <header className="bg-police-navy text-white shadow-lg">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex items-center justify-between h-16">
-          {/* Logo and Title */}
-          <Link to="/" className="flex items-center space-x-3" onClick={reset}>
+          {/* Logo and Title. The current case is cleared when the upload
+              page is reached (state.newCase), not on the click itself: a
+              click can be cancelled by the unsaved-changes guard of the
+              case page, and must then change nothing. */}
+          <Link
+            to="/"
+            state={{ newCase: true }}
+            className="flex items-center space-x-3"
+          >
             <div className="w-10 h-10 bg-police-gold rounded-full flex items-center justify-center">
               <svg
                 className="w-6 h-6 text-police-navy"
@@ -196,27 +203,39 @@ function Footer() {
   );
 }
 
+// Page frame shared by every route
+function Layout() {
+  return (
+    <div className="min-h-screen flex flex-col">
+      <Header />
+      <ToastNotification />
+      <LoadingOverlay />
+
+      <main className="flex-1">
+        <Outlet />
+      </main>
+
+      <Footer />
+    </div>
+  );
+}
+
+// Same routes as before. A data router is used because only it lets a page
+// hold back a navigation (the unsaved-changes guard in Review.jsx).
+const router = createBrowserRouter([
+  {
+    element: <Layout />,
+    children: [
+      { path: "/", element: <Upload /> },
+      { path: "/dashboard", element: <Dashboard /> },
+      { path: "/review/:caseId", element: <Review /> },
+    ],
+  },
+]);
+
 // Main App Component
 function App() {
-  return (
-    <BrowserRouter>
-      <div className="min-h-screen flex flex-col">
-        <Header />
-        <ToastNotification />
-        <LoadingOverlay />
-
-        <main className="flex-1">
-          <Routes>
-            <Route path="/" element={<Upload />} />
-            <Route path="/dashboard" element={<Dashboard />} />
-            <Route path="/review/:caseId" element={<Review />} />
-          </Routes>
-        </main>
-
-        <Footer />
-      </div>
-    </BrowserRouter>
-  );
+  return <RouterProvider router={router} />;
 }
 
 export default App;

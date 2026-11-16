@@ -4,7 +4,7 @@
  */
 
 import { useState, useEffect, useCallback } from "react";
-import { useParams, useLocation, Link } from "react-router-dom";
+import { useParams, useLocation, useBlocker, Link } from "react-router-dom";
 import useStore from "../store/useStore";
 import {
   getCaseDetail,
@@ -149,6 +149,8 @@ function Review() {
   // Recovery actions: which one is running, and the last failure of each
   const [busyAction, setBusyAction] = useState(null); // "extract" | "generate"
   const [actionError, setActionError] = useState({});
+  // Last failure of "Save Changes"; the typed text stays in the editor
+  const [saveError, setSaveError] = useState(null);
 
   // Load the case as the server has it. Returns true on success.
   const refreshCase = useCallback(async () => {
@@ -174,6 +176,7 @@ function Review() {
     setLoadingLocal(true);
     setEditingFIR(false);
     setActionError({});
+    setSaveError(null);
     refreshCase().then((loaded) => {
       if (!active) return;
       setLoadingLocal(false);
@@ -217,6 +220,7 @@ function Review() {
   // Save FIR changes
   const handleSaveFIR = async () => {
     const statusBefore = firDraft?.status;
+    setSaveError(null);
     try {
       setLoading(true);
       // The server decides the resulting state: changing the text of a
@@ -234,7 +238,9 @@ function Review() {
           : "FIR draft saved successfully",
       );
     } catch (error) {
-      await refreshCase();
+      // Nothing is reloaded here: the editor keeps exactly what was typed,
+      // stays open, and "Save Changes" can be pressed again.
+      setSaveError(error.message);
       setError(error.message);
     } finally {
       setLoading(false);
@@ -243,6 +249,16 @@ function Review() {
 
   // Update case status
   const handleStatusUpdate = async (newStatus) => {
+    // A status change reloads the case, which would replace the editor's
+    // text. The buttons are disabled in this state; this is the same rule
+    // enforced where the reload happens.
+    if (hasUnsavedChanges) {
+      setError(
+        "Save or cancel your changes to the FIR text before changing the status.",
+      );
+      return;
+    }
+
     if (!officerName && newStatus !== "DRAFT") {
       setError("Please enter officer name");
       return;
@@ -310,6 +326,32 @@ function Review() {
     }
   };
 
+  // Text typed in the editor that is not stored yet
+  const hasUnsavedChanges =
+    editingFIR && firDraft != null && firContent !== firDraft.content;
+
+  // Leaving the page inside the application (Dashboard, header links, the
+  // browser's back/forward buttons) is held back while there is unsaved
+  // text; the dialog below lets the officer stay or leave. Saving or
+  // cancelling makes hasUnsavedChanges false, so neither is affected.
+  const blocker = useBlocker(
+    ({ currentLocation, nextLocation }) =>
+      hasUnsavedChanges && currentLocation.pathname !== nextLocation.pathname,
+  );
+
+  // Reloading or closing the tab, or going to another site, cannot be held
+  // back by the application: there the browser shows its own confirmation.
+  // In-app navigation never reaches this handler, so only one dialog appears.
+  useEffect(() => {
+    if (!hasUnsavedChanges) return undefined;
+    const warnBeforeUnload = (event) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warnBeforeUnload);
+    return () => window.removeEventListener("beforeunload", warnBeforeUnload);
+  }, [hasUnsavedChanges]);
+
   if (loadingLocal) {
     return (
       <div className="max-w-7xl mx-auto px-4 py-8">
@@ -336,7 +378,6 @@ function Review() {
   }
 
   const isApproved = firDraft?.status === "APPROVED";
-  const isReviewed = firDraft?.status === "REVIEWED";
 
   // Which processing steps are missing. A step is offered only when the data
   // it needs is stored, the step has not been done, and the case is not final.
@@ -346,6 +387,44 @@ function Review() {
 
   return (
     <div className="max-w-7xl mx-auto px-4 py-8">
+      {/* Unsaved-changes dialog: shown when a navigation is being held back */}
+      {blocker.state === "blocked" && (
+        <div
+          className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="unsaved-title"
+        >
+          <div className="bg-white p-6 rounded-lg shadow-xl max-w-md mx-4">
+            <h2
+              id="unsaved-title"
+              className="text-lg font-semibold text-gray-900 mb-2"
+            >
+              Unsaved changes
+            </h2>
+            <p className="text-sm text-gray-600 mb-5">
+              Your changes to the FIR text have not been saved. If you leave
+              this page they will be lost.
+            </p>
+            <div className="flex justify-end space-x-3">
+              <button
+                onClick={() => blocker.proceed()}
+                className="btn btn-secondary text-red-600"
+              >
+                Leave without saving
+              </button>
+              <button
+                autoFocus
+                onClick={() => blocker.reset()}
+                className="btn btn-primary"
+              >
+                Stay and keep editing
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Header */}
       <div className="flex items-center justify-between mb-6">
         <div>
@@ -517,6 +596,7 @@ function Review() {
                       <button
                         onClick={() => {
                           setEditingFIR(false);
+                          setSaveError(null);
                           setFirContent(firDraft?.content || "");
                         }}
                         className="btn btn-secondary"
@@ -571,13 +651,21 @@ function Review() {
                 )}
               </div>
             ) : editingFIR ? (
-              <textarea
-                value={firContent}
-                onChange={(e) => setFirContent(e.target.value)}
-                className={`textarea h-96 font-mono text-sm ${
-                  currentCase?.language === "hi" ? "font-hindi" : ""
-                }`}
-              />
+              <>
+                {saveError && (
+                  <p className="mb-2 text-sm text-red-600" role="alert">
+                    Saving failed: {saveError} Your text is still in the editor
+                    and has not been saved. You can press "Save Changes" again.
+                  </p>
+                )}
+                <textarea
+                  value={firContent}
+                  onChange={(e) => setFirContent(e.target.value)}
+                  className={`textarea h-96 font-mono text-sm ${
+                    currentCase?.language === "hi" ? "font-hindi" : ""
+                  }`}
+                />
+              </>
             ) : (
               <div
                 className={`fir-content h-96 overflow-y-auto ${
@@ -590,9 +678,19 @@ function Review() {
 
             {/* Action Buttons */}
             <div className="mt-6 pt-6 border-t border-gray-200">
+              {hasUnsavedChanges && (
+                <p className="mb-3 text-sm text-yellow-700" role="status">
+                  You have unsaved changes to the FIR text. Save or cancel them
+                  before changing the status.
+                </p>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-4">
-                {/* Status Actions */}
-                <div className="flex items-center space-x-3">
+                {/* Status Actions: all disabled while the editor holds
+                    unsaved text (a disabled fieldset disables its buttons) */}
+                <fieldset
+                  disabled={hasUnsavedChanges}
+                  className="flex items-center space-x-3 disabled:opacity-50"
+                >
                   {firDraft?.status === "DRAFT" && (
                     <button
                       onClick={() => handleStatusUpdate("REVIEWED")}
@@ -666,7 +764,7 @@ function Review() {
                       FIR Approved
                     </span>
                   )}
-                </div>
+                </fieldset>
 
                 {/* PDF Download (needs a draft) */}
                 {firDraft && (

@@ -3,8 +3,8 @@
  * Handles audio file upload and transcription
  */
 
-import { useState, useCallback } from "react";
-import { useNavigate } from "react-router-dom";
+import { useState, useCallback, useEffect } from "react";
+import { useNavigate, useLocation } from "react-router-dom";
 import useStore from "../store/useStore";
 import { uploadAudio, extractEntities, generateFIR } from "../api/api";
 
@@ -32,6 +32,14 @@ function Upload() {
     setCurrentStep,
     reset,
   } = useStore();
+
+  // Arriving through the logo starts afresh: the current case is cleared
+  // here, once the navigation has really happened.
+  const location = useLocation();
+  const startNewCase = location.state?.newCase === true;
+  useEffect(() => {
+    if (startNewCase) reset();
+  }, [startNewCase, location.key, reset]);
 
   // Local state
   const [file, setFile] = useState(null);

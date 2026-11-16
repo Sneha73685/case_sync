@@ -307,6 +307,87 @@ def test_reading_does_not_change_the_document_state(client, db, reviewed_case):
     assert statuses(db, case_id) == ("REVIEWED", "REVIEWED")
 
 
+# --------------------------------------------------------------- reviewer metadata
+
+def draft_row(db, case_id):
+    db.expire_all()
+    return db.query(FIRDraft).filter(FIRDraft.case_id == case_id).one()
+
+
+def test_review_records_the_reviewer(client, db, reviewed_case):
+    assert draft_row(db, reviewed_case.id).reviewed_by == "Synthetic Officer"
+
+
+def test_returning_a_reviewed_draft_to_draft_clears_the_reviewer(client, db, reviewed_case):
+    response = client.put(
+        f"/api/review/status/{reviewed_case.id}",
+        json={"status": "DRAFT", "notes": "Synthetic note."},
+    )
+
+    assert response.status_code == 200
+    draft = draft_row(db, reviewed_case.id)
+    assert draft.reviewed_by is None
+    assert draft.officer_notes == "Synthetic note."      # unrelated metadata is kept
+    assert statuses(db, reviewed_case.id) == ("DRAFT", "DRAFT")
+    assert client.get(f"/api/fir/draft/{reviewed_case.id}").json()["reviewed_by"] is None
+
+
+def test_returning_a_rejected_draft_to_draft_clears_the_reviewer(client, db, reviewed_case):
+    assert set_status(client, reviewed_case.id, "REJECTED").status_code == 200
+    # While rejected, the name still says who reviewed and rejected it
+    assert draft_row(db, reviewed_case.id).reviewed_by == "Synthetic Officer"
+    assert statuses(db, reviewed_case.id) == ("REJECTED", "REJECTED")
+
+    assert set_status(client, reviewed_case.id, "DRAFT").status_code == 200
+
+    assert draft_row(db, reviewed_case.id).reviewed_by is None
+    assert statuses(db, reviewed_case.id) == ("DRAFT", "DRAFT")
+
+
+def test_a_new_review_records_the_new_reviewer(client, db, reviewed_case):
+    set_status(client, reviewed_case.id, "DRAFT")
+
+    response = client.put(
+        f"/api/review/status/{reviewed_case.id}",
+        json={"status": "REVIEWED", "officer_name": "Second Officer"},
+    )
+
+    assert response.status_code == 200
+    assert draft_row(db, reviewed_case.id).reviewed_by == "Second Officer"
+
+
+def test_approval_keeps_the_reviewer_and_records_the_approver(client, db, reviewed_case):
+    response = client.put(
+        f"/api/review/status/{reviewed_case.id}",
+        json={"status": "APPROVED", "officer_name": "Approving Officer"},
+    )
+
+    assert response.status_code == 200
+    draft = draft_row(db, reviewed_case.id)
+    assert draft.reviewed_by == "Synthetic Officer"
+    assert draft.approved_by == "Approving Officer"
+    assert statuses(db, reviewed_case.id) == ("APPROVED", "APPROVED")
+
+
+@pytest.mark.parametrize("status", ["DRAFT", "REVIEWED", "REJECTED"])
+def test_repeating_the_current_status_changes_nothing(client, db, reviewed_case, status):
+    """A status update to the status the case already has is refused; metadata stays as it was."""
+    if status == "DRAFT":
+        set_status(client, reviewed_case.id, "DRAFT")
+    elif status == "REJECTED":
+        set_status(client, reviewed_case.id, "REJECTED")
+    before = snapshot(db, reviewed_case.id)
+
+    response = client.put(
+        f"/api/review/status/{reviewed_case.id}",
+        json={"status": status, "officer_name": "Other Officer", "notes": "Other note."},
+    )
+
+    assert response.status_code == 400
+    assert snapshot(db, reviewed_case.id) == before
+    assert statuses(db, reviewed_case.id) == (status, status)
+
+
 # ------------------------------------------------------------------------ recovery
 
 def transcript_count(db, case_id):

@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from database import get_db
 from models.models import Case, FIRDraft, Entity, CaseStatusEnum
 from schemas.schemas import PDFGenerateResponse
-from services.pdf_service import pdf_service
+from services.pdf_service import pdf_service, PDFRenderingUnavailableError
 from services.case_files import find_case_pdfs
 from services.case_status import ensure_not_approved
 from core.errors import internal_error
@@ -69,6 +69,14 @@ async def generate_pdf(
             case_id=str(case_uuid),
             language=case.language.value,
             complainant_name=complainant_name
+        )
+    except PDFRenderingUnavailableError:
+        # Fixed installation advice (no case data) goes to the server log
+        logger.error("PDF generation refused: %s", pdf_service.readiness_problem())
+        raise HTTPException(
+            status_code=503,
+            detail="PDF generation is not available on this server: a required font "
+                   "or the text-shaping component is not installed."
         )
     except Exception as e:
         raise internal_error(logger, "PDF generation", e)
