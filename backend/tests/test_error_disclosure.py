@@ -163,8 +163,23 @@ def test_entity_extraction_failure_is_generic(client, make_case, monkeypatch, ca
 
 # ---------------------------------------------------------------- FIR generation
 
-@pytest.mark.parametrize("route", ["/api/fir/generate/{id}", "/api/fir/regenerate/{id}"])
-def test_fir_generation_failure_is_generic(client, db, fir_case, monkeypatch, caplog, debug, route):
+def test_fir_generation_failure_is_generic(client, db, make_case, monkeypatch, caplog, debug):
+    """First generation: the failure is generic and no draft is stored."""
+    from models.models import FIRDraft
+    from services.fir_service import fir_service
+
+    case = make_case(entities={"incident": "Synthetic incident."})
+    monkeypatch.setattr(fir_service, "generate_fir_draft", boom)
+
+    with caplog.at_level(logging.DEBUG):
+        response = client.post(f"/api/fir/generate/{case.id}")
+
+    assert_generic_500(response, caplog, "FIR generation failed due to an internal error.")
+    assert db.query(FIRDraft).filter(FIRDraft.case_id == case.id).count() == 0
+
+
+def test_fir_regeneration_failure_is_generic(client, db, fir_case, monkeypatch, caplog, debug):
+    """Regeneration: the failure is generic and the existing draft is kept."""
     from models.models import FIRDraft
     from services.fir_service import fir_service
 
@@ -172,7 +187,7 @@ def test_fir_generation_failure_is_generic(client, db, fir_case, monkeypatch, ca
     monkeypatch.setattr(fir_service, "generate_fir_draft", boom)
 
     with caplog.at_level(logging.DEBUG):
-        response = client.post(route.format(id=fir_case.id))
+        response = client.post(f"/api/fir/regenerate/{fir_case.id}")
 
     assert_generic_500(response, caplog, "FIR generation failed due to an internal error.")
     db.expire_all()

@@ -151,8 +151,9 @@ def test_generate_endpoint_does_not_default_police_station(client, make_case):
     assert field(fir, "STATION:") == UNAVAILABLE["en"]
     assert field(fir, "5. NAME OF COMPLAINANT:") == MISSING["en"]
 
+    # A draft now exists: replacing it is the explicit regenerate operation
     response = client.post(
-        f"/api/fir/generate/{case.id}",
+        f"/api/fir/regenerate/{case.id}",
         json={"complainant_name": "Asha Verma", "police_station": "Lakeview P.S."},
     )
     fir = response.json()["fir_content"]

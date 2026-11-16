@@ -459,7 +459,7 @@ def test_pdf_of_an_approved_fir_is_not_replaced_or_deleted(client, db, make_case
 
     for response in (client.post(f"/api/pdf/regenerate/{case_id}"), client.delete(f"/api/pdf/{case_id}")):
         assert response.status_code == 400
-        assert response.json() == {"detail": "Cannot delete or replace the PDF of an approved FIR"}
+        assert response.json() == {"detail": "This case is approved and can no longer be changed."}
 
     assert find_case_pdfs(case_id) == [str(existing)]
     assert existing.read_bytes() == b"%PDF synthetic"

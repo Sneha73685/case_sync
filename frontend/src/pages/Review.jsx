@@ -3,14 +3,16 @@
  * Handles FIR review, editing, approval, and PDF download
  */
 
-import { useState, useEffect } from "react";
-import { useParams, useNavigate, Link } from "react-router-dom";
+import { useState, useEffect, useCallback } from "react";
+import { useParams, useLocation, Link } from "react-router-dom";
 import useStore from "../store/useStore";
 import {
   getCaseDetail,
   updateFIRDraft,
   updateCaseStatus,
   updateEntities,
+  extractEntities,
+  generateFIR,
   downloadPDF,
 } from "../api/api";
 
@@ -121,7 +123,9 @@ function EntityList({ title, items, onUpdate, editable }) {
 
 function Review() {
   const { caseId } = useParams();
-  const navigate = useNavigate();
+  const location = useLocation();
+  // Message handed over by the upload page when a processing step failed
+  const arrivalNotice = location.state?.notice;
   const {
     currentCase,
     transcript,
@@ -142,56 +146,95 @@ function Review() {
   const [officerNotes, setOfficerNotes] = useState("");
   const [officerName, setOfficerName] = useState("");
   const [loadingLocal, setLoadingLocal] = useState(true);
+  // Recovery actions: which one is running, and the last failure of each
+  const [busyAction, setBusyAction] = useState(null); // "extract" | "generate"
+  const [actionError, setActionError] = useState({});
 
-  // Load case data
-  useEffect(() => {
-    const loadCase = async () => {
-      if (!caseId) return;
+  // Load the case as the server has it. Returns true on success.
+  const refreshCase = useCallback(async () => {
+    if (!caseId) return false;
 
-      try {
-        setLoadingLocal(true);
-        const fullCase = await getCaseDetail(caseId);
-        loadFullCase(fullCase);
-
-        if (fullCase.fir_draft) {
-          setFirContent(fullCase.fir_draft.content);
-          setOfficerNotes(fullCase.fir_draft.officer_notes || "");
-        }
-      } catch (error) {
-        setError(error.message);
-      } finally {
-        setLoadingLocal(false);
-      }
-    };
-
-    // Only load if we don't have the case or it's a different case
-    if (!currentCase || currentCase.id !== caseId) {
-      loadCase();
-    } else {
-      setLoadingLocal(false);
-      if (firDraft) {
-        setFirContent(firDraft.content);
-        setOfficerNotes(firDraft.officer_notes || "");
-      }
+    try {
+      const fullCase = await getCaseDetail(caseId);
+      loadFullCase(fullCase);
+      setFirContent(fullCase.fir_draft?.content || "");
+      setOfficerNotes(fullCase.fir_draft?.officer_notes || "");
+      return true;
+    } catch (error) {
+      setError(error.message);
+      return false;
     }
-  }, [caseId, currentCase, firDraft, loadFullCase, setError]);
+  }, [caseId, loadFullCase, setError]);
+
+  // Always load from the server when the page opens: what is shown and which
+  // actions are offered must reflect the stored case, not data kept from the
+  // upload page (which is partial when a processing step failed).
+  useEffect(() => {
+    let active = true;
+    setLoadingLocal(true);
+    setEditingFIR(false);
+    setActionError({});
+    refreshCase().then((loaded) => {
+      if (!active) return;
+      setLoadingLocal(false);
+      if (loaded && arrivalNotice) setError(arrivalNotice);
+    });
+    return () => {
+      active = false;
+    };
+  }, [refreshCase, arrivalNotice, setError]);
+
+  // Run a processing step that is missing for this case (also used to retry
+  // one that failed). Nothing is uploaded again: the stored transcript is used.
+  const runRecoveryAction = async (action, operation, successMessage) => {
+    setBusyAction(action);
+    setActionError((errors) => ({ ...errors, [action]: null }));
+    try {
+      await operation(caseId);
+      await refreshCase();
+      setSuccess(successMessage);
+    } catch (error) {
+      // The request may still have completed on the server (for example
+      // after a timeout), so show the case as it is actually stored.
+      await refreshCase();
+      setActionError((errors) => ({ ...errors, [action]: error.message }));
+      setError(error.message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleExtract = () =>
+    runRecoveryAction(
+      "extract",
+      extractEntities,
+      "Information extracted from the transcript. Please verify it.",
+    );
+
+  const handleGenerate = () =>
+    runRecoveryAction("generate", generateFIR, "FIR draft generated.");
 
   // Save FIR changes
   const handleSaveFIR = async () => {
+    const statusBefore = firDraft?.status;
     try {
       setLoading(true);
-      await updateFIRDraft(caseId, {
+      // The server decides the resulting state: changing the text of a
+      // reviewed draft returns it to DRAFT.
+      const saved = await updateFIRDraft(caseId, {
         content: firContent,
         officer_notes: officerNotes,
       });
-      setFirDraft({
-        ...firDraft,
-        content: firContent,
-        officer_notes: officerNotes,
-      });
+      setFirDraft(saved);
+      updateStatus(saved.status);
       setEditingFIR(false);
-      setSuccess("FIR draft saved successfully");
+      setSuccess(
+        saved.status !== statusBefore
+          ? "FIR draft saved. The text changed, so it must be reviewed again before approval."
+          : "FIR draft saved successfully",
+      );
     } catch (error) {
+      await refreshCase();
       setError(error.message);
     } finally {
       setLoading(false);
@@ -208,10 +251,11 @@ function Review() {
     try {
       setLoading(true);
       await updateCaseStatus(caseId, newStatus, officerName, officerNotes);
-      updateStatus(newStatus);
-      setFirDraft({ ...firDraft, status: newStatus });
+      await refreshCase();
       setSuccess(`Case status updated to ${newStatus}`);
     } catch (error) {
+      // Show the state the case is really in (it may have changed elsewhere)
+      await refreshCase();
       setError(error.message);
     } finally {
       setLoading(false);
@@ -276,7 +320,7 @@ function Review() {
     );
   }
 
-  if (!currentCase) {
+  if (!currentCase || currentCase.id !== caseId) {
     return (
       <div className="max-w-7xl mx-auto px-4 py-8">
         <div className="text-center py-12">
@@ -293,7 +337,12 @@ function Review() {
 
   const isApproved = firDraft?.status === "APPROVED";
   const isReviewed = firDraft?.status === "REVIEWED";
-  const isRejected = firDraft?.status === "REJECTED";
+
+  // Which processing steps are missing. A step is offered only when the data
+  // it needs is stored, the step has not been done, and the case is not final.
+  const caseIsFinal = isApproved || currentCase?.status === "APPROVED";
+  const canExtract = !!transcript?.text && !entities && !caseIsFinal;
+  const canGenerate = !!entities && !firDraft && !caseIsFinal;
 
   return (
     <div className="max-w-7xl mx-auto px-4 py-8">
@@ -380,8 +429,35 @@ function Review() {
                   </p>
                 </div>
               </>
+            ) : canExtract ? (
+              <div className="space-y-3">
+                <p className="text-sm text-gray-600">
+                  Information has not been extracted from this transcript yet.
+                  The recording does not need to be uploaded again.
+                </p>
+                {actionError.extract && (
+                  <p className="text-sm text-red-600" role="alert">
+                    Extraction failed: {actionError.extract}
+                  </p>
+                )}
+                <button
+                  onClick={handleExtract}
+                  disabled={busyAction !== null}
+                  className="btn btn-primary disabled:opacity-50"
+                >
+                  {busyAction === "extract"
+                    ? "Extracting… this can take a few minutes"
+                    : actionError.extract
+                      ? "Retry extraction"
+                      : "Extract information"}
+                </button>
+              </div>
             ) : (
-              <p className="text-gray-500">No entities extracted yet</p>
+              <p className="text-gray-500">
+                {transcript?.text
+                  ? "No entities extracted"
+                  : "No transcript is stored for this case, so nothing can be extracted."}
+              </p>
             )}
           </div>
 
@@ -428,7 +504,7 @@ function Review() {
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-lg font-semibold text-gray-900">FIR Draft</h3>
 
-              {!isApproved && (
+              {!isApproved && firDraft && (
                 <div className="flex items-center space-x-2">
                   {editingFIR ? (
                     <>
@@ -460,7 +536,41 @@ function Review() {
               )}
             </div>
 
-            {editingFIR ? (
+            {!firDraft ? (
+              <div className="h-96 flex flex-col items-center justify-center text-center space-y-3 bg-gray-50 rounded-lg p-6">
+                {canGenerate ? (
+                  <>
+                    <p className="text-sm text-gray-600 max-w-md">
+                      No FIR draft has been generated for this case yet. Check
+                      the extracted information on the left, then generate the
+                      draft.
+                    </p>
+                    {actionError.generate && (
+                      <p className="text-sm text-red-600" role="alert">
+                        Generation failed: {actionError.generate}
+                      </p>
+                    )}
+                    <button
+                      onClick={handleGenerate}
+                      disabled={busyAction !== null}
+                      className="btn btn-primary disabled:opacity-50"
+                    >
+                      {busyAction === "generate"
+                        ? "Generating…"
+                        : actionError.generate
+                          ? "Retry FIR generation"
+                          : "Generate FIR draft"}
+                    </button>
+                  </>
+                ) : (
+                  <p className="text-sm text-gray-500 max-w-md">
+                    {canExtract
+                      ? "No FIR draft yet. Extract the information from the transcript first (on the left); the draft is generated from it."
+                      : "No FIR draft has been generated for this case."}
+                  </p>
+                )}
+              </div>
+            ) : editingFIR ? (
               <textarea
                 value={firContent}
                 onChange={(e) => setFirContent(e.target.value)}
@@ -474,7 +584,7 @@ function Review() {
                   currentCase?.language === "hi" ? "font-hindi" : ""
                 }`}
               >
-                {firDraft?.content || "No FIR draft generated yet"}
+                {firDraft.content}
               </div>
             )}
 
@@ -558,7 +668,8 @@ function Review() {
                   )}
                 </div>
 
-                {/* PDF Download */}
+                {/* PDF Download (needs a draft) */}
+                {firDraft && (
                 <button
                   onClick={handleDownloadPDF}
                   className="btn btn-primary flex items-center"
@@ -578,6 +689,7 @@ function Review() {
                   </svg>
                   Download PDF
                 </button>
+                )}
               </div>
             </div>
 

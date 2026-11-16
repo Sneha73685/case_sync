@@ -15,6 +15,7 @@ from models.models import Case, FIRDraft, Entity, CaseStatusEnum
 from schemas.schemas import PDFGenerateResponse
 from services.pdf_service import pdf_service
 from services.case_files import find_case_pdfs
+from services.case_status import ensure_not_approved
 from core.errors import internal_error
 
 logger = logging.getLogger(__name__)
@@ -143,12 +144,7 @@ def _case_for_pdf_change(db: Session, case_uuid: UUID) -> Case:
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
 
-    fir_draft = db.query(FIRDraft).filter(FIRDraft.case_id == case_uuid).first()
-    if CaseStatusEnum.APPROVED in (case.status, fir_draft.status if fir_draft else None):
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot delete or replace the PDF of an approved FIR"
-        )
+    ensure_not_approved(db, case_uuid)
 
     return case
 

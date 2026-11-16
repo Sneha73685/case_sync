@@ -333,14 +333,27 @@ def test_text_is_stored_exactly_as_submitted(client, db, case):
     assert _stored(db, case.id)[1][4] == text
 
 
-def test_correction_can_be_made_at_any_case_status_as_before(client, db, case):
-    """No workflow rule is added in this milestone."""
+@pytest.mark.parametrize("status", ["DRAFT", "REVIEWED", "REJECTED"])
+def test_correction_can_be_made_until_the_case_is_approved(client, db, case, status):
+    from models.models import CaseStatusEnum
+
+    case.status = CaseStatusEnum(status)
+    db.commit()
+
+    assert _correct(client, case.id, "Corrected text.", 1).status_code == 200
+
+
+def test_correction_of_an_approved_case_is_refused_and_stores_nothing(client, db, case):
     from models.models import CaseStatusEnum
 
     case.status = CaseStatusEnum.APPROVED
     db.commit()
 
-    assert _correct(client, case.id, "Corrected text.", 1).status_code == 200
+    response = _correct(client, case.id, "Corrected text.", 1)
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "This case is approved and can no longer be changed."}
+    assert len(_stored(db, case.id)) == 1
 
 
 def test_correction_does_not_log_text_label_or_reason(client, case, caplog):

@@ -11,6 +11,7 @@ import uuid
 from typing import Optional
 from datetime import datetime
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -29,6 +30,23 @@ from services.case_files import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The section heading lines of the FIR templates (services/fir_service.py),
+# exactly as printed there. A test keeps the two in step.
+SECTION_HEADINGS = frozenset({
+    "COMPLAINANT DETAILS",
+    "INCIDENT DETAILS",
+    "PROPERTY STOLEN/INVOLVED",
+    "WITNESS DETAILS",
+    "DECLARATION",
+    "FOR POLICE USE ONLY",
+    "शिकायतकर्ता का विवरण",
+    "घटना का विवरण",
+    "चोरी/संबंधित संपत्ति का विवरण",
+    "गवाहों का विवरण",
+    "घोषणा",
+    "केवल पुलिस उपयोग हेतु",
+})
 
 
 class PDFService:
@@ -270,56 +288,39 @@ class PDFService:
         elements.append(Spacer(1, 0.2*inch))
 
         # Parse and add FIR content sections
-        lines = fir_content.split('\n')
+        lines = [line.strip() for line in fir_content.split('\n')]
+        lines = [line for line in lines if line]
         current_section = []
 
-        for line in lines:
-            line = line.strip()
+        def flush_section():
+            if current_section:
+                elements.append(Paragraph('<br/>'.join(current_section), self.styles[text_style]))
+                elements.append(Spacer(1, 0.1*inch))
+                current_section.clear()
 
-            if not line:
-                continue
-
-            # Skip decorative lines
-            if line.startswith('===') or line.startswith('---'):
-                if current_section:
-                    # Flush current section
-                    section_text = '<br/>'.join(current_section)
-                    try:
-                        elements.append(Paragraph(section_text, self.styles[text_style]))
-                    except Exception:
-                        # Fallback for encoding issues
-                        elements.append(Paragraph(section_text, self.styles['FIRBody']))
-                    elements.append(Spacer(1, 0.1*inch))
-                    current_section = []
+        for index, line in enumerate(lines):
+            # Decorative rule of the template -> horizontal line
+            if self._is_rule(line):
+                flush_section()
                 elements.append(HRFlowable(width="100%", thickness=0.5, color=colors.grey))
                 elements.append(Spacer(1, 0.1*inch))
                 continue
 
-            # Check for section headers
-            if self._is_section_header(line):
-                if current_section:
-                    section_text = '<br/>'.join(current_section)
-                    try:
-                        elements.append(Paragraph(section_text, self.styles[text_style]))
-                    except Exception:
-                        elements.append(Paragraph(section_text, self.styles['FIRBody']))
-                    elements.append(Spacer(1, 0.1*inch))
-                    current_section = []
-
-                elements.append(Paragraph(line, self.styles['SectionHeader']))
+            # Section heading: decided by the structure of the document, not
+            # by the words a line happens to contain (see _is_section_header)
+            previous_line = lines[index - 1] if index > 0 else ''
+            next_line = lines[index + 1] if index + 1 < len(lines) else ''
+            if self._is_section_header(line, previous_line, next_line):
+                flush_section()
+                elements.append(Paragraph(self._escape_html(line), self.styles['SectionHeader']))
                 continue
 
-            # Escape HTML characters and add to current section
-            safe_line = self._escape_html(line)
-            current_section.append(safe_line)
+            # Everything else is text. It is escaped, never interpreted as
+            # markup, and never altered or dropped.
+            current_section.append(self._escape_html(line))
 
         # Flush remaining content
-        if current_section:
-            section_text = '<br/>'.join(current_section)
-            try:
-                elements.append(Paragraph(section_text, self.styles[text_style]))
-            except Exception:
-                elements.append(Paragraph(section_text, self.styles['FIRBody']))
+        flush_section()
 
         # Add footer spacer
         elements.append(Spacer(1, 0.5*inch))
@@ -332,29 +333,38 @@ class PDFService:
 
         return elements
 
-    def _is_section_header(self, line: str) -> bool:
-        """Check if a line is a section header."""
-        header_keywords = [
-            'COMPLAINANT', 'INCIDENT', 'PROPERTY', 'WITNESS', 'DECLARATION',
-            'POLICE USE', 'FOR OFFICE', 'DETAILS',
-            'शिकायतकर्ता', 'घटना', 'संपत्ति', 'गवाह', 'घोषणा', 'पुलिस'
-        ]
+    @staticmethod
+    def _is_rule(line: str) -> bool:
+        """
+        True for a decorative rule of the FIR template: a line made only of
+        '=' or only of '-' characters. A line of text that merely starts
+        with such characters is text and is printed.
+        """
+        return len(line) >= 3 and (set(line) == {'='} or set(line) == {'-'})
 
-        line_upper = line.upper()
-        return any(keyword in line_upper for keyword in header_keywords)
+    def _is_section_header(self, line: str, previous_line: str, next_line: str) -> bool:
+        """
+        True only for a section heading of the FIR template.
+
+        A heading is one of the exact heading lines of the templates
+        (SECTION_HEADINGS) standing on its own between two rules, as the
+        templates print it. A line of the complaint is therefore never taken
+        for a heading because it contains a word such as INCIDENT, PROPERTY,
+        WITNESS, DETAILS, COMPLAINANT or पुलिस.
+        """
+        return (
+            line in SECTION_HEADINGS
+            and self._is_rule(previous_line)
+            and self._is_rule(next_line)
+        )
 
     def _escape_html(self, text: str) -> str:
-        """Escape HTML special characters for ReportLab."""
-        replacements = [
-            ('&', '&amp;'),
-            ('<', '&lt;'),
-            ('>', '&gt;'),
-        ]
-
-        for old, new in replacements:
-            text = text.replace(old, new)
-
-        return text
+        """
+        Escape text for a ReportLab Paragraph, which parses its input as
+        markup: '&', '<' and '>' are printed as those characters. Nothing
+        else is changed (quotes and apostrophes need no escaping there).
+        """
+        return escape(text)
 
     def _add_header_footer(self, canvas, doc):
         """Add header and footer to each page."""

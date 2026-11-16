@@ -24,6 +24,7 @@ from services.transcript_versions import (
 )
 from services.whisper_service import whisper_service, DeepgramNotConfiguredError
 from services.case_files import audio_path_for_case, delete_case_and_files
+from services.case_status import ensure_not_approved
 from core.config import settings
 from core.errors import internal_error
 
@@ -243,6 +244,8 @@ async def correct_transcript(
     was based on (``base_version``); if that is no longer the current
     version the request is refused with 409 and nothing is stored.
 
+    An approved case is refused with 400 and nothing is stored.
+
     The correction is recorded as made by an UNAUTHENTICATED person: this
     system has no authentication, and ``author_label`` is only what was
     typed. The identity-assurance value is set by the server and cannot be
@@ -252,6 +255,9 @@ async def correct_transcript(
     current version is returned with ``version_created`` = false.
     """
     case_uuid = _case_uuid(case_id)
+
+    # The transcript of an approved case is final: no further versions
+    ensure_not_approved(db, case_uuid)
 
     # Blank means empty or whitespace only. The text itself is never altered:
     # it is stored exactly as submitted.
@@ -314,6 +320,8 @@ async def delete_audio(
 
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
+
+    ensure_not_approved(db, case_uuid)
 
     # Check if case can be deleted (only DRAFT status)
     if case.status != CaseStatusEnum.DRAFT:

@@ -14,6 +14,12 @@ const api = axios.create({
   },
 });
 
+// Transcription and entity extraction can take minutes (long recordings, or
+// the first extraction after a restart, which loads the language model).
+// These calls get a longer limit so that a slow but successful operation is
+// not reported as failed.
+const LONG_OPERATION_TIMEOUT = 300000; // 5 minutes
+
 // Request interceptor for debugging
 api.interceptors.request.use(
   (config) => {
@@ -63,6 +69,7 @@ export const uploadAudio = async (file) => {
     headers: {
       "Content-Type": "multipart/form-data",
     },
+    timeout: LONG_OPERATION_TIMEOUT,
   });
 
   return response.data;
@@ -100,7 +107,9 @@ export const updateTranscript = async (caseId, text) => {
  * @returns {Promise} Extracted entities
  */
 export const extractEntities = async (caseId) => {
-  const response = await api.post(`/ner/extract/${caseId}`);
+  const response = await api.post(`/ner/extract/${caseId}`, null, {
+    timeout: LONG_OPERATION_TIMEOUT,
+  });
   return response.data;
 };
 
@@ -128,7 +137,9 @@ export const updateEntities = async (caseId, entities) => {
 // ============== FIR Generation APIs ==============
 
 /**
- * Generate FIR draft from entities
+ * Generate the first FIR draft of a case from its entities.
+ * Refused (409) when the case already has a draft: an existing draft, which
+ * may have been edited, is never replaced by this call.
  * @param {string} caseId - Case UUID
  * @param {Object} options - Optional generation parameters
  * @returns {Promise} Generated FIR draft

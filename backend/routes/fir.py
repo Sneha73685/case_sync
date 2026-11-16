@@ -4,6 +4,7 @@ Handles FIR draft generation from extracted entities.
 """
 
 import logging
+from typing import Optional
 from uuid import UUID
 from fastapi import APIRouter, HTTPException, Depends
 from sqlalchemy.orm import Session
@@ -14,6 +15,7 @@ from schemas.schemas import (
     FIRDraftResponse, FIRDraftUpdate, FIRGenerateRequest, FIRGenerateResponse
 )
 from services.fir_service import fir_service
+from services.case_status import ensure_not_approved, return_to_draft
 from core.errors import internal_error
 
 logger = logging.getLogger(__name__)
@@ -22,24 +24,21 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-@router.post("/generate/{case_id}", response_model=FIRGenerateResponse)
-async def generate_fir(
+def _generate_and_store(
     case_id: str,
-    request: FIRGenerateRequest = None,
-    db: Session = Depends(get_db)
-):
+    request: Optional[FIRGenerateRequest],
+    db: Session,
+    replace_existing: bool
+) -> FIRGenerateResponse:
     """
-    Generate FIR draft from extracted entities.
+    Generate the FIR draft of a case and store it (shared by generate and
+    regenerate, so both apply the same rules).
 
-    Uses template-based generation (no LLM hallucination).
-    Template adapts to detected language (Hindi/English).
-
-    Args:
-        case_id: UUID of the case
-        request: Optional additional info (police station, etc.)
-
-    Returns:
-        Generated FIR draft content
+    - An approved case is never changed.
+    - An existing draft is replaced only when ``replace_existing`` is set:
+      a draft may carry an officer's edits, so only the explicit regenerate
+      route overwrites one.
+    - A replaced draft returns to DRAFT: the earlier review was of other text.
     """
     try:
         case_uuid = UUID(case_id)
@@ -50,6 +49,15 @@ async def generate_fir(
     case = db.query(Case).filter(Case.id == case_uuid).first()
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
+
+    ensure_not_approved(db, case_uuid)
+
+    existing_fir = db.query(FIRDraft).filter(FIRDraft.case_id == case_uuid).first()
+    if existing_fir and not replace_existing:
+        raise HTTPException(
+            status_code=409,
+            detail="An FIR draft already exists for this case. It was not replaced."
+        )
 
     # Get entities
     entity = db.query(Entity).filter(Entity.case_id == case_uuid).first()
@@ -88,30 +96,17 @@ async def generate_fir(
     except Exception as e:
         raise internal_error(logger, "FIR generation", e)
 
-    # Check if FIR draft already exists
-    existing_fir = db.query(FIRDraft).filter(FIRDraft.case_id == case_uuid).first()
-
+    # Draft and case status are stored together, in one transaction
     if existing_fir:
-        # Update existing FIR draft
         existing_fir.content = fir_content
-        existing_fir.status = CaseStatusEnum.DRAFT
-        db.commit()
-        db.refresh(existing_fir)
-        fir_draft = existing_fir
+        return_to_draft(db, existing_fir)
     else:
-        # Create new FIR draft
-        new_fir = FIRDraft(
+        db.add(FIRDraft(
             case_id=case_uuid,
             content=fir_content,
             status=CaseStatusEnum.DRAFT
-        )
-        db.add(new_fir)
-        db.commit()
-        db.refresh(new_fir)
-        fir_draft = new_fir
-
-    # Update case status to DRAFT
-    case.status = CaseStatusEnum.DRAFT
+        ))
+        case.status = CaseStatusEnum.DRAFT
     db.commit()
 
     return FIRGenerateResponse(
@@ -121,6 +116,32 @@ async def generate_fir(
         language=case.language.value,
         status=CaseStatusEnum.DRAFT
     )
+
+
+@router.post("/generate/{case_id}", response_model=FIRGenerateResponse)
+async def generate_fir(
+    case_id: str,
+    request: FIRGenerateRequest = None,
+    db: Session = Depends(get_db)
+):
+    """
+    Generate the first FIR draft of a case from its extracted entities.
+
+    Uses template-based generation (no LLM hallucination).
+    Template adapts to detected language (Hindi/English).
+
+    A case that already has a draft is refused with 409 and nothing is
+    changed: the draft may have been edited. Use the regenerate route to
+    replace a draft deliberately. An approved case is refused with 400.
+
+    Args:
+        case_id: UUID of the case
+        request: Optional additional info (police station, etc.)
+
+    Returns:
+        Generated FIR draft content
+    """
+    return _generate_and_store(case_id, request, db, replace_existing=False)
 
 
 @router.get("/draft/{case_id}", response_model=FIRDraftResponse)
@@ -164,6 +185,9 @@ async def update_fir_draft(
     Update FIR draft content.
     Allows officers to edit the generated FIR.
 
+    Refused (400) once the case is approved. Changing the text returns a
+    reviewed or rejected draft to DRAFT: it must be reviewed again.
+
     Args:
         case_id: UUID of the case
         fir_update: Updated FIR content
@@ -185,15 +209,12 @@ async def update_fir_draft(
             detail="FIR draft not found. Please generate FIR first."
         )
 
-    # Check if FIR can be edited
-    if fir_draft.status == CaseStatusEnum.APPROVED:
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot edit an approved FIR"
-        )
+    ensure_not_approved(db, case_uuid)
 
-    # Update FIR content
-    fir_draft.content = fir_update.content
+    # Changed text has not been reviewed: back to DRAFT
+    if fir_update.content != fir_draft.content:
+        fir_draft.content = fir_update.content
+        return_to_draft(db, fir_draft)
 
     if fir_update.officer_notes:
         fir_draft.officer_notes = fir_update.officer_notes
@@ -211,8 +232,9 @@ async def regenerate_fir(
     db: Session = Depends(get_db)
 ):
     """
-    Regenerate FIR draft (overwrites existing).
-    Use after entity corrections.
+    Regenerate FIR draft (overwrites existing, including any edits made to it).
+    Use after entity corrections. The new draft is in DRAFT status and must
+    be reviewed again. An approved case is refused with 400.
 
     Args:
         case_id: UUID of the case
@@ -221,19 +243,4 @@ async def regenerate_fir(
     Returns:
         Regenerated FIR draft
     """
-    try:
-        case_uuid = UUID(case_id)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid case ID format")
-
-    # Check if FIR is approved
-    existing_fir = db.query(FIRDraft).filter(FIRDraft.case_id == case_uuid).first()
-
-    if existing_fir and existing_fir.status == CaseStatusEnum.APPROVED:
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot regenerate an approved FIR"
-        )
-
-    # Use the generate endpoint
-    return await generate_fir(case_id, request, db)
+    return _generate_and_store(case_id, request, db, replace_existing=True)

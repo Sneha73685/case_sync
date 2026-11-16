@@ -106,10 +106,15 @@ function Upload() {
     setLoading(true);
     setUploadProgress(0);
 
+    // Set once the audio is stored and transcribed. From then on the case
+    // exists, so a later failure must not lead to a second upload.
+    let createdCaseId = null;
+
     try {
       // Step 1: Upload and transcribe
       setUploadProgress(25);
       const uploadResult = await uploadAudio(file);
+      createdCaseId = uploadResult.case_id;
 
       setUploadProgress(50);
       setTranscriptResult(uploadResult);
@@ -148,7 +153,20 @@ function Upload() {
         navigate(`/review/${uploadResult.case_id}`);
       }, 1000);
     } catch (error) {
-      setError(error.message);
+      if (createdCaseId) {
+        // The recording was saved and transcribed; only a later step failed.
+        // Continue on the case page, where that step can be run again.
+        // The message travels with the navigation: the case page shows it
+        // once the case has been loaded.
+        setFile(null);
+        navigate(`/review/${createdCaseId}`, {
+          state: {
+            notice: `${error.message} The recording was saved and transcribed. You can continue from this case without uploading it again.`,
+          },
+        });
+      } else {
+        setError(error.message);
+      }
     } finally {
       setProcessing(false);
       setLoading(false);

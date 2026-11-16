@@ -15,6 +15,7 @@ from schemas.schemas import (
 )
 from services.ner_service import ner_service
 from services.transcript_versions import get_current_transcript
+from services.case_status import ensure_not_approved
 from core.errors import internal_error
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,8 @@ async def extract_entities(
     case = db.query(Case).filter(Case.id == case_uuid).first()
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
+
+    ensure_not_approved(db, case_uuid)
 
     # Get transcript text
     if request and request.text:
@@ -165,6 +168,8 @@ async def update_entities(
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid case ID format")
 
+    ensure_not_approved(db, case_uuid)
+
     # Query entities
     entity = db.query(Entity).filter(Entity.case_id == case_uuid).first()
 
@@ -209,6 +214,8 @@ async def delete_entities(
         case_uuid = UUID(case_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid case ID format")
+
+    ensure_not_approved(db, case_uuid)
 
     # Query and delete entities
     entity = db.query(Entity).filter(Entity.case_id == case_uuid).first()

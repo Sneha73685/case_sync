@@ -13,6 +13,7 @@ from sqlalchemy import desc
 from database import get_db
 from models.models import Case, FIRDraft, CaseStatusEnum, Entity, Transcript
 from services.case_files import delete_case_and_files
+from services.case_status import ensure_not_approved, return_to_draft
 from services.transcript_versions import current_transcript_response
 from schemas.schemas import (
     ReviewStatusUpdate, ReviewResponse, CaseResponse, CaseListResponse,
@@ -78,6 +79,14 @@ async def update_case_status(
             detail=f"Invalid status transition from {previous_status.value} to {new_status.value}"
         )
 
+    # Approval is of the draft as it stands: the draft itself must be in
+    # REVIEWED, not only the case record.
+    if new_status == CaseStatusEnum.APPROVED and fir_draft.status != CaseStatusEnum.REVIEWED:
+        raise HTTPException(
+            status_code=400,
+            detail="The FIR draft must be reviewed before it can be approved"
+        )
+
     # Update case status
     case.status = new_status
 
@@ -123,7 +132,8 @@ async def edit_fir_content(
 ):
     """
     Edit FIR content directly.
-    Only allowed for DRAFT and REVIEWED status.
+    Refused (400) once the case is approved. Changing the text returns a
+    reviewed or rejected draft to DRAFT: it must be reviewed again.
 
     The FIR content and officer notes are accepted in the JSON request body
     only. They must never be sent as URL query parameters, because request
@@ -147,18 +157,15 @@ async def edit_fir_content(
     if not fir_draft:
         raise HTTPException(status_code=404, detail="FIR draft not found")
 
-    # Check if editing is allowed
-    if fir_draft.status == CaseStatusEnum.APPROVED:
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot edit an approved FIR"
-        )
+    ensure_not_approved(db, case_uuid)
 
     content = edit.content
     officer_notes = edit.officer_notes
 
-    # Update content
-    fir_draft.content = content
+    # Changed text has not been reviewed: back to DRAFT
+    if content != fir_draft.content:
+        fir_draft.content = content
+        return_to_draft(db, fir_draft)
 
     if officer_notes:
         existing_notes = fir_draft.officer_notes or ""
@@ -309,6 +316,8 @@ async def delete_case(
     case = db.query(Case).filter(Case.id == case_uuid).first()
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
+
+    ensure_not_approved(db, case_uuid)
 
     # Check if case can be deleted (only DRAFT cases)
     if case.status != CaseStatusEnum.DRAFT:
