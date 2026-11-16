@@ -120,10 +120,11 @@ def test_unhandled_error_never_exposes_exception_content(monkeypatch, caplog, de
         assert leaked not in response.text, leaked
 
     # Application-side log output (the HTTP test client's own log line is not
-    # part of the application and is excluded)
+    # part of the application and is excluded; the client logs as "httpx" or,
+    # with newer Starlette, "httpx2")
     logged = "\n".join(
         f"{record.name} {record.getMessage()} {record.exc_text or ''}"
-        for record in caplog.records if record.name != "httpx"
+        for record in caplog.records if record.name not in ("httpx", "httpx2")
     )
     assert all(record.exc_info is None for record in caplog.records)
     for leaked in ("Zubeida", "Marfatia", "hunter2", "postgresql://", "user:pw", "query-secret-value", "Traceback"):

@@ -40,17 +40,24 @@ async def async_boom(*args, **kwargs):
     raise SyntheticFailure(SECRET_MESSAGE)
 
 
+# Loggers of the HTTP test client itself (Starlette's TestClient is built on
+# httpx, or on httpx2 in newer releases). They log the request line of the
+# test's own request and are not application output. Every other logger is
+# checked.
+HTTP_CLIENT_LOGGERS = frozenset({"httpx", "httpx2"})
+
+
 def app_logs(caplog) -> str:
     """Everything the application logged (the HTTP test client's own logger excluded)."""
-    assert all(record.exc_info is None for record in caplog.records if record.name != "httpx")
+    assert all(record.exc_info is None for record in caplog.records if record.name not in HTTP_CLIENT_LOGGERS)
     return "\n".join(
         f"{record.levelname} {record.name} {record.getMessage()}"
-        for record in caplog.records if record.name != "httpx"
+        for record in caplog.records if record.name not in HTTP_CLIENT_LOGGERS
     )
 
 
 def error_records(caplog):
-    return [r for r in caplog.records if r.levelno >= logging.ERROR and r.name != "httpx"]
+    return [r for r in caplog.records if r.levelno >= logging.ERROR and r.name not in HTTP_CLIENT_LOGGERS]
 
 
 def assert_generic_500(response, caplog, expected_detail):
@@ -254,15 +261,40 @@ def test_case_deletion_failure_is_generic_and_restores_files(client, db, make_ca
 
 # ---------------------------------------------------------------- every route
 
+HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE"})
+
+
 def all_api_routes():
+    """
+    Every (method, path) the application serves under /api/, including routes
+    hidden from the documentation with include_in_schema=False.
+
+    Newer FastAPI keeps an included router as a single nested entry in
+    app.routes; fastapi.routing.iter_route_contexts (the helper FastAPI's own
+    OpenAPI generator uses) resolves those to routes with their full path.
+    Older FastAPI has no such helper because app.routes is already flat.
+    """
+    import fastapi.routing
     from main import app
 
-    routes = []
-    for route in app.routes:
-        path = getattr(route, "path", "")
+    flatten = getattr(fastapi.routing, "iter_route_contexts", None)
+    routes = set()
+    for route in (flatten(app.routes) if flatten else app.routes):
+        path = getattr(route, "path", None) or ""
         if path.startswith("/api/"):
-            for method in sorted(route.methods - {"HEAD", "OPTIONS"}):
-                routes.append((method, path))
+            for method in (getattr(route, "methods", None) or set()) - {"HEAD", "OPTIONS"}:
+                routes.add((method, path))
+
+    # Independent cross-check through the public OpenAPI schema, so that a
+    # future change in FastAPI's route representation cannot silently shrink
+    # the list. The schema alone is not used as the source because it omits
+    # include_in_schema=False routes.
+    documented = {
+        (method.upper(), path)
+        for path, operations in app.openapi()["paths"].items() if path.startswith("/api/")
+        for method in operations if method.upper() in HTTP_METHODS
+    }
+    assert documented <= routes, sorted(documented - routes)
     return sorted(routes)
 
 
