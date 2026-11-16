@@ -1331,7 +1331,10 @@ correction responses, `version_created`. `audio_filename` and
   identity check.
 - **Concurrency:** one insert, one commit. `UNIQUE (case_id,
   version_number)` and the database triggers allow exactly one of several
-  simultaneous corrections; the others get 409.
+  competing corrections; the others get 409. Within one server process
+  the correction handler runs without an `await` between its version check
+  and its commit, so requests are handled one after another; the database
+  constraint is what protects a multi-worker deployment.
 - **Actor attribution:** every correction is `UNAUTHENTICATED`, set by the
   server. `author_label` is unverified free text and may be absent. Nothing
   in the API states or implies verification or an officer identity.
@@ -1345,6 +1348,31 @@ correction responses, `version_created`. `audio_filename` and
 
 *Tests.* `backend/tests/test_transcript_api.py`, 78 tests. Full backend
 suite: 364 passed.
+
+*Concurrency coverage (corrected 2026-11-16).* Two distinct tests:
+
+- The threaded API test (six requests through one test client) shows
+  **sequential stale-version rejection** only. The handlers execute one
+  after another on a single event loop, so it does not exercise
+  database-level concurrency or the `IntegrityError` branch.
+- The deterministic interleaving test uses an independent `SessionLocal`
+  session and connection that commits a competing version between the
+  first session's read and write. It exercises the real `IntegrityError`
+  conflict-handling branch.
+
+Truly simultaneous independent database writers are not tested.
+
+*Audit findings (read-only review, 2026-11-16; none blocks M1.3; no code
+changed).* Details in `m1_3_versioned_transcript_api_report.md`, section 7.
+
+| # | Finding |
+|---|---|
+| A-1 | Non-finite ASR metadata floats (`NaN`, infinity) are not rejected by the allowlist; one would break later reads of that transcript |
+| A-2 | Case deletion during a correction can produce a 500 instead of a 404; nothing is stored |
+| A-3 | The blank-text 422 returns `detail` as a string, unlike standard validation errors (a list) |
+| A-4 | The handling of an `IntegrityError` not explained by a newer version (re-raised, generic 500) has no dedicated test |
+| A-5 | Truly simultaneous independent database writers remain untested |
+| A-6 | Correction text has no explicit size limit |
 
 *Not done:* entity provenance (M1.4), startup revision check, frontend
 changes (the unused `updateTranscript` helper in `api.js` still sends

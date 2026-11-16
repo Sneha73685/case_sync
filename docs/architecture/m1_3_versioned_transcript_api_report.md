@@ -152,6 +152,11 @@ after a correction.
   gets an integrity error, rolls back, re-reads the current version and
   returns 409. An integrity error that is *not* explained by a newer
   version is not disguised as a conflict: it surfaces as a generic 500.
+  Within one server process this race does not normally arise at all: the
+  correction handler has no `await` between its version check and its
+  commit, so requests on one event loop run it one after another. The
+  database constraint is what protects a deployment with several worker
+  processes. How far this is tested is set out in section 5.
 - **Rollback.** Every failure path rolls back before responding; errors go
   through `internal_error`, so no exception text reaches the client or the
   log.
@@ -178,7 +183,7 @@ suite's disposable database with a fake speech service.
 | 16 Stale 409 | `test_stale_version_is_rejected_with_409_and_stores_nothing`, `…ahead_of_the_current_one…`, `…conflict_response_contains_no_transcript_text` |
 | 17 Identical correction | six tests, including whitespace, case and Unicode-form variants that *do* create a version |
 | 18–19 Cross-case and invalid relationships | `…another_cases_version_number…`, `…parent_from_another_case_is_rejected_by_the_database`, six invalid combinations |
-| 20 Concurrency | a deterministic interleaving (the other request commits between this one's read and write) and six real threads against the API: exactly one 200, five 409 |
+| 20 Concurrency | Two distinct tests with different coverage; see "Concurrency tests" below |
 | 21 Response compatibility | `test_existing_transcript_fields_are_unchanged`, `…case_detail_keeps_its_structure`, `…other_read_only_endpoints_are_unaffected`, `…upload_response_keeps_its_existing_fields` |
 | 22 Nonexistent cases and transcripts | `test_unknown_case_returns_404_everywhere`, `…malformed_case_id…`, `…case_without_a_transcript` |
 | Former unordered lookups | transcript, case detail and extraction each tested after corrections; static check that no route queries `Transcript` |
@@ -188,9 +193,26 @@ no transcript text, label or reason in logs or in conflict responses;
 generic 500 on database failure; deletion of a corrected case; the OpenAPI
 description of the new operations.
 
+### Concurrency tests (corrected 2026-11-16)
+
+An earlier version of this report described the threaded test as "six real
+threads against the API", implying database-level concurrency. That was an
+overstatement. The two tests cover different things:
+
+| Test | What it does | What it demonstrates | What it does not demonstrate |
+|---|---|---|---|
+| `test_simultaneous_corrections_produce_exactly_one_new_version` | Six threads each send a correction based on version 1 through the single test client. Result: one 200, five 409 | **Sequential stale-version rejection.** All six requests go through one test-client event loop, and the handler has no `await` between its initial version check and its commit, so the handlers execute one after another. The first stores version 2; each of the others is refused by the up-front `base_version` check | Simultaneous database-level concurrency. The `IntegrityError` branch is not reached. Despite its name, this is not a race test |
+| `test_correction_lost_to_a_concurrent_request_is_reported_as_stale` | Deterministic interleaving. A second, independent `SessionLocal` session on its own connection commits a competing version 2 *between* the first session's read of version 1 and its write | **The actual conflict-handling branch.** The first session's insert is refused by the database (`UNIQUE (case_id, version_number)` / `transcripts_reject_replace`), raising `IntegrityError`; the code rolls back, re-reads the current version and reports "stale" with nothing stored | Truly simultaneous writers: the interleaving is forced at one chosen point, in one thread |
+
+Together they show that a stale request is refused and that the database
+refuses a competing version when the application check has already been
+passed. Neither test runs independent database writers at the same time.
+
 **Full backend suite: 364 passed, 0 failed, 0 skipped** (286 before this
 milestone). Warnings are the existing library deprecation notices. The
-threaded test was repeated six times without a failure.
+threaded test was repeated six times without a failure; given the above,
+that repetition shows stability of the sequential behaviour, not of a
+race.
 
 ## 6. Compatibility assessment
 
@@ -237,6 +259,27 @@ No frontend file was changed.
 10. **Carried forward, unchanged:** startup still uses `create_all()` and
     does not check the Alembic revision; the Docker and PostgreSQL
     installations are not adopted; `0002` is SQLite-only.
+
+### Audit findings (read-only review, 2026-11-16)
+
+None blocks M1.3. No code or test was changed in response; these are
+recorded for follow-up.
+
+| # | Finding | Detail | Effect |
+|---|---|---|---|
+| A-1 | Non-finite ASR metadata floats are not rejected | `_permitted` in `services/transcript_versions.py` accepts `NaN` and infinity for `confidence` and `duration_seconds` | Such a value would be stored and would then fail JSON serialization on every later read of that transcript (500). Not expected from the engine; unguarded and untested |
+| A-2 | Case deletion during a correction can produce a 500 | If the case is deleted between the correction's read and its insert, the insert fails on the foreign key, the re-read finds no transcript, and the error is re-raised | 500 where 404 would be accurate. Nothing is stored; no data is affected |
+| A-3 | Blank-text 422 has a different shape from standard validation errors | The blank-text check returns `detail` as a string; FastAPI's own validation errors (missing `base_version`, over-long label) return `detail` as a list | A client parsing 422 bodies must handle both shapes |
+| A-4 | Unexplained `IntegrityError` handling has no dedicated test | In `create_correction`, an `IntegrityError` that is not explained by a newer version is re-raised and becomes a generic 500. The branch is reached by A-2 but by no test | Behaviour is as designed but unverified |
+| A-5 | Truly simultaneous independent database writers remain untested | See "Concurrency tests" in section 5 | Protection for multi-worker deployments rests on the database constraint and trigger, which are tested individually (M1.2) and through one forced interleaving, not under real parallel load |
+| A-6 | Very large correction text has no explicit size limit | `text` is accepted at any length (as the previous endpoint did); only `author_label` and `reason` are capped | Request size is bounded only by the server and proxy defaults |
+
+Also noted by the review, already listed above or belonging to M1.4:
+extraction accepts request-supplied text and records no source version
+(items 3 and 4); the static "no unordered lookup" test matches only
+`query(Transcript)` in `routes/`; the stored metadata allowlist is not
+re-applied when a row is serialized; `X-Current-Transcript-Version` needs
+no CORS change for the current same-origin deployments (item 6).
 
 ## 8. Boundaries observed
 
