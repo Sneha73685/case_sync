@@ -13,6 +13,8 @@ from sqlalchemy import create_engine, event, inspect, text
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 BASELINE = "0001_baseline"
 TRANSCRIPT_VERSIONS = "0002_transcript_versions"
+PROVENANCE = "0003_transcript_provenance"
+HEAD = PROVENANCE  # the newest revision; update when one is added
 APP_TABLES = {"cases", "transcripts", "entities", "fir_drafts"}
 
 # The schema every installation had before migrations were introduced:

@@ -12,7 +12,7 @@ from sqlalchemy import text
 import adopt_database
 from adopt_database import AdoptionError
 from migration_support import (
-    BASELINE, TRANSCRIPT_VERSIONS, build_legacy_database, connect, revision, schema,
+    BASELINE, HEAD, build_legacy_database, connect, revision, schema,
     without_version_table,
 )
 
@@ -78,7 +78,7 @@ def test_stamp_then_upgrade_reaches_head_and_keeps_the_row(existing, backup):
 
     adopt_database.upgrade(existing)
 
-    assert revision(existing) == [TRANSCRIPT_VERSIONS]
+    assert revision(existing) == [HEAD]
     engine = connect(existing)
     with engine.connect() as conn:
         row = conn.execute(text("SELECT text, origin, version_number FROM transcripts")).one()

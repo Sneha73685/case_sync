@@ -5,15 +5,18 @@ SQLAlchemy ORM models for the FIR generation system.
 Tables:
 - Case: Main case record with language and status
 - Transcript: One immutable version of a case's transcript
-- Entity: Extracted named entities (persons, locations, dates)
-- FIRDraft: Generated FIR content with review status
+- Entity: Extracted named entities (persons, locations, dates), with the
+  transcript version they were extracted from
+- FIRDraft: Generated FIR content with review status, with the transcript
+  version it was generated from
 """
 
 import uuid
 from datetime import datetime
 from sqlalchemy import (
-    CheckConstraint, Column, DDL, DateTime, Enum, ForeignKey, Integer, JSON,
-    String, Text, UniqueConstraint, event
+    CheckConstraint, Column, DDL, DateTime, Enum, ForeignKey,
+    ForeignKeyConstraint, Index, Integer, JSON, String, Text,
+    UniqueConstraint, event
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import object_session, relationship
@@ -173,6 +176,12 @@ class Transcript(Base):
         CheckConstraint(
             "asr_metadata IS NULL OR origin = 'ASR_ORIGINAL'",
             name="ck_transcripts_asr_metadata_on_asr_original_only"),
+        # Parent key of the composite foreign keys on entities and
+        # fir_drafts: (case_id, id) lets them require that a source version
+        # belongs to the same case. It is an index, not a UNIQUE constraint,
+        # because a migration can add an index to the existing table without
+        # rebuilding it (0003_entity_and_draft_transcript_provenance).
+        Index("uq_transcripts_case_id_id", "case_id", "id", unique=True),
     )
 
     id = Column(
@@ -333,9 +342,25 @@ class Entity(Base):
     """
     Stores extracted named entities from the transcript.
     Uses JSON columns for flexible entity storage.
+
+    Provenance: ``source_transcript_id`` and ``extracted_at`` say which
+    transcript version the stored extraction read and when. Both are NULL
+    when that is not known (rows that existed before provenance was
+    recorded); nothing ever fills them in afterwards by assumption.
     """
     __tablename__ = "entities"
-    
+    __table_args__ = (
+        # The source version must be a version of this same case.
+        ForeignKeyConstraint(
+            ["case_id", "source_transcript_id"],
+            ["transcripts.case_id", "transcripts.id"],
+            name="fk_entities_source_transcript",
+            ondelete="RESTRICT"),
+        CheckConstraint(
+            "(source_transcript_id IS NULL) = (extracted_at IS NULL)",
+            name="ck_entities_provenance_complete"),
+    )
+
     id = Column(
         UUID(as_uuid=True),
         primary_key=True,
@@ -389,9 +414,34 @@ class Entity(Base):
         nullable=False
     )
     
+    # No default and no onupdate on either provenance column: they change
+    # only when an extraction result is stored, never on a human edit.
+    source_transcript_id = Column(
+        UUID(as_uuid=True),
+        nullable=True,
+        comment="Transcript version the stored extraction read; NULL = unknown"
+    )
+    extracted_at = Column(
+        DateTime,
+        nullable=True,
+        comment="UTC time the extraction finished and its result was prepared "
+                "for storage (not the commit time); NULL = unknown"
+    )
+
     # Relationship back to case
     case = relationship("Case", back_populates="entities")
-    
+
+    # The version the extraction read. One direction only, with no backref:
+    # a reverse collection on Transcript would make the session set
+    # source_transcript_id to NULL when a version is deleted. It is not
+    # view-only, because the session needs it to delete this row before the
+    # transcript versions when a case is deleted (ON DELETE RESTRICT).
+    source_transcript = relationship(
+        "Transcript",
+        primaryjoin="Entity.source_transcript_id == Transcript.id",
+        foreign_keys=[source_transcript_id]
+    )
+
     def __repr__(self):
         return f"<Entity(id={self.id}, case_id={self.case_id})>"
 
@@ -400,9 +450,20 @@ class FIRDraft(Base):
     """
     Stores the generated FIR draft content.
     Tracks review status and modifications.
+
+    ``source_transcript_id`` is the transcript version the draft was
+    generated from, or NULL when that is not known.
     """
     __tablename__ = "fir_drafts"
-    
+    __table_args__ = (
+        # The source version must be a version of this same case.
+        ForeignKeyConstraint(
+            ["case_id", "source_transcript_id"],
+            ["transcripts.case_id", "transcripts.id"],
+            name="fk_fir_drafts_source_transcript",
+            ondelete="RESTRICT"),
+    )
+
     id = Column(
         UUID(as_uuid=True),
         primary_key=True,
@@ -454,8 +515,22 @@ class FIRDraft(Base):
         nullable=False
     )
     
+    # Set only when a draft is generated; never by an edit of its content.
+    source_transcript_id = Column(
+        UUID(as_uuid=True),
+        nullable=True,
+        comment="Transcript version consumed when the draft was generated; NULL = unknown"
+    )
+
     # Relationship back to case
     case = relationship("Case", back_populates="fir_draft")
+
+    # One direction only, no backref, not view-only: see Entity.source_transcript.
+    source_transcript = relationship(
+        "Transcript",
+        primaryjoin="FIRDraft.source_transcript_id == Transcript.id",
+        foreign_keys=[source_transcript_id]
+    )
     
     def __repr__(self):
         return f"<FIRDraft(id={self.id}, case_id={self.case_id}, status={self.status})>"

@@ -8,6 +8,7 @@ the application enforces them.
 """
 
 import inspect as pyinspect
+import re
 import uuid
 
 import pytest
@@ -20,7 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from migration_support import (
-    APP_TABLES, BACKEND_DIR, BASELINE, BASELINE_DDL, TRANSCRIPT_VERSIONS,
+    APP_TABLES, BACKEND_DIR, BASELINE, BASELINE_DDL, HEAD, TRANSCRIPT_VERSIONS,
     build_legacy_database, config, connect, objects, revision, schema,
     without_version_table,
 )
@@ -72,6 +73,11 @@ def _insert_version(conn, case_id, version=1, origin="ASR_ORIGINAL", parent=None
     values = ", ".join(f":{name}" for name in row)
     conn.execute(text(f"INSERT INTO transcripts ({columns}) VALUES ({values})"), row)
     return row["id"]
+
+
+def _unquoted(ddl):
+    """DDL with the quotes SQLite puts round the name of a renamed table removed."""
+    return re.sub(r'^CREATE TABLE "(\w+)"', r"CREATE TABLE \1", ddl)
 
 
 def _rows(path, table):
@@ -165,7 +171,7 @@ def _version_rejected(connection, *args, **kwargs):
 def test_empty_database_migrates_to_head(head):
     snapshot = schema(head)
 
-    assert revision(head) == [TRANSCRIPT_VERSIONS]
+    assert revision(head) == [HEAD]
     assert set(snapshot["tables"]) == APP_TABLES | {"alembic_version"}
     assert {name for kind, name in snapshot["objects"] if kind == "trigger"} == TRIGGERS
     assert not [key for key in snapshot["objects"] if key[0] == "view"]
@@ -197,6 +203,8 @@ def test_transcripts_table_has_the_approved_columns_and_constraints(head):
         "ix_transcripts_id": (("id",), False),
         "ix_transcripts_case_id": (("case_id",), False),
         "ix_transcripts_parent_version_id": (("parent_version_id",), False),
+        # added by 0003: parent key of the provenance foreign keys
+        "uq_transcripts_case_id_id": (("case_id", "id"), True),
     }
     assert table["unique"] == [("uq_transcripts_case_id_version_number", ("case_id", "version_number"))]
     assert [name for name, _ in table["checks"]] == sorted([
@@ -223,9 +231,11 @@ def test_declared_uuid_type_survives_the_rebuild(head):
     assert "NUMERIC" not in ddl
 
 
-def test_other_tables_are_exactly_as_in_the_baseline(head):
-    """Only transcripts changed: every other object keeps its baseline DDL."""
-    after = objects(head)
+def test_other_tables_are_exactly_as_in_the_baseline(tmp_path):
+    """0002 changes only transcripts: every other object keeps its baseline DDL."""
+    path = tmp_path / "at_0002.db"
+    command.upgrade(config(path), TRANSCRIPT_VERSIONS)
+    after = objects(path)
 
     unchanged = {key: ddl for key, ddl in BASELINE_DDL.items()
                  if key not in {("table", "transcripts"), ("index", "ix_transcripts_case_id")}}
@@ -247,7 +257,7 @@ def test_repeated_upgrade_to_head_changes_nothing(head):
     command.upgrade(config(head), "head")
 
     assert schema(head) == before
-    assert revision(head) == [TRANSCRIPT_VERSIONS]
+    assert revision(head) == [HEAD]
 
 
 # --- Legacy backfill -------------------------------------------------------------
@@ -297,9 +307,10 @@ def test_transcript_text_and_existing_values_are_preserved_exactly(legacy):
 
 
 def test_rows_of_other_tables_are_untouched(legacy):
+    """0002 itself; what 0003 does to these rows is in test_transcript_provenance.py."""
     before = {table: _rows(legacy, table) for table in ("cases", "entities", "fir_drafts")}
 
-    command.upgrade(config(legacy), "head")
+    command.upgrade(config(legacy), TRANSCRIPT_VERSIONS)
 
     assert {table: _rows(legacy, table) for table in before} == before
 
@@ -311,7 +322,7 @@ def test_fresh_and_upgraded_databases_have_the_same_schema(head, legacy):
 
 
 def test_adopted_existing_database_upgrades_to_head(tmp_path):
-    """Unmanaged database -> stamped after verification -> 0002."""
+    """Unmanaged database -> stamped after verification -> head."""
     existing = tmp_path / "existing.db"
     build_legacy_database(existing)
     engine = connect(existing)
@@ -329,7 +340,7 @@ def test_adopted_existing_database_upgrades_to_head(tmp_path):
 
     (row,) = _transcripts(existing).values()
     assert (row["text"], row["origin"], row["version_number"]) == ("legacy text", "LEGACY_UNVERSIONED", 1)
-    assert revision(existing) == [TRANSCRIPT_VERSIONS]
+    assert revision(existing) == [HEAD]
 
 
 def test_a_legacy_row_can_be_corrected_and_keeps_its_label(legacy):
@@ -389,7 +400,7 @@ def test_failure_at_the_last_step_rolls_everything_back(legacy, monkeypatch):
     # ... and the same database migrates cleanly afterwards
     monkeypatch.undo()
     command.upgrade(config(legacy), "head")
-    assert revision(legacy) == [TRANSCRIPT_VERSIONS]
+    assert revision(legacy) == [HEAD]
 
 
 def test_existing_foreign_key_violation_stops_the_migration_without_repair(legacy):
@@ -839,8 +850,8 @@ def test_downgrade_restores_the_baseline_schema_and_keeps_the_rows(legacy):
     assert {key for key in restored["objects"] if key[0] == "trigger"} == set()
     assert set(restored["objects"]) == set(baseline_schema["objects"])
     # identical DDL apart from the quoted name SQLite writes when renaming
-    normalised = {key: ddl.replace('CREATE TABLE "transcripts"', "CREATE TABLE transcripts")
-                  for key, ddl in restored["objects"].items()}
+    # (transcripts by 0002; entities and fir_drafts by 0003)
+    normalised = {key: _unquoted(ddl) for key, ddl in restored["objects"].items()}
     assert normalised == baseline_schema["objects"]
 
 
@@ -881,7 +892,7 @@ def test_downgrade_refuses_when_versioning_information_would_be_lost(legacy, kin
         command.downgrade(config(legacy), BASELINE)
 
     assert (schema(legacy), _transcripts(legacy)) == before
-    assert revision(legacy) == [TRANSCRIPT_VERSIONS]
+    assert revision(legacy) == [HEAD]
 
 
 # --- SQLAlchemy model ------------------------------------------------------------------------
@@ -906,17 +917,16 @@ def test_model_schema_is_identical_to_the_migrated_schema(head, tmp_path):
     assert migrated["tables"] == modelled["tables"]
 
     def clauses(ddl):
-        # SQLite quotes the name of a renamed table, and the two definitions
-        # may list the same constraints in a different order.
-        ddl = ddl.replace('CREATE TABLE "transcripts"', "CREATE TABLE transcripts")
+        # The two definitions may list the same constraints in a different order.
         return sorted(line.strip().rstrip(",").strip() for line in ddl.splitlines())
 
     assert set(migrated["objects"]) == set(modelled["objects"])
     for key, ddl in modelled["objects"].items():
+        # SQLite quotes the name of a table that a migration rebuilt and renamed
         if key == ("table", "transcripts"):
-            assert clauses(migrated["objects"][key]) == clauses(ddl)
+            assert clauses(_unquoted(migrated["objects"][key])) == clauses(ddl)
         else:
-            assert migrated["objects"][key] == ddl, key
+            assert _unquoted(migrated["objects"][key]) == ddl, key
 
 
 def test_autogenerate_finds_no_difference_from_the_models(head):

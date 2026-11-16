@@ -10,26 +10,32 @@ local `alembic/` folder would shadow the installed Alembic package.
 | `env.py` | Migration environment. Takes the URL from `core.config.settings`, the same source as the application |
 | `versions/0001_baseline.py` | The four-table schema (`cases`, `transcripts`, `entities`, `fir_drafts`) exactly as `create_all()` produced it before migrations were introduced. **Frozen: never edit it** |
 | `versions/0002_transcript_versions.py` | Turns each `transcripts` row into one immutable version (M1.2). SQLite only |
+| `versions/0003_entity_and_draft_transcript_provenance.py` | Revision `0003_transcript_provenance`: lets `entities` and `fir_drafts` record the transcript version they were derived from (M1.4). SQLite only |
 
 Run every command from `backend/`. The database URL and the `.env` file are
 both resolved relative to the working directory, so a command run from
 anywhere else would act on a different (new, empty) database.
 
-## Current status (M1.2)
+## Current status (M1.4, database layer)
 
-- Revisions `0001_baseline` and `0002_transcript_versions` exist and are
-  tested (`tests/test_migrations.py`, `tests/test_transcript_versions.py`),
-  on disposable databases only.
+- Revisions `0001_baseline`, `0002_transcript_versions` and
+  `0003_transcript_provenance` exist and are tested
+  (`tests/test_migrations.py`, `tests/test_transcript_versions.py`,
+  `tests/test_transcript_provenance.py`), on disposable databases only.
 - **`backend/casesync.db` has been adopted**: verified against the
   baseline, backed up, stamped at `0001_baseline` and upgraded to
   `0002_transcript_versions` on 2026-11-15
   (`docs/architecture/m1_2_1_database_adoption_execution_report.md`).
   No other installation (Docker volume, PostgreSQL) has been touched; each
   still needs its own adoption.
-- **The models describe the `0002` schema.** The application cannot read or
-  write transcripts in a database that is still at the pre-migration
-  schema: such a database must be adopted (below) and upgraded to head
-  first. Startup does not detect this yet.
+- **The models describe the `0003` schema.** The application cannot read
+  or write entities or FIR drafts in a database that is still at `0002`,
+  nor transcripts in one at the pre-migration schema: such a database must
+  be adopted (below) and upgraded to head first. Startup does not detect
+  this yet.
+- **`backend/casesync.db` is still at `0002_transcript_versions`.** It has
+  not been upgraded to `0003`; that needs a fresh verified backup and the
+  owner's go-ahead, and must happen before this code is run against it.
 - The application still calls `create_all()` at startup (see "Startup
   transition" below). It does not run migrations. On a new, empty database
   `create_all()` builds the current schema including the triggers.
@@ -68,6 +74,37 @@ anywhere else would act on a different (new, empty) database.
   row, not against someone with direct database access who drops a trigger
   or deletes an unreferenced version and inserts a different one in its
   place (deletion is deliberately not restricted).
+
+## Transcript provenance (`0003_transcript_provenance`)
+
+- `entities` gains `source_transcript_id` and `extracted_at`; `fir_drafts`
+  gains `source_transcript_id`. They say which transcript version an
+  extraction read, or a draft was generated from. `extracted_at` is the UTC
+  time the extraction finished and its result was prepared for storage,
+  not the commit time.
+- Rows that exist when the migration runs keep NULL in the new columns:
+  what they were derived from is not known, and nothing is invented.
+  Every existing value is copied unchanged.
+- A source must be a version of the same case: both tables have a
+  composite foreign key `(case_id, source_transcript_id)` to
+  `transcripts (case_id, id)`, with `ON DELETE RESTRICT`. The unique index
+  `uq_transcripts_case_id_id` is the parent key of those foreign keys. On
+  `entities`, a CHECK keeps the two provenance columns NULL together or
+  set together.
+- `transcripts` is not rebuilt. Its three triggers are checked before and
+  after, and the migration stops if any is missing.
+- The models declare `Entity.source_transcript` and
+  `FIRDraft.source_transcript` in one direction only. They are required:
+  without them the session deletes transcript versions before the rows
+  that refer to them and case deletion fails. Do not add a reverse
+  relationship on `Transcript`; it would make the session set the
+  provenance to NULL when a version is deleted.
+- Nothing writes provenance yet. Extraction and FIR generation start
+  recording it in later M1.4 steps.
+- Downgrade to `0002` is refused, changing nothing, while any entity or
+  draft row carries provenance; otherwise restore from a backup.
+- The revision ID is shorter than the file name because Alembic stores it
+  in a `VARCHAR(32)` column.
 
 ## Fresh installations
 
@@ -160,7 +197,7 @@ unusable, which is why it is not part of M1.1.
 ## Rules for new revisions
 
 - One revision per reviewed schema change; revision IDs continue the
-  sequence (`0002_...`).
+  sequence (`0002_...`, `0003_...`) and are at most 32 characters.
 - Review autogenerated operations before accepting them. On SQLite,
   autogenerate reports the `UUID` columns as changed type (SQLite reflects
   them as `NUMERIC`); that report is an artefact, not a change.

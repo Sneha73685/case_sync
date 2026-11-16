@@ -15,7 +15,7 @@ from alembic.util import CommandError
 from sqlalchemy import create_engine, inspect, text
 
 from migration_support import (
-    APP_TABLES, BACKEND_DIR, BASELINE, BASELINE_DDL, TRANSCRIPT_VERSIONS,
+    APP_TABLES, BACKEND_DIR, BASELINE, BASELINE_DDL, PROVENANCE, TRANSCRIPT_VERSIONS,
     build_legacy_database as _build_legacy_database,
     config as _config,
     revision as _revision,
@@ -55,9 +55,10 @@ def test_history_is_one_line_starting_at_the_baseline():
 
     assert script.get_bases() == [BASELINE]
     assert script.get_revision(BASELINE).down_revision is None
-    assert script.get_heads() == [TRANSCRIPT_VERSIONS]
+    assert script.get_heads() == [PROVENANCE]
+    assert script.get_revision(PROVENANCE).down_revision == TRANSCRIPT_VERSIONS
     assert script.get_revision(TRANSCRIPT_VERSIONS).down_revision == BASELINE
-    assert [rev.revision for rev in script.walk_revisions()] == [TRANSCRIPT_VERSIONS, BASELINE]
+    assert [rev.revision for rev in script.walk_revisions()] == [PROVENANCE, TRANSCRIPT_VERSIONS, BASELINE]
 
 
 def test_alembic_ini_holds_no_database_url():
