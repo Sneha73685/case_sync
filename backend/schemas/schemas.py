@@ -3,9 +3,10 @@ CaseSync Pydantic Schemas
 Request and response schemas for API validation and serialization.
 """
 
-from pydantic import BaseModel, Field, ConfigDict
+import re
+from pydantic import BaseModel, Field, ConfigDict, field_validator
 from typing import List, Optional, Any
-from datetime import datetime
+from datetime import date, datetime, time
 from uuid import UUID
 from enum import Enum
 
@@ -39,7 +40,10 @@ class CaseCreate(CaseBase):
 
 
 class CaseResponse(CaseBase):
-    """Schema for case response with all fields."""
+    """
+    Schema for case response with all fields. The registration fields were
+    added compatibly: they are NULL for a case created from an audio upload.
+    """
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
@@ -47,11 +51,177 @@ class CaseResponse(CaseBase):
     created_at: datetime
     updated_at: datetime
 
+    official_fir_number: Optional[str] = None
+    police_station: Optional[str] = None
+    district: Optional[str] = None
+    complainant_name: Optional[str] = None
+    complainant_address: Optional[str] = None
+    complainant_phone: Optional[str] = None
+    incident_date: Optional[date] = None
+    incident_time: Optional[time] = None
+    incident_location: Optional[str] = None
+    incident_description: Optional[str] = None
+    registering_officer_label: Optional[str] = None
+    registered_at: Optional[datetime] = None
+
+
+class CaseListItem(CaseResponse):
+    """One row of the case list: the case plus what has been stored for it."""
+    has_transcript: bool = False
+    has_fir_draft: bool = False
+
 
 class CaseListResponse(BaseModel):
     """Schema for listing multiple cases."""
-    cases: List[CaseResponse]
+    cases: List[CaseListItem]
     total: int
+
+
+# ============== Case Registration Schemas ==============
+
+# Maximum lengths. String columns follow their database width; text columns
+# get a limit that comfortably fits a manual entry.
+REGISTRATION_MAX_LENGTHS = {
+    "official_fir_number": 64,
+    "police_station": 255,
+    "district": 255,
+    "complainant_name": 255,
+    "complainant_address": 1000,
+    "complainant_phone": 20,
+    "incident_location": 1000,
+    "incident_description": 10000,
+    "registering_officer_label": 255,
+}
+REGISTRATION_REQUIRED_FIELDS = ("complainant_name", "police_station")
+REGISTRATION_OPTIONAL_TEXT_FIELDS = tuple(
+    name for name in REGISTRATION_MAX_LENGTHS if name not in REGISTRATION_REQUIRED_FIELDS
+)
+
+# Digits, with an optional leading "+", and spaces or hyphens between digits.
+PHONE_PATTERN = re.compile(r"\+?[0-9](?:[0-9 -]*[0-9])?")
+# The only accepted text shapes for incident date and time. Checked before
+# Pydantic parses them, so a numeric string is never read as a Unix timestamp.
+# ASCII: \d must not match non-ASCII digits.
+DATE_TEXT_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
+TIME_TEXT_PATTERN = re.compile(r"^\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?$", re.ASCII)
+
+
+def _check_length(name: str, value: str) -> str:
+    limit = REGISTRATION_MAX_LENGTHS[name]
+    if len(value) > limit:
+        raise ValueError(f"must be at most {limit} characters")
+    return value
+
+
+class _RegistrationFields(BaseModel):
+    """
+    Validation shared by registration create and update.
+
+    Text is trimmed of surrounding whitespace. A required field must not be
+    blank. An optional field that is blank is "not given" and stored as
+    NULL. Unknown fields (including id, status, timestamps and
+    registered_at, which the server controls) are rejected.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator(*REGISTRATION_REQUIRED_FIELDS, mode="before", check_fields=False)
+    @classmethod
+    def _required_text(cls, value, info):
+        if value is None:
+            raise ValueError("must not be null")
+        if not isinstance(value, str):
+            raise ValueError("must be a string")
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return _check_length(info.field_name, value)
+
+    @field_validator(*REGISTRATION_OPTIONAL_TEXT_FIELDS, mode="before", check_fields=False)
+    @classmethod
+    def _optional_text(cls, value, info):
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("must be a string")
+        value = value.strip()
+        if not value:
+            return None
+        return _check_length(info.field_name, value)
+
+    @field_validator("complainant_phone", check_fields=False)
+    @classmethod
+    def _phone_format(cls, value):
+        if value is not None and not PHONE_PATTERN.fullmatch(value):
+            raise ValueError(
+                "must contain only digits, an optional leading +, spaces and hyphens")
+        return value
+
+    @field_validator("incident_date", "incident_time", mode="before", check_fields=False)
+    @classmethod
+    def _date_and_time_as_text(cls, value, info):
+        """Accept ISO text (or a date/time object), never a number."""
+        is_date = info.field_name == "incident_date"
+        if isinstance(value, str):
+            # fullmatch: "$" alone would also accept a trailing newline.
+            # Matching values still go through Pydantic's calendar/clock checks.
+            pattern = DATE_TEXT_PATTERN if is_date else TIME_TEXT_PATTERN
+            if not pattern.fullmatch(value):
+                raise ValueError("must be YYYY-MM-DD" if is_date
+                                 else "must be HH:MM or HH:MM:SS")
+            return value
+        expected = date if is_date else time
+        if value is None or (isinstance(value, expected) and not isinstance(value, datetime)):
+            return value
+        raise ValueError("must be given as ISO text")
+
+    @field_validator("incident_time", check_fields=False)
+    @classmethod
+    def _time_without_timezone(cls, value):
+        if value is not None and value.tzinfo is not None:
+            raise ValueError("must be a local time without a timezone")
+        return value
+
+
+class CaseRegistrationCreate(_RegistrationFields):
+    """Register a case without audio. registered_at is set by the server."""
+    complainant_name: str = Field(..., description="Required")
+    police_station: str = Field(..., description="Required")
+    language: LanguageEnum = Field(
+        LanguageEnum.ENGLISH,
+        description="Provisional; replaced by the detected language when audio is uploaded")
+
+    official_fir_number: Optional[str] = Field(
+        None, description="Official FIR number, only as entered by an officer; never generated")
+    district: Optional[str] = None
+    complainant_address: Optional[str] = None
+    complainant_phone: Optional[str] = None
+    incident_date: Optional[date] = Field(None, description="YYYY-MM-DD")
+    incident_time: Optional[time] = Field(None, description="HH:MM or HH:MM:SS, local time")
+    incident_location: Optional[str] = None
+    incident_description: Optional[str] = None
+    registering_officer_label: Optional[str] = Field(
+        None, description="Free-text label; not an identity")
+
+
+class CaseRegistrationUpdate(_RegistrationFields):
+    """
+    Change registration fields. Only the fields present in the request are
+    changed; an omitted field keeps its value. An optional field sent as
+    null is cleared. The required fields cannot be cleared. Language,
+    status, identifiers and timestamps cannot be changed here.
+    """
+    complainant_name: Optional[str] = None
+    police_station: Optional[str] = None
+
+    official_fir_number: Optional[str] = None
+    district: Optional[str] = None
+    complainant_address: Optional[str] = None
+    complainant_phone: Optional[str] = None
+    incident_date: Optional[date] = Field(None, description="YYYY-MM-DD")
+    incident_time: Optional[time] = Field(None, description="HH:MM or HH:MM:SS, local time")
+    incident_location: Optional[str] = None
+    incident_description: Optional[str] = None
+    registering_officer_label: Optional[str] = None
 
 
 # ============== Transcript Schemas ==============

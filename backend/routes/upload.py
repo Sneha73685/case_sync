@@ -7,8 +7,9 @@ import logging
 import os
 import shutil
 from uuid import UUID, uuid4
-from typing import Optional
+from typing import Optional, Tuple
 from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Form, Query
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from database import get_db
@@ -23,7 +24,7 @@ from services.transcript_versions import (
     list_transcript_versions, transcript_response,
 )
 from services.whisper_service import whisper_service, DeepgramNotConfiguredError
-from services.case_files import audio_path_for_case, delete_case_and_files
+from services.case_files import AUDIO_EXTENSIONS, audio_path_for_case, delete_case_and_files
 from services.case_status import ensure_not_approved
 from core.config import settings
 from core.errors import internal_error
@@ -33,23 +34,18 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+CASE_HAS_RECORDING_MESSAGE = (
+    "This case already has a recording. Nothing was stored. A further recording "
+    "cannot replace it or become a new transcript version."
+)
 
-@router.post("/audio", response_model=AudioUploadResponse)
-async def upload_audio(
-    file: UploadFile = File(..., description="Audio file to transcribe"),
-    db: Session = Depends(get_db)
-):
+
+async def _validated_audio(file: UploadFile) -> Tuple[str, bytes]:
     """
-    Upload audio file and transcribe using Whisper.
-
-    Accepts audio files in formats: wav, mp3, m4a, webm, ogg, flac, mp4
-
-    Returns:
-    - case_id: Unique case identifier
-    - transcript: Transcribed text
-    - detected_language: Detected language (hi/en)
+    Checks shared by both upload routes, run before anything is stored:
+    filename, extension, size, and that speech-to-text is configured.
+    Returns the lower-case extension and the file content.
     """
-
     # Validate file type
     if not file.filename:
         raise HTTPException(status_code=400, detail="No filename provided")
@@ -88,10 +84,57 @@ async def upload_audio(
             detail="Speech-to-text is not configured on the server, so audio cannot be transcribed."
         )
 
+    return file_ext, file_content
+
+
+def _detected_language(transcription_result: dict) -> LanguageEnum:
+    """Map the detected language code to the case language."""
+    return LanguageEnum.HINDI if transcription_result['language'] == 'hi' else LanguageEnum.ENGLISH
+
+
+def _original_transcript(case_id: UUID, transcription_result: dict, filename: str,
+                         asr_metadata: Optional[dict]) -> Transcript:
+    """
+    The original transcript: version 1, straight from the ASR engine. The
+    two upload routes are the only places ASR_ORIGINAL is ever written. No
+    author or identity is recorded: no person produced this text.
+    """
+    return Transcript(
+        case_id=case_id,
+        version_number=1,
+        origin=TranscriptOrigin.ASR_ORIGINAL,
+        text=transcription_result['text'],
+        audio_filename=filename,
+        duration_seconds=str(transcription_result.get('duration', 0)),
+        asr_metadata=asr_metadata
+    )
+
+
+@router.post("/audio", response_model=AudioUploadResponse)
+async def upload_audio(
+    file: UploadFile = File(..., description="Audio file to transcribe"),
+    db: Session = Depends(get_db)
+):
+    """
+    Upload audio file and transcribe using Whisper. Creates a NEW case.
+
+    This is the audio-first workflow. To add a recording to a case that was
+    registered without audio, use POST /api/upload/audio/{case_id}.
+
+    Accepts audio files in formats: wav, mp3, m4a, webm, ogg, flac, mp4
+
+    Returns:
+    - case_id: Unique case identifier
+    - transcript: Transcribed text
+    - detected_language: Detected language (hi/en)
+    """
+    file_ext, file_content = await _validated_audio(file)
+
     # The stored audio is named after the case ID so that deleting a case can
     # locate exactly its own recording (the schema has no stored-path column).
     case_id = uuid4()
     file_path = audio_path_for_case(case_id, file_ext)
+    committed = False
 
     try:
         # Save uploaded file
@@ -104,11 +147,7 @@ async def upload_audio(
         transcription_result = await whisper_service.transcribe(file_path)
 
         transcript_text = transcription_result['text']
-        detected_language = transcription_result['language']
-        duration = transcription_result.get('duration', 0)
-
-        # Map language code to enum
-        language_enum = LanguageEnum.HINDI if detected_language == 'hi' else LanguageEnum.ENGLISH
+        language_enum = _detected_language(transcription_result)
 
         # Create Case record
         new_case = Case(
@@ -118,22 +157,14 @@ async def upload_audio(
         db.add(new_case)
         db.flush()  # Get the case ID
 
-        # Create the original transcript: version 1, straight from the ASR
-        # engine. This is the only place ASR_ORIGINAL is ever written. No
-        # author or identity is recorded: no person produced this text.
-        new_transcript = Transcript(
-            case_id=new_case.id,
-            version_number=1,
-            origin=TranscriptOrigin.ASR_ORIGINAL,
-            text=transcript_text,
-            audio_filename=file.filename,
-            duration_seconds=str(duration),
-            asr_metadata=build_asr_metadata(transcription_result)
-        )
+        new_transcript = _original_transcript(
+            new_case.id, transcription_result, file.filename,
+            build_asr_metadata(transcription_result))
         db.add(new_transcript)
 
         # Commit transaction
         db.commit()
+        committed = True
         db.refresh(new_case)
         db.refresh(new_transcript)
 
@@ -152,8 +183,119 @@ async def upload_audio(
         # Rollback on error
         db.rollback()
 
-        # Clean up uploaded file
+        # Clean up uploaded file, unless the transcript that refers to it
+        # was already committed
+        if not committed and os.path.exists(file_path):
+            os.remove(file_path)
+
+        raise internal_error(logger, "Audio processing", e)
+
+
+@router.post("/audio/{case_id}", response_model=AudioUploadResponse)
+async def upload_audio_to_case(
+    case_id: str,
+    file: UploadFile = File(..., description="Audio file to transcribe"),
+    db: Session = Depends(get_db)
+):
+    """
+    Add the recording of an existing case (one registered without audio)
+    and transcribe it as that case's original transcript (version 1).
+
+    Refused, storing nothing:
+    - 404 when the case does not exist;
+    - 400 when the case is approved;
+    - 409 when the case already has a transcript, or a recording is already
+      stored for it. A case has one recording: a second one cannot become
+      version 2, which is reserved for human corrections;
+    - the same file and configuration errors as POST /api/upload/audio.
+
+    The language detected from the recording replaces the provisional
+    language entered at registration; it is also recorded in the ASR
+    metadata as ``detected_language``.
+
+    If storing or transcribing fails, the case stays exactly as it was: no
+    transcript is stored and only the file written by this request is
+    removed.
+    """
+    case_uuid = _case_uuid(case_id)
+
+    case = db.query(Case).filter(Case.id == case_uuid).first()
+    if not case:
+        raise HTTPException(status_code=404, detail="Case not found")
+
+    ensure_not_approved(db, case_uuid)
+
+    if get_current_transcript(db, case_uuid) is not None:
+        raise HTTPException(status_code=409, detail=CASE_HAS_RECORDING_MESSAGE)
+    if any(os.path.exists(audio_path_for_case(case_uuid, ext)) for ext in AUDIO_EXTENSIONS):
+        raise HTTPException(status_code=409, detail=CASE_HAS_RECORDING_MESSAGE)
+
+    file_ext, file_content = await _validated_audio(file)
+    file_path = audio_path_for_case(case_uuid, file_ext)
+
+    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+    try:
+        # "x": create the file, never replace one. A concurrent upload for
+        # the same case that got here first wins; this one stops.
+        with open(file_path, "xb") as buffer:
+            buffer.write(file_content)
+    except FileExistsError:
+        raise HTTPException(status_code=409, detail=CASE_HAS_RECORDING_MESSAGE)
+    except Exception as e:
+        # The file may exist partly; it was created by this request.
         if os.path.exists(file_path):
+            os.remove(file_path)
+        raise internal_error(logger, "Audio processing", e)
+
+    committed = False
+    try:
+        transcription_result = await whisper_service.transcribe(file_path)
+
+        transcript_text = transcription_result['text']
+        language_enum = _detected_language(transcription_result)
+
+        asr_metadata = build_asr_metadata(transcription_result) or {}
+        asr_metadata["detected_language"] = language_enum.value
+
+        new_transcript = _original_transcript(
+            case_uuid, transcription_result, file.filename, asr_metadata)
+        db.add(new_transcript)
+        case.language = language_enum
+
+        try:
+            db.commit()
+        except IntegrityError:
+            # A concurrent upload for this case (with a different extension,
+            # so its file did not collide) committed version 1 first. Its
+            # transcript, file and case values stay; only this request's
+            # file is removed. Database details are not reported.
+            db.rollback()
+            if os.path.exists(file_path):
+                os.remove(file_path)
+            raise HTTPException(status_code=409, detail=CASE_HAS_RECORDING_MESSAGE) from None
+        committed = True
+        db.refresh(new_transcript)
+
+        return AudioUploadResponse(
+            success=True,
+            message="Audio uploaded and transcribed successfully",
+            case_id=case_uuid,
+            transcript=transcript_text,
+            detected_language=language_enum.value,
+            audio_filename=file.filename,
+            transcript_id=new_transcript.id,
+            transcript_version=new_transcript.version_number
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        # The case row is kept as it was: only this request's transcript
+        # (if added) is rolled back and only this request's file removed.
+        # Once committed, the file belongs to a stored transcript and stays.
+        db.rollback()
+
+        if not committed and os.path.exists(file_path):
             os.remove(file_path)
 
         raise internal_error(logger, "Audio processing", e)

@@ -11,6 +11,7 @@ local `alembic/` folder would shadow the installed Alembic package.
 | `versions/0001_baseline.py` | The four-table schema (`cases`, `transcripts`, `entities`, `fir_drafts`) exactly as `create_all()` produced it before migrations were introduced. **Frozen: never edit it** |
 | `versions/0002_transcript_versions.py` | Turns each `transcripts` row into one immutable version (M1.2). SQLite only |
 | `versions/0003_entity_and_draft_transcript_provenance.py` | Revision `0003_transcript_provenance`: lets `entities` and `fir_drafts` record the transcript version they were derived from (M1.4). SQLite only |
+| `versions/0004_case_registration.py` | Adds nullable registration columns to `cases`, so a case can be registered without audio (Phase 2.1). SQLite only |
 
 Run every command from `backend/`. The database URL and the `.env` file are
 both resolved relative to the working directory, so a command run from
@@ -18,23 +19,27 @@ anywhere else would act on a different (new, empty) database.
 
 ## Current status
 
-- Revisions `0001_baseline`, `0002_transcript_versions` and
-  `0003_transcript_provenance` exist and are tested
-  (`tests/test_migrations.py`, `tests/test_transcript_versions.py`,
-  `tests/test_transcript_provenance.py`), on disposable databases only.
-- **`backend/casesync.db` is at `0003_transcript_provenance`**, the head
-  revision. It was adopted (verified against the baseline, backed up and
+- Revisions `0001_baseline`, `0002_transcript_versions`,
+  `0003_transcript_provenance` and `0004_case_registration` exist and are
+  tested (`tests/test_migrations.py`, `tests/test_transcript_versions.py`,
+  `tests/test_transcript_provenance.py`,
+  `tests/test_case_registration_migration.py`), on disposable databases only.
+- **`backend/casesync.db` is at `0003_transcript_provenance`, one revision
+  behind head.** `0004_case_registration` has NOT been applied to it. It must
+  be backed up (verified) and upgraded by the owner before the application
+  code that reads the registration columns runs against it: otherwise every
+  query on `cases` fails with "no such column". It was adopted (verified against the baseline, backed up and
   stamped at `0001_baseline`) and upgraded to `0002_transcript_versions` on
   2026-11-15 (`docs/architecture/m1_2_1_database_adoption_execution_report.md`),
   and later upgraded to `0003_transcript_provenance` after a fresh verified
   backup, with its existing rows preserved.
   No other installation (Docker volume, PostgreSQL) has been touched; each
   still needs its own adoption.
-- **The models describe the `0003` schema.** The application cannot read
-  or write entities or FIR drafts in a database that is still at `0002`,
-  nor transcripts in one at the pre-migration schema: such a database must
-  be adopted (below) and upgraded to head first. Startup does not detect
-  this yet.
+- **The models describe the `0004` schema.** The application cannot read
+  or write cases in a database that is still at `0003`, entities or FIR
+  drafts in one at `0002`, nor transcripts in one at the pre-migration
+  schema: such a database must be adopted (below) and upgraded to head
+  first. Startup does not detect this yet.
 - **The provenance columns exist but are not populated.** `0003` added
   `entities.source_transcript_id`, `entities.extracted_at` and
   `fir_drafts.source_transcript_id`. No application code writes them:
@@ -111,6 +116,33 @@ anywhere else would act on a different (new, empty) database.
   draft row carries provenance; otherwise restore from a backup.
 - The revision ID is shorter than the file name because Alembic stores it
   in a `VARCHAR(32)` column.
+
+## Case registration (`0004_case_registration`)
+
+- `cases` gains twelve nullable columns, appended in this order:
+  `official_fir_number`, `police_station`, `district`, `complainant_name`,
+  `complainant_address`, `complainant_phone`, `incident_date`,
+  `incident_time`, `incident_location`, `incident_description`,
+  `registering_officer_label`, `registered_at`. No defaults, no CHECK, no
+  unique constraint (an official FIR number is unique only per station and
+  year, which the application does not model).
+- Each column is added with a plain `ALTER TABLE ... ADD COLUMN`. `cases` is
+  **not rebuilt**: its rows, ids and index, the foreign keys that refer to
+  it, and the tables `transcripts`, `entities` and `fir_drafts` (triggers,
+  composite foreign keys, indexes) are untouched. Foreign keys, row counts
+  and the three transcript triggers are checked before and after.
+- Existing rows keep every value; the new columns are NULL. NULL means "not
+  recorded": a case created from an audio upload has no registration data,
+  and nothing is inferred for it. `registered_at` is set only by the
+  registration endpoint.
+- Because the columns were added rather than the table rebuilt, SQLite
+  stores the `CREATE TABLE cases` text with the new columns on one line.
+  The schema is otherwise identical to what `create_all()` builds
+  (`tests/test_transcript_versions.py` compares both).
+- Downgrade to `0003` drops the columns with `ALTER TABLE ... DROP COLUMN`
+  (SQLite 3.35 or later). It is refused, changing nothing, while any case
+  holds registration data, and on an older SQLite (no table rebuild is
+  attempted). Otherwise restore from a backup.
 
 ## Fresh installations
 

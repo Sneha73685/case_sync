@@ -16,6 +16,11 @@ import pytest
 from models.models import Case, CaseStatusEnum, Entity, FIRDraft, Transcript
 
 APPROVED_DETAIL = {"detail": "This case is approved and can no longer be changed."}
+REGISTRATION_COLUMNS = (
+    "official_fir_number", "police_station", "district", "complainant_name",
+    "complainant_address", "complainant_phone", "incident_date", "incident_time",
+    "incident_location", "incident_description", "registering_officer_label", "registered_at",
+)
 ENTITIES = {
     "person_names": ["Asha Verma"],
     "locations": ["Lakeview Market"],
@@ -71,6 +76,9 @@ def snapshot(db, case_id):
     )
     return (
         case.status,
+        case.language,
+        case.updated_at,
+        tuple(getattr(case, name) for name in REGISTRATION_COLUMNS),
         [(t.version_number, t.text) for t in transcripts],
         (entity.person_names, entity.locations, entity.dates, entity.incident),
         (draft.content, draft.status, draft.officer_notes, draft.reviewed_by, draft.approved_by),
@@ -97,6 +105,10 @@ PROHIBITED_ON_APPROVED = {
     "case deletion (upload route)": lambda c, i: c.delete(f"/api/upload/audio/{i}"),
     "PDF regeneration": lambda c, i: c.post(f"/api/pdf/regenerate/{i}"),
     "PDF deletion": lambda c, i: c.delete(f"/api/pdf/{i}"),
+    "registration update": lambda c, i: c.patch(
+        f"/api/review/case/{i}", json={"district": "Changed District"}),
+    "recording upload to the case": lambda c, i: c.post(
+        f"/api/upload/audio/{i}", files={"file": ("synthetic.wav", b"synthetic audio", "audio/wav")}),
 }
 
 
@@ -166,6 +178,7 @@ def test_every_mutating_route_is_covered_by_the_approval_tests(client):
     """
     not_locked = {
         ("post", "/api/upload/audio"),              # creates a new case
+        ("post", "/api/review/cases"),              # registers a new case
         ("put", "/api/review/status/{case_id}"),    # refused by the transition rules, tested above
     }
     covered = {
@@ -181,6 +194,8 @@ def test_every_mutating_route_is_covered_by_the_approval_tests(client):
         ("delete", "/api/upload/audio/{case_id}"),
         ("post", "/api/pdf/regenerate/{case_id}"),
         ("delete", "/api/pdf/{case_id}"),
+        ("patch", "/api/review/case/{case_id}"),
+        ("post", "/api/upload/audio/{case_id}"),
     }
     schema = client.get("/openapi.json").json()
     mutating = {

@@ -26,7 +26,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from migration_support import (
-    APP_TABLES, BACKEND_DIR, BASELINE, HEAD, PROVENANCE, TRANSCRIPT_VERSIONS,
+    APP_TABLES, BACKEND_DIR, BASELINE, PROVENANCE, TRANSCRIPT_VERSIONS,
     config, connect, objects, revision, schema, without_version_table,
 )
 
@@ -129,9 +129,21 @@ def _insert_draft(connection, case_id, **provenance):
 
 @pytest.fixture()
 def head(tmp_path):
-    """An empty database migrated to head."""
+    """
+    An empty database migrated to head (the schema the models describe).
+    Tests about revision 0003 itself upgrade to PROVENANCE explicitly: later
+    revisions have their own tests (test_case_registration_migration.py).
+    """
     path = tmp_path / "head.db"
     command.upgrade(config(path), "head")
+    return path
+
+
+@pytest.fixture()
+def at_0003(tmp_path):
+    """An empty database migrated to exactly 0003."""
+    path = tmp_path / "at_0003.db"
+    command.upgrade(config(path), PROVENANCE)
     return path
 
 
@@ -193,10 +205,12 @@ def _provenance(connection, table, row_id):
 
 # --- Fresh database to head ------------------------------------------------------
 
-def test_fresh_database_upgrades_to_0003(head):
+def test_fresh_database_upgrades_to_0003(tmp_path):
+    head = tmp_path / "at_0003.db"
+    command.upgrade(config(head), PROVENANCE)
     snapshot = schema(head)
 
-    assert revision(head) == [PROVENANCE] == [HEAD]
+    assert revision(head) == [PROVENANCE]
     assert set(snapshot["tables"]) == APP_TABLES | {"alembic_version"}
     assert {name for kind, name in snapshot["objects"] if kind == "trigger"} == TRIGGERS
 
@@ -285,11 +299,11 @@ def test_declared_uuid_type_survives_the_rebuilds(head):
         assert "NUMERIC" not in ddl[("table", table)]
 
 
-def test_0003_changes_only_what_it_says(tmp_path, head):
+def test_0003_changes_only_what_it_says(tmp_path, at_0003):
     """Compared with 0002: one index added, two tables extended, nothing else."""
     before_path = tmp_path / "at_0002.db"
     command.upgrade(config(before_path), TRANSCRIPT_VERSIONS)
-    before, after = objects(before_path), objects(head)
+    before, after = objects(before_path), objects(at_0003)
 
     changed = {key for key in before if "alembic_version" not in key[1] and before[key] != after[key]}
     assert changed == {("table", "entities"), ("table", "fir_drafts")}
@@ -298,28 +312,28 @@ def test_0003_changes_only_what_it_says(tmp_path, head):
 
 
 def test_repeated_upgrade_changes_nothing(at_0002):
-    command.upgrade(config(at_0002), "head")
+    command.upgrade(config(at_0002), PROVENANCE)
     before = schema(at_0002), _all_rows(at_0002)
 
-    command.upgrade(config(at_0002), "head")
+    command.upgrade(config(at_0002), PROVENANCE)
 
     assert (schema(at_0002), _all_rows(at_0002)) == before
 
 
 # --- Existing data: 0002 -> 0003 -------------------------------------------------
 
-def test_existing_database_upgrades_from_0002_to_0003(at_0002, head):
-    command.upgrade(config(at_0002), "head")
+def test_existing_database_upgrades_from_0002_to_0003(at_0002, at_0003):
+    command.upgrade(config(at_0002), PROVENANCE)
 
     assert revision(at_0002) == [PROVENANCE]
-    assert schema(at_0002) == schema(head)
+    assert schema(at_0002) == schema(at_0003)
 
 
 def test_existing_entity_and_draft_rows_are_preserved_exactly(at_0002):
     before = _all_rows(at_0002)
     assert (len(before["entities"]), len(before["fir_drafts"])) == (2, 1)
 
-    command.upgrade(config(at_0002), "head")
+    command.upgrade(config(at_0002), PROVENANCE)
 
     after = _all_rows(at_0002)
     # every existing value is unchanged; the new columns come last
@@ -331,7 +345,7 @@ def test_existing_entity_and_draft_rows_are_preserved_exactly(at_0002):
 
 
 def test_no_provenance_is_invented_for_existing_rows(at_0002):
-    command.upgrade(config(at_0002), "head")
+    command.upgrade(config(at_0002), PROVENANCE)
 
     after = _all_rows(at_0002)
     assert [row[9:] for row in after["entities"]] == [(None, None), (None, None)]
@@ -353,7 +367,7 @@ def test_database_from_before_migrations_keeps_its_rows_through_to_0003(tmp_path
     engine.dispose()
     before = _all_rows(path)
 
-    command.upgrade(config(path), "head")
+    command.upgrade(config(path), PROVENANCE)
 
     after = _all_rows(path)
     assert revision(path) == [PROVENANCE]
@@ -369,13 +383,13 @@ def test_transcript_triggers_survive_the_migration(at_0002):
     before = _triggers(at_0002)
     assert {name for _kind, name in before} == TRIGGERS
 
-    command.upgrade(config(at_0002), "head")
+    command.upgrade(config(at_0002), PROVENANCE)
 
     assert _triggers(at_0002) == before  # same three triggers, identical definitions
 
 
 def test_transcripts_are_still_immutable_after_the_migration(at_0002):
-    command.upgrade(config(at_0002), "head")
+    command.upgrade(config(at_0002), PROVENANCE)
     engine = connect(at_0002)
     with engine.connect() as connection:
         assert "immutable" in _rejected(connection, "UPDATE transcripts SET text = 'changed'")
@@ -402,7 +416,7 @@ def test_migration_stops_when_a_transcript_trigger_is_missing(at_0002):
     before = schema(at_0002), _all_rows(at_0002)
 
     with pytest.raises(RuntimeError, match="transcript triggers are not all present before"):
-        command.upgrade(config(at_0002), "head")
+        command.upgrade(config(at_0002), PROVENANCE)
 
     assert (schema(at_0002), _all_rows(at_0002)) == before
     assert revision(at_0002) == [TRANSCRIPT_VERSIONS]
@@ -552,7 +566,7 @@ def test_migration_refuses_other_database_dialects():
 def test_failure_part_way_rolls_everything_back(at_0002, monkeypatch, operation):
     """Fails after entities has been rebuilt and while fir_drafts is being swapped in."""
     if operation == "downgrade":
-        command.upgrade(config(at_0002), "head")
+        command.upgrade(config(at_0002), PROVENANCE)
     before = schema(at_0002), _all_rows(at_0002), revision(at_0002)
 
     original = Operations.rename_table
@@ -565,7 +579,7 @@ def test_failure_part_way_rolls_everything_back(at_0002, monkeypatch, operation)
     monkeypatch.setattr(Operations, "rename_table", failing)
     with pytest.raises(RuntimeError, match="synthetic failure"):
         if operation == "upgrade":
-            command.upgrade(config(at_0002), "head")
+            command.upgrade(config(at_0002), PROVENANCE)
         else:
             command.downgrade(config(at_0002), TRANSCRIPT_VERSIONS)
 
@@ -573,7 +587,7 @@ def test_failure_part_way_rolls_everything_back(at_0002, monkeypatch, operation)
 
     # ... and the same database migrates cleanly afterwards
     monkeypatch.undo()
-    command.upgrade(config(at_0002), "head")
+    command.upgrade(config(at_0002), PROVENANCE)
     assert revision(at_0002) == [PROVENANCE]
 
 
@@ -587,7 +601,7 @@ def test_existing_foreign_key_violation_stops_the_migration_without_repair(at_00
     before = schema(at_0002), _all_rows(at_0002)
 
     with pytest.raises(RuntimeError) as raised:
-        command.upgrade(config(at_0002), "head")
+        command.upgrade(config(at_0002), PROVENANCE)
 
     message = str(raised.value)
     assert "1 violation(s)" in message
@@ -600,7 +614,7 @@ def test_existing_foreign_key_violation_stops_the_migration_without_repair(at_00
 
 def test_downgrade_restores_the_0002_schema_and_keeps_the_rows(at_0002):
     schema_at_0002, rows_at_0002 = schema(at_0002), _all_rows(at_0002)
-    command.upgrade(config(at_0002), "head")
+    command.upgrade(config(at_0002), PROVENANCE)
 
     command.downgrade(config(at_0002), TRANSCRIPT_VERSIONS)
 
@@ -616,11 +630,11 @@ def test_downgrade_restores_the_0002_schema_and_keeps_the_rows(at_0002):
 
 
 def test_downgrade_then_upgrade_again(at_0002):
-    command.upgrade(config(at_0002), "head")
+    command.upgrade(config(at_0002), PROVENANCE)
     at_head = schema(at_0002), _all_rows(at_0002)
 
     command.downgrade(config(at_0002), TRANSCRIPT_VERSIONS)
-    command.upgrade(config(at_0002), "head")
+    command.upgrade(config(at_0002), PROVENANCE)
 
     assert (schema(at_0002), _all_rows(at_0002)) == at_head
 
@@ -637,7 +651,7 @@ def test_downgrade_to_base_and_back_on_an_empty_database(head):
 
 @pytest.mark.parametrize("carrier", ["entity", "draft"])
 def test_downgrade_refuses_and_changes_nothing_when_provenance_exists(at_0002, carrier):
-    command.upgrade(config(at_0002), "head")
+    command.upgrade(config(at_0002), PROVENANCE)
     engine = connect(at_0002)
     with engine.begin() as connection:
         source = connection.execute(text(

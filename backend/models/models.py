@@ -14,8 +14,8 @@ Tables:
 import uuid
 from datetime import datetime
 from sqlalchemy import (
-    CheckConstraint, Column, DDL, DateTime, Enum, ForeignKey,
-    ForeignKeyConstraint, Index, Integer, JSON, String, Text,
+    CheckConstraint, Column, DDL, Date, DateTime, Enum, ForeignKey,
+    ForeignKeyConstraint, Index, Integer, JSON, String, Text, Time,
     UniqueConstraint, event
 )
 from sqlalchemy.dialects.postgresql import UUID
@@ -42,7 +42,16 @@ class CaseStatusEnum(str, enum.Enum):
 class Case(Base):
     """
     Main case record that ties together all related data.
-    Each audio upload creates a new case.
+
+    A case is created either by registration (POST /api/review/cases, no
+    audio needed; ``registered_at`` is set) or by the audio-first upload
+    (POST /api/upload/audio; every registration column stays NULL).
+
+    The registration columns (migration 0004_case_registration) are all
+    nullable: a case created from audio has none of them, and NULL means
+    "not recorded". Nothing fills them in by inference. ``id`` is the
+    internal Case ID; ``official_fir_number`` is a separate value that only
+    an officer enters and that is never generated.
     """
     __tablename__ = "cases"
     
@@ -75,7 +84,33 @@ class Case(Base):
         onupdate=datetime.utcnow,
         nullable=False
     )
-    
+
+    # Registration (0004_case_registration). All nullable, no defaults.
+    official_fir_number = Column(
+        String(64), nullable=True,
+        comment="Official FIR number entered by an officer; never generated"
+    )
+    police_station = Column(String(255), nullable=True)
+    district = Column(String(255), nullable=True)
+    complainant_name = Column(String(255), nullable=True)
+    complainant_address = Column(Text, nullable=True)
+    complainant_phone = Column(String(20), nullable=True)
+    incident_date = Column(Date, nullable=True)
+    incident_time = Column(Time, nullable=True)
+    incident_location = Column(Text, nullable=True)
+    incident_description = Column(
+        Text, nullable=True,
+        comment="Officer-entered description; independent of any transcript"
+    )
+    registering_officer_label = Column(
+        String(255), nullable=True,
+        comment="Free-text label typed at registration; not an identity"
+    )
+    registered_at = Column(
+        DateTime, nullable=True,
+        comment="Server time of registration; NULL for cases created from audio"
+    )
+
     # Relationships
     # Every transcript version of the case, oldest first. Deleting the case
     # deletes all of its versions (newest first, see Transcript.parent).

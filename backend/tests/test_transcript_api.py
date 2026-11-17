@@ -856,7 +856,10 @@ def test_other_read_only_endpoints_are_unaffected(client, case):
     assert client.get("/api/review/stats").status_code == 200
     listing = client.get("/api/review/cases").json()
     assert {"cases", "total"} <= set(listing)
-    assert set(listing["cases"][0]) == {"id", "language", "status", "created_at", "updated_at"}
+    # The original fields are unchanged; Phase 2.1 added registration fields
+    # and the has_transcript / has_fir_draft flags (all additive).
+    original = {"id", "language", "status", "created_at", "updated_at"}
+    assert original <= set(listing["cases"][0])
 
 
 def test_deleting_a_corrected_case_removes_all_versions(client, db, case):
