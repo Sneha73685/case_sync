@@ -4,7 +4,7 @@
  */
 
 import { useState, useEffect, useCallback } from "react";
-import { useParams, useLocation, useBlocker, Link } from "react-router-dom";
+import { useParams, useLocation, Link } from "react-router-dom";
 import useStore from "../store/useStore";
 import {
   getCaseDetail,
@@ -15,6 +15,13 @@ import {
   generateFIR,
   downloadPDF,
 } from "../api/api";
+import AttachRecording from "../components/AttachRecording";
+import RegistrationCard from "../components/RegistrationCard";
+import {
+  useUnsavedChangesGuard,
+  UnsavedChangesDialog,
+} from "../components/UnsavedChanges";
+import { firGenerationOverrides } from "../utils/registration";
 
 // Status badge component
 function StatusBadge({ status }) {
@@ -151,20 +158,23 @@ function Review() {
   const [actionError, setActionError] = useState({});
   // Last failure of "Save Changes"; the typed text stays in the editor
   const [saveError, setSaveError] = useState(null);
+  // The registration editor holds changes that are not saved yet
+  const [registrationDirty, setRegistrationDirty] = useState(false);
 
-  // Load the case as the server has it. Returns true on success.
+  // Load the case as the server has it. Returns the case detail, or null
+  // when it could not be loaded.
   const refreshCase = useCallback(async () => {
-    if (!caseId) return false;
+    if (!caseId) return null;
 
     try {
       const fullCase = await getCaseDetail(caseId);
       loadFullCase(fullCase);
       setFirContent(fullCase.fir_draft?.content || "");
       setOfficerNotes(fullCase.fir_draft?.officer_notes || "");
-      return true;
+      return fullCase;
     } catch (error) {
       setError(error.message);
-      return false;
+      return null;
     }
   }, [caseId, loadFullCase, setError]);
 
@@ -177,6 +187,7 @@ function Review() {
     setEditingFIR(false);
     setActionError({});
     setSaveError(null);
+    setRegistrationDirty(false);
     refreshCase().then((loaded) => {
       if (!active) return;
       setLoadingLocal(false);
@@ -214,8 +225,14 @@ function Review() {
       "Information extracted from the transcript. Please verify it.",
     );
 
+  // A registered case passes its complainant name, address and police
+  // station: the only registration values the generate endpoint accepts.
   const handleGenerate = () =>
-    runRecoveryAction("generate", generateFIR, "FIR draft generated.");
+    runRecoveryAction(
+      "generate",
+      (id) => generateFIR(id, firGenerationOverrides(currentCase)),
+      "FIR draft generated.",
+    );
 
   // Save FIR changes
   const handleSaveFIR = async () => {
@@ -330,27 +347,12 @@ function Review() {
   const hasUnsavedChanges =
     editingFIR && firDraft != null && firContent !== firDraft.content;
 
-  // Leaving the page inside the application (Dashboard, header links, the
-  // browser's back/forward buttons) is held back while there is unsaved
-  // text; the dialog below lets the officer stay or leave. Saving or
-  // cancelling makes hasUnsavedChanges false, so neither is affected.
-  const blocker = useBlocker(
-    ({ currentLocation, nextLocation }) =>
-      hasUnsavedChanges && currentLocation.pathname !== nextLocation.pathname,
+  // Leaving the page is held back while there is unsaved FIR text or an
+  // unsaved registration change (see components/UnsavedChanges.jsx). Saving
+  // or cancelling clears both, so neither is affected.
+  const { blocker } = useUnsavedChangesGuard(
+    hasUnsavedChanges || registrationDirty,
   );
-
-  // Reloading or closing the tab, or going to another site, cannot be held
-  // back by the application: there the browser shows its own confirmation.
-  // In-app navigation never reaches this handler, so only one dialog appears.
-  useEffect(() => {
-    if (!hasUnsavedChanges) return undefined;
-    const warnBeforeUnload = (event) => {
-      event.preventDefault();
-      event.returnValue = "";
-    };
-    window.addEventListener("beforeunload", warnBeforeUnload);
-    return () => window.removeEventListener("beforeunload", warnBeforeUnload);
-  }, [hasUnsavedChanges]);
 
   if (loadingLocal) {
     return (
@@ -388,42 +390,14 @@ function Review() {
   return (
     <div className="max-w-7xl mx-auto px-4 py-8">
       {/* Unsaved-changes dialog: shown when a navigation is being held back */}
-      {blocker.state === "blocked" && (
-        <div
-          className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50"
-          role="alertdialog"
-          aria-modal="true"
-          aria-labelledby="unsaved-title"
-        >
-          <div className="bg-white p-6 rounded-lg shadow-xl max-w-md mx-4">
-            <h2
-              id="unsaved-title"
-              className="text-lg font-semibold text-gray-900 mb-2"
-            >
-              Unsaved changes
-            </h2>
-            <p className="text-sm text-gray-600 mb-5">
-              Your changes to the FIR text have not been saved. If you leave
-              this page they will be lost.
-            </p>
-            <div className="flex justify-end space-x-3">
-              <button
-                onClick={() => blocker.proceed()}
-                className="btn btn-secondary text-red-600"
-              >
-                Leave without saving
-              </button>
-              <button
-                autoFocus
-                onClick={() => blocker.reset()}
-                className="btn btn-primary"
-              >
-                Stay and keep editing
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <UnsavedChangesDialog
+        blocker={blocker}
+        message={
+          hasUnsavedChanges
+            ? "Your changes to the FIR text have not been saved. If you leave this page they will be lost."
+            : "Your changes to the registration details have not been saved. If you leave this page they will be lost."
+        }
+      />
 
       {/* Header */}
       <div className="flex items-center justify-between mb-6">
@@ -450,18 +424,40 @@ function Review() {
       <div className="grid lg:grid-cols-3 gap-6">
         {/* Left Column - Transcript & Entities */}
         <div className="lg:col-span-1 space-y-6">
+          {/* Registration (registered cases only; nothing is inferred for
+              cases created by the audio-first upload) */}
+          {currentCase.registered_at && (
+            <RegistrationCard
+              key={currentCase.id}
+              caseData={currentCase}
+              canEdit={!firDraft && !caseIsFinal}
+              lockedReason={
+                caseIsFinal
+                  ? "This case is approved and can no longer be changed."
+                  : "The registration can no longer be changed because an FIR draft has been generated from it."
+              }
+              onRefresh={refreshCase}
+              onEditingChange={setRegistrationDirty}
+              formatDate={formatDate}
+            />
+          )}
+
           {/* Transcript Box */}
           <div className="card">
             <h3 className="text-lg font-semibold text-gray-900 mb-3">
               Transcript
             </h3>
-            <div
-              className={`max-h-64 overflow-y-auto p-3 bg-gray-50 rounded-lg text-sm ${
-                currentCase?.language === "hi" ? "font-hindi" : ""
-              }`}
-            >
-              {transcript?.text || "No transcript available"}
-            </div>
+            {!transcript && !caseIsFinal ? (
+              <AttachRecording caseId={caseId} onRefresh={refreshCase} />
+            ) : (
+              <div
+                className={`max-h-64 overflow-y-auto p-3 bg-gray-50 rounded-lg text-sm ${
+                  currentCase?.language === "hi" ? "font-hindi" : ""
+                }`}
+              >
+                {transcript?.text || "No transcript available"}
+              </div>
+            )}
           </div>
 
           {/* Entities Box */}

@@ -1,0 +1,133 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import Dashboard from "./Dashboard";
+import { getCases, getDashboardStats } from "../api/api";
+import { renderRoute } from "../test/renderRoute";
+
+vi.mock("../api/api", () => ({
+  getCases: vi.fn(),
+  getDashboardStats: vi.fn(),
+  getCaseDetail: vi.fn(),
+  deleteCase: vi.fn(),
+}));
+
+const STATS = {
+  total_cases: 3, draft_cases: 3, reviewed_cases: 0, approved_cases: 0,
+  rejected_cases: 0, hindi_cases: 1, english_cases: 2,
+};
+
+const baseCase = {
+  language: "en",
+  status: "DRAFT",
+  created_at: "2026-11-17T10:00:00",
+  updated_at: "2026-11-17T10:00:00",
+  official_fir_number: null,
+  police_station: null,
+  complainant_name: null,
+  registered_at: null,
+  has_transcript: false,
+  has_fir_draft: false,
+};
+
+const registeredNoAudio = {
+  ...baseCase,
+  id: "aaaaaaaa-0000-0000-0000-000000000001",
+  complainant_name: "Asha Verma",
+  police_station: "Civil Lines",
+  official_fir_number: "0123/2026",
+  registered_at: "2026-11-17T10:00:00",
+};
+const registeredTranscribed = {
+  ...registeredNoAudio,
+  id: "bbbbbbbb-0000-0000-0000-000000000002",
+  official_fir_number: null,
+  has_transcript: true,
+};
+const legacyWithDraft = {
+  ...baseCase,
+  id: "cccccccc-0000-0000-0000-000000000003",
+  language: "hi",
+  has_transcript: true,
+  has_fir_draft: true,
+};
+
+const rowFor = (id) => screen.getByText(id.substring(0, 8).toUpperCase()).closest("tr");
+
+beforeEach(() => {
+  vi.mocked(getDashboardStats).mockResolvedValue(STATS);
+  vi.mocked(getCases).mockResolvedValue({
+    cases: [registeredNoAudio, registeredTranscribed, legacyWithDraft],
+    total: 3,
+  });
+});
+
+describe("dashboard case list", () => {
+  it("distinguishes registered cases from audio-first cases by registered_at", async () => {
+    renderRoute("/dashboard", <Dashboard />);
+    await screen.findByText("AAAAAAAA");
+
+    expect(within(rowFor(registeredNoAudio.id)).getByText("Registered")).toBeTruthy();
+    expect(within(rowFor(registeredTranscribed.id)).getByText("Registered")).toBeTruthy();
+    expect(within(rowFor(legacyWithDraft.id)).getByText("Audio upload")).toBeTruthy();
+  });
+
+  it("shows stored registration values and nothing inferred for legacy cases", async () => {
+    renderRoute("/dashboard", <Dashboard />);
+    await screen.findByText("AAAAAAAA");
+
+    const registered = within(rowFor(registeredNoAudio.id));
+    expect(registered.getByText("Asha Verma")).toBeTruthy();
+    expect(registered.getByText("Civil Lines")).toBeTruthy();
+    // The official FIR number is separate from the Case ID
+    expect(registered.getByText("FIR No. 0123/2026")).toBeTruthy();
+    expect(registered.getByText("AAAAAAAA")).toBeTruthy();
+
+    const legacy = within(rowFor(legacyWithDraft.id));
+    expect(legacy.getAllByText("—")).toHaveLength(2);
+    expect(legacy.queryByText(/FIR No\./)).toBeNull();
+  });
+
+  it("shows progress from has_transcript and has_fir_draft", async () => {
+    renderRoute("/dashboard", <Dashboard />);
+    await screen.findByText("AAAAAAAA");
+
+    expect(within(rowFor(registeredNoAudio.id)).getByText("Awaiting recording")).toBeTruthy();
+    expect(within(rowFor(registeredTranscribed.id)).getByText("Transcribed")).toBeTruthy();
+    expect(within(rowFor(legacyWithDraft.id)).getByText("FIR draft ready")).toBeTruthy();
+  });
+
+  it("links New Case to registration and keeps the audio-first upload", async () => {
+    renderRoute("/dashboard", <Dashboard />);
+    await screen.findByText("AAAAAAAA");
+    expect(screen.getByRole("link", { name: "+ New Case" }).getAttribute("href")).toBe("/cases/new");
+    expect(screen.getByRole("link", { name: "Audio-first upload" }).getAttribute("href")).toBe("/");
+  });
+
+  it("offers both ways to start when there are no cases", async () => {
+    vi.mocked(getCases).mockResolvedValue({ cases: [], total: 0 });
+    renderRoute("/dashboard", <Dashboard />);
+    expect(await screen.findByText("No cases found")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Register a Case" }).getAttribute("href")).toBe("/cases/new");
+    expect(screen.getByRole("link", { name: "Upload Audio" }).getAttribute("href")).toBe("/");
+  });
+
+  it("keeps pagination and filters", async () => {
+    vi.mocked(getCases).mockResolvedValue({
+      cases: [registeredNoAudio],
+      total: 25,
+    });
+    const user = userEvent.setup();
+    renderRoute("/dashboard", <Dashboard />);
+    await screen.findByText("Page 1 of 3");
+    expect(getCases).toHaveBeenLastCalledWith({ skip: 0, limit: 10 });
+
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    await screen.findByText("Page 2 of 3");
+    expect(getCases).toHaveBeenLastCalledWith({ skip: 10, limit: 10 });
+
+    await user.selectOptions(screen.getAllByRole("combobox")[0], "DRAFT");
+    await screen.findByText("Page 1 of 3");
+    expect(getCases).toHaveBeenLastCalledWith({ skip: 0, limit: 10, status: "DRAFT" });
+  });
+});

@@ -13,6 +13,7 @@ import {
 import Upload from "./pages/Upload";
 import Dashboard from "./pages/Dashboard";
 import Review from "./pages/Review";
+import Register from "./pages/Register";
 import useStore from "./store/useStore";
 
 // Navigation Header Component
@@ -59,14 +60,6 @@ function Header() {
           {/* Navigation Links */}
           <nav className="flex items-center space-x-4">
             <Link
-              to="/"
-              className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                isActive("/") ? "bg-primary-600" : "hover:bg-primary-700"
-              }`}
-            >
-              New Case
-            </Link>
-            <Link
               to="/dashboard"
               className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
                 isActive("/dashboard")
@@ -75,6 +68,24 @@ function Header() {
               }`}
             >
               Dashboard
+            </Link>
+            <Link
+              to="/cases/new"
+              className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
+                isActive("/cases/new")
+                  ? "bg-primary-600"
+                  : "hover:bg-primary-700"
+              }`}
+            >
+              New Case
+            </Link>
+            <Link
+              to="/"
+              className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
+                isActive("/") ? "bg-primary-600" : "hover:bg-primary-700"
+              }`}
+            >
+              Upload Audio
             </Link>
             {currentCase && (
               <Link
@@ -227,6 +238,7 @@ const router = createBrowserRouter([
     element: <Layout />,
     children: [
       { path: "/", element: <Upload /> },
+      { path: "/cases/new", element: <Register /> },
       { path: "/dashboard", element: <Dashboard /> },
       { path: "/review/:caseId", element: <Review /> },
     ],

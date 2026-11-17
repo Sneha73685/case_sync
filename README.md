@@ -10,13 +10,14 @@ This is an undergraduate project under development. Read [Current limitations](#
 
 ## What works today
 
+- **Case registration**: register a case from a form (police station, complainant, incident details) without audio, then attach the complaint recording to it. Registration details can be corrected until an FIR draft exists.
 - **Audio upload and transcription**: upload a recording (WAV, MP3, M4A, WebM, OGG; the API also accepts FLAC and MP4, up to 50 MB). It is transcribed by the Deepgram API with automatic Hindi/English detection.
 - **Entity suggestions**: person names, locations and dates/times are extracted from the transcript. The officer can correct the lists.
 - **Template-based FIR draft**: generated in English or Hindi from a fixed template. Values that are absent or unconfirmed are printed as explicit markers such as `[Not found in complaint]` or `[Unresolved - officer to confirm]`.
 - **Review workflow**: DRAFT, REVIEWED, APPROVED, REJECTED, enforced by the server (see [Review workflow](#review-workflow)).
 - **Recovery of partly processed cases**: if extraction or draft generation did not complete, the case page offers the missing step again without a new upload.
 - **PDF download** of the draft, in English and Hindi.
-- **Dashboard**: case list with status and language filters, counts per status, deletion of draft cases.
+- **Dashboard**: case list with status and language filters, counts per status, deletion of draft cases. Each case shows whether it was registered or created by the audio-first upload, the complainant and police station where recorded, and how far it has got.
 - **Transcript versions**: the original transcript is never changed; a correction is stored as a new version (API only, see limitations).
 
 ## Technology
@@ -62,8 +63,11 @@ case_sync/
 │   └── src/
 │       ├── App.jsx              # Routing and layout
 │       ├── api/api.js           # API client
-│       ├── pages/               # Upload, Dashboard, Review
-│       └── store/useStore.js    # Client state
+│       ├── pages/               # Upload, Register, Dashboard, Review (+ *.test.jsx)
+│       ├── components/          # Registration fields and card, Attach Recording, unsaved-changes guard
+│       ├── utils/registration.js # Registration validation and request bodies (mirrors the backend)
+│       ├── store/useStore.js    # Client state
+│       └── test/                # Test setup and helpers (Vitest)
 ├── docs/                        # Project and evaluation documents
 ├── docker-compose.yml
 └── *.bat                        # Windows helper scripts
@@ -139,17 +143,50 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-The tests use a temporary database and temporary folders, never `casesync.db`, `uploads/` or `pdfs/`, and make no network calls. The frontend has no automated tests; `npm run build` checks that it compiles.
+The tests use a temporary database and temporary folders, never `casesync.db`, `uploads/` or `pdfs/`, and make no network calls.
+
+Frontend tests (Vitest, React Testing Library, jsdom). Every API call is mocked, so neither the backend nor speech-to-text is needed:
+
+```bash
+cd frontend
+npm test            # run once
+npm run test:watch  # re-run on changes
+npm run build       # check the production build
+```
 
 ## Using the application
 
-1. **New Case**: choose or drop an audio file and press "Process Audio & Generate FIR". The recording is transcribed, entities are extracted and the first draft is generated. The language is detected automatically; there is no language selector.
-2. **Case page**: shows the transcript, the extracted entities (editable lists) and the FIR draft.
-   - If extraction or draft generation did not complete, an "Extract information" or "Generate FIR draft" button appears. The stored transcript is used; nothing is uploaded again.
-   - "Edit FIR" opens the draft as text. "Save Changes" stores it. If saving fails, the text stays in the editor. While there are unsaved changes, the status buttons are disabled. Leaving the page with unsaved changes asks for confirmation first.
-   - Enter the officer name, then "Mark as Reviewed", and then "Approve FIR" or "Reject FIR".
-   - "Download PDF" produces a PDF of the draft as currently stored.
-3. **Dashboard**: lists cases, filters by status and language, and deletes cases that are still in DRAFT.
+| Route | Page |
+|---|---|
+| `/dashboard` | Dashboard |
+| `/cases/new` | Register a case (header: **New Case**) |
+| `/` | Audio-first upload (header: **Upload Audio**) |
+| `/review/{case_id}` | Case page |
+
+### Registration workflow
+
+1. **New Case** (`/cases/new`): enter the police station and the complainant's name (required) and whatever else is known: district, an official FIR number if one has already been issued (CaseSync never generates one), the registering officer as free text, phone, address, and the date, time, place and description of the incident. The statement language chosen here is provisional. "Register case" creates the case in DRAFT and opens its case page. Leaving the form with unsaved entries asks for confirmation.
+2. **Attach the recording** on the case page ("Attach and transcribe"). It is transcribed and nothing more; the detected language replaces the provisional one. A case has one recording, which cannot be replaced. If the upload fails, the case page is reloaded first, so a recording that was stored despite a lost answer is shown rather than reported as failed.
+3. **Extract information**, then **Generate FIR draft**, with the buttons on the case page. For a registered case, the complainant's name and address and the police station from the registration are used in the draft (see the limitations).
+4. Review, approve and download as described below.
+
+The registration is shown on the case page and can be edited ("Edit") until an FIR draft exists. After that, and once a case is approved, it is read-only.
+
+### Audio-first workflow
+
+The original workflow is unchanged. **Upload Audio** (`/`): choose or drop an audio file and press "Process Audio & Generate FIR". The recording is transcribed, entities are extracted and the first draft is generated, all in one step. The language is detected automatically. The case has no registration details; the dashboard marks it "Audio upload", and none are inferred or filled in later.
+
+### Case page
+
+- Shows the registration (registered cases only), the transcript, the extracted entities (editable lists) and the FIR draft.
+- If extraction or draft generation did not complete, an "Extract information" or "Generate FIR draft" button appears. The stored transcript is used; nothing is uploaded again.
+- "Edit FIR" opens the draft as text. "Save Changes" stores it. If saving fails, the text stays in the editor. While there are unsaved changes, the status buttons are disabled. Leaving the page with unsaved changes (to the draft or to the registration) asks for confirmation first.
+- Enter the officer name, then "Mark as Reviewed", and then "Approve FIR" or "Reject FIR".
+- "Download PDF" produces a PDF of the draft as currently stored.
+
+### Dashboard
+
+Lists cases with status and language filters and deletes cases that are still in DRAFT. Each row shows the internal Case ID (first eight characters), the official FIR number separately if one was entered, the source ("Registered" when `registered_at` is set, otherwise "Audio upload"), complainant and police station ("—" when not recorded), and progress: "Awaiting recording", "Transcribed" or "FIR draft ready".
 
 ## Review workflow
 
@@ -176,7 +213,8 @@ All routes are under `/api`. The complete, generated reference is at http://loca
 
 | Method | Route | Purpose |
 |---|---|---|
-| POST | `/api/upload/audio` | Upload a recording; creates the case and its original transcript |
+| POST | `/api/upload/audio` | Upload a recording; creates the case and its original transcript (audio-first workflow) |
+| POST | `/api/upload/audio/{case_id}` | Attach the recording of a registered case and transcribe it. 409 if the case already has a recording; 400 if approved |
 | GET | `/api/upload/transcript/{case_id}` | Current transcript (`?version=n` for an earlier one) |
 | GET | `/api/upload/transcript/{case_id}/versions` | Version history |
 | PUT | `/api/upload/transcript/{case_id}` | Store a correction as a new version (form fields `text`, `base_version`) |
@@ -206,7 +244,9 @@ All routes are under `/api`. The complete, generated reference is at http://loca
 |---|---|---|
 | PUT | `/api/review/status/{case_id}` | Change status (`status`, optional `officer_name`, `notes`) |
 | PUT | `/api/review/edit/{case_id}` | Edit the draft text (same rules as `PUT /api/fir/draft`) |
-| GET | `/api/review/cases` | Case list (`status`, `language`, `skip`, `limit`) |
+| POST | `/api/review/cases` | Register a case without audio (JSON; `complainant_name` and `police_station` required). Returns 201 with the case |
+| PATCH | `/api/review/case/{case_id}` | Change registration fields (only those sent; `null` clears an optional one). 409 once an FIR draft exists; 400 if approved |
+| GET | `/api/review/cases` | Case list (`status`, `language`, `skip`, `limit`), with `has_transcript` and `has_fir_draft` per case |
 | GET | `/api/review/case/{case_id}` | Case with transcript, entities and draft |
 | GET | `/api/review/stats` | Counts per status and language |
 | DELETE | `/api/review/case/{case_id}` | Delete a DRAFT case and its files |
@@ -228,12 +268,12 @@ SQLite file `backend/casesync.db`, four tables:
 
 | Table | Content |
 |---|---|
-| `cases` | One row per case: language, status, timestamps |
+| `cases` | One row per case: language, status, timestamps, and the registration fields (all NULL for a case created by audio upload; `registered_at` is set only by registration) |
 | `transcripts` | Transcript versions of a case. Version 1 is the speech-to-text output; every later version is a human correction that names the version it was made from. Rows are never updated |
 | `entities` | One row per case: person names, locations, dates/times, the incident statement, raw extraction output |
 | `fir_drafts` | One row per case: draft text, status, officer notes, reviewer and approver names |
 
-`entities` and `fir_drafts` also have columns for the transcript version they were derived from. The application does not fill them yet. Schema changes are made only through Alembic migrations (`backend/migrations/README.md`). The current revision is `0003_transcript_provenance`.
+`entities` and `fir_drafts` also have columns for the transcript version they were derived from. The application does not fill them yet. Schema changes are made only through Alembic migrations (`backend/migrations/README.md`). The current revision is `0004_case_registration`.
 
 Uploaded audio is stored in `backend/uploads/` and generated PDFs in `backend/pdfs/`, named after the case ID.
 
@@ -262,7 +302,9 @@ If a font file or the `uharfbuzz` package is missing, PDF download is refused wi
 - **No authentication.** There is no login. Anyone who can reach the server can read, change, approve and delete cases, and the officer name on a review or approval is whatever was typed. Do not expose the application to a network you do not control, and do not use it with real complaint data.
 - **Transcription uses an external provider.** Recordings are sent to Deepgram for transcription. The request opts out of Deepgram's model-improvement programme, but the audio leaves the machine. Transcription accuracy for Hindi and English has not been measured in this project.
 - **Entity extraction is basic.** The model is English only and Hindi relies on patterns, so names and places are often missed, especially in Hindi. Extracted values are suggestions. The roles of persons (complainant, accused, witness) are not determined; the draft lists them as unresolved.
-- **No case registration form.** A case is created by uploading audio. Complainant details, police station, FIR number and officer details can only be typed into the draft text.
+- **Registration reaches the draft only partly.** Generating a draft for a registered case uses its complainant name, complainant address and police station, the only values the generate endpoint accepts. District, incident date, time, place and description, phone, official FIR number and registering officer are not yet used: the draft still shows extraction candidates or "unavailable" for them, and the incident statement comes from the transcript, not from the officer's description. This is planned work, recorded in `docs/architecture/registration_to_fir_mapping.md`.
+- **Registration is not a verified record.** The registering officer is free text, and nobody is authenticated. Registration cannot be changed once an FIR draft exists.
+- **Times on screen.** The server stores times in UTC without a timezone marker, and the interface shows them as if they were local time.
 - **Hindi PDFs.** Hindi rendering was checked by eye on generated pages of synthetic FIRs (vowel signs, conjuncts, punctuation, mixed Hindi-English text, numbers, wrapping). It has not been reviewed by an independent Hindi reader or tried with real statements.
 - **PDF status.** A PDF can be downloaded at any status and does not show the status, the reviewer or the approver; the template's "DRAFT" notice is part of the draft text.
 - **Corrections do not update the draft automatically.** After correcting entities, the draft changes only if it is regenerated through the API (which discards manual edits); the case page has no regenerate button.
