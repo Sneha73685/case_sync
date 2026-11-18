@@ -235,7 +235,7 @@ function Dashboard() {
           <p className="text-gray-600">Manage and review all FIR cases</p>
         </div>
         <div className="flex items-center space-x-3">
-          <Link to="/" className="btn btn-secondary">
+          <Link to="/upload" className="btn btn-secondary">
             Audio-first upload
           </Link>
           <Link to="/cases/new" className="btn btn-primary">
@@ -443,7 +443,7 @@ function Dashboard() {
               <Link to="/cases/new" className="btn btn-primary">
                 Register a Case
               </Link>
-              <Link to="/" className="btn btn-secondary">
+              <Link to="/upload" className="btn btn-secondary">
                 Upload Audio
               </Link>
             </div>

@@ -101,7 +101,7 @@ describe("dashboard case list", () => {
     renderRoute("/dashboard", <Dashboard />);
     await screen.findByText("AAAAAAAA");
     expect(screen.getByRole("link", { name: "+ New Case" }).getAttribute("href")).toBe("/cases/new");
-    expect(screen.getByRole("link", { name: "Audio-first upload" }).getAttribute("href")).toBe("/");
+    expect(screen.getByRole("link", { name: "Audio-first upload" }).getAttribute("href")).toBe("/upload");
   });
 
   it("offers both ways to start when there are no cases", async () => {
@@ -109,7 +109,7 @@ describe("dashboard case list", () => {
     renderRoute("/dashboard", <Dashboard />);
     expect(await screen.findByText("No cases found")).toBeTruthy();
     expect(screen.getByRole("link", { name: "Register a Case" }).getAttribute("href")).toBe("/cases/new");
-    expect(screen.getByRole("link", { name: "Upload Audio" }).getAttribute("href")).toBe("/");
+    expect(screen.getByRole("link", { name: "Upload Audio" }).getAttribute("href")).toBe("/upload");
   });
 
   it("keeps pagination and filters", async () => {

@@ -3,11 +3,13 @@
  * Sets up routing and global layout
  */
 
+import { useEffect } from "react";
 import {
   createBrowserRouter,
   RouterProvider,
   Outlet,
   Link,
+  Navigate,
   useLocation,
 } from "react-router-dom";
 import Upload from "./pages/Upload";
@@ -27,12 +29,13 @@ function Header() {
     <header className="bg-police-navy text-white shadow-lg">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex items-center justify-between h-16">
-          {/* Logo and Title. The current case is cleared when the upload
-              page is reached (state.newCase), not on the click itself: a
-              click can be cancelled by the unsaved-changes guard of the
-              case page, and must then change nothing. */}
+          {/* Logo and Title: a fresh registration. The current case is
+              cleared when the page is reached (state.newCase, see Layout),
+              not on the click itself: a click can be cancelled by the
+              unsaved-changes guard of the case page, and must then change
+              nothing. */}
           <Link
-            to="/"
+            to="/cases/new"
             state={{ newCase: true }}
             className="flex items-center space-x-3"
           >
@@ -80,9 +83,9 @@ function Header() {
               New Case
             </Link>
             <Link
-              to="/"
+              to="/upload"
               className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                isActive("/") ? "bg-primary-600" : "hover:bg-primary-700"
+                isActive("/upload") ? "bg-primary-600" : "hover:bg-primary-700"
               }`}
             >
               Upload Audio
@@ -216,6 +219,15 @@ function Footer() {
 
 // Page frame shared by every route
 function Layout() {
+  // Arriving with state.newCase (the logo) starts afresh: the current case
+  // is cleared here, once the navigation has really happened
+  const location = useLocation();
+  const startNewCase = location.state?.newCase === true;
+  const reset = useStore((state) => state.reset);
+  useEffect(() => {
+    if (startNewCase) reset();
+  }, [startNewCase, location.key, reset]);
+
   return (
     <div className="min-h-screen flex flex-col">
       <Header />
@@ -231,19 +243,29 @@ function Layout() {
   );
 }
 
-// Same routes as before. A data router is used because only it lets a page
-// hold back a navigation (the unsaved-changes guard in Review.jsx).
-const router = createBrowserRouter([
+// "/" opens registration, keeping any navigation state (such as newCase)
+function RegistrationFirst() {
+  const location = useLocation();
+  return <Navigate to="/cases/new" replace state={location.state} />;
+}
+
+// Registration first; the audio-first upload stays available at /upload.
+// A data router is used because only it lets a page hold back a navigation
+// (the unsaved-changes guards). Exported for tests.
+export const routes = [
   {
     element: <Layout />,
     children: [
-      { path: "/", element: <Upload /> },
+      { path: "/", element: <RegistrationFirst /> },
       { path: "/cases/new", element: <Register /> },
+      { path: "/upload", element: <Upload /> },
       { path: "/dashboard", element: <Dashboard /> },
       { path: "/review/:caseId", element: <Review /> },
     ],
   },
-]);
+];
+
+const router = createBrowserRouter(routes);
 
 // Main App Component
 function App() {

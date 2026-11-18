@@ -1,31 +1,28 @@
 /**
- * Upload Page Component
- * Handles audio file upload and transcription
+ * Upload Page Component (audio-first)
+ * Uploads a recording as a new, unregistered case and transcribes it.
+ * Nothing more happens automatically: extracting the information and
+ * generating the FIR draft are the officer's own actions on the case page,
+ * as for a registered case (components/AttachRecording.jsx).
  */
 
-import { useState, useCallback, useEffect } from "react";
-import { useNavigate, useLocation } from "react-router-dom";
+import { useState, useCallback, useRef } from "react";
+import { useNavigate } from "react-router-dom";
 import useStore from "../store/useStore";
-import { uploadAudio, extractEntities, generateFIR } from "../api/api";
+import { uploadAudio } from "../api/api";
+// The same file check as attaching a recording to a registered case: the
+// extensions the backend accepts, and its size limit
+import { AUDIO_EXTENSIONS, checkAudioFile } from "../components/AttachRecording";
 
-// Supported audio formats
-const ACCEPTED_FORMATS = [
-  "audio/wav",
-  "audio/mpeg",
-  "audio/mp3",
-  "audio/mp4",
-  "audio/x-m4a",
-  "audio/webm",
-  "audio/ogg",
-];
+export const TRANSCRIBED_NOTICE =
+  "Recording uploaded and transcribed. Check the transcript on this page, then extract the " +
+  "information and generate the FIR draft yourself: neither has been done.";
 
 function Upload() {
   const navigate = useNavigate();
   const {
     setCurrentCase,
     setTranscript,
-    setEntities,
-    setFirDraft,
     setLoading,
     setError,
     setSuccess,
@@ -33,35 +30,25 @@ function Upload() {
     reset,
   } = useStore();
 
-  // Arriving through the logo starts afresh: the current case is cleared
-  // here, once the navigation has really happened.
-  const location = useLocation();
-  const startNewCase = location.state?.newCase === true;
-  useEffect(() => {
-    if (startNewCase) reset();
-  }, [startNewCase, location.key, reset]);
-
   // Local state
   const [file, setFile] = useState(null);
   const [dragActive, setDragActive] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [transcriptResult, setTranscriptResult] = useState(null);
   const [processing, setProcessing] = useState(false);
+  // Set synchronously: a second press before the next render uploads nothing
+  const uploading = useRef(false);
 
   // Handle file selection
   const handleFileSelect = useCallback(
     (selectedFile) => {
       if (!selectedFile) return;
 
-      // Validate file type
-      if (!ACCEPTED_FORMATS.includes(selectedFile.type)) {
-        setError("Please upload a valid audio file (WAV, MP3, M4A, WebM, OGG)");
-        return;
-      }
-
-      // Validate file size (50MB max)
-      if (selectedFile.size > 50 * 1024 * 1024) {
-        setError("File size must be less than 50MB");
+      // By extension, as on the server (the browser's MIME type for the
+      // same file differs between systems)
+      const problem = checkAudioFile(selectedFile);
+      if (problem) {
+        setError(problem);
         return;
       }
 
@@ -106,9 +93,10 @@ function Upload() {
     [handleFileSelect],
   );
 
-  // Upload and process audio
+  // Upload and transcribe. Nothing else is started from here.
   const handleUpload = async () => {
-    if (!file) return;
+    if (!file || uploading.current) return;
+    uploading.current = true;
 
     setProcessing(true);
     setLoading(true);
@@ -119,15 +107,14 @@ function Upload() {
     let createdCaseId = null;
 
     try {
-      // Step 1: Upload and transcribe
       setUploadProgress(25);
       const uploadResult = await uploadAudio(file);
       createdCaseId = uploadResult.case_id;
 
-      setUploadProgress(50);
+      setUploadProgress(75);
       setTranscriptResult(uploadResult);
 
-      // Store case and transcript data
+      // Store case and transcript data (the case page loads both again)
       setCurrentCase({
         id: uploadResult.case_id,
         language: uploadResult.detected_language,
@@ -139,33 +126,16 @@ function Upload() {
         audio_filename: uploadResult.audio_filename,
       });
 
-      // Step 2: Extract entities
-      setUploadProgress(75);
-      const entitiesResult = await extractEntities(uploadResult.case_id);
-      setEntities(entitiesResult.entities);
-
-      // Step 3: Generate FIR
-      setUploadProgress(90);
-      const firResult = await generateFIR(uploadResult.case_id);
-      setFirDraft({
-        content: firResult.fir_content,
-        status: firResult.status,
-      });
-
       setUploadProgress(100);
-      setCurrentStep(4); // Move to review step
-      setSuccess("Audio processed successfully! FIR draft generated.");
-
-      // Navigate to review page
-      setTimeout(() => {
-        navigate(`/review/${uploadResult.case_id}`);
-      }, 1000);
+      setCurrentStep(2); // Transcribed: the officer checks it next
+      setFile(null);
+      setSuccess(TRANSCRIBED_NOTICE);
+      navigate(`/review/${uploadResult.case_id}`);
     } catch (error) {
       if (createdCaseId) {
         // The recording was saved and transcribed; only a later step failed.
-        // Continue on the case page, where that step can be run again.
-        // The message travels with the navigation: the case page shows it
-        // once the case has been loaded.
+        // Continue on the case page. The message travels with the
+        // navigation: the case page shows it once the case has been loaded.
         setFile(null);
         navigate(`/review/${createdCaseId}`, {
           state: {
@@ -176,6 +146,7 @@ function Upload() {
         setError(error.message);
       }
     } finally {
+      uploading.current = false;
       setProcessing(false);
       setLoading(false);
     }
@@ -258,9 +229,10 @@ function Upload() {
           Upload Audio Recording
         </h1>
         <p className="text-gray-600">
-          Upload a complaint audio recording in Hindi or English. The system
-          will automatically transcribe, extract entities, and generate an FIR
-          draft.
+          Upload a complaint audio recording in Hindi or English. It is
+          transcribed and opened as a new case; you then check the transcript,
+          extract the information and generate the FIR draft yourself. To
+          register a case first, use New Case.
         </p>
       </div>
 
@@ -354,7 +326,7 @@ function Upload() {
           <input
             type="file"
             id="audio-upload"
-            accept={ACCEPTED_FORMATS.join(",")}
+            accept={AUDIO_EXTENSIONS.join(",")}
             onChange={handleChange}
             className="hidden"
           />
@@ -428,7 +400,7 @@ function Upload() {
                   </p>
                 </div>
                 <p className="text-sm text-gray-400">
-                  Supported: WAV, MP3, M4A, WebM, OGG (max 50MB)
+                  Supported: {AUDIO_EXTENSIONS.join(", ")} (max 50MB)
                 </p>
               </div>
             </label>
@@ -451,14 +423,8 @@ function Upload() {
               ></div>
             </div>
             <div className="mt-2 text-sm text-gray-500 text-center">
-              {uploadProgress < 50 && "Transcribing audio..."}
-              {uploadProgress >= 50 &&
-                uploadProgress < 75 &&
-                "Extracting entities..."}
-              {uploadProgress >= 75 &&
-                uploadProgress < 100 &&
-                "Generating FIR draft..."}
-              {uploadProgress === 100 && "Complete!"}
+              {uploadProgress < 100 && "Uploading and transcribing audio… this can take a few minutes"}
+              {uploadProgress === 100 && "Transcribed."}
             </div>
           </div>
         )}
@@ -470,7 +436,7 @@ function Upload() {
               onClick={handleUpload}
               className="btn btn-primary px-8 py-3 text-lg"
             >
-              Process Audio & Generate FIR
+              Upload and Transcribe
             </button>
           </div>
         )}
@@ -515,9 +481,9 @@ function Upload() {
         <ol className="list-decimal list-inside space-y-2 text-sm text-gray-600">
           <li>Upload an audio recording of the complaint (Hindi or English)</li>
           <li>AI transcribes the audio using Whisper speech recognition</li>
-          <li>Named Entity Recognition extracts persons, locations, dates</li>
-          <li>FIR draft is generated using the official template</li>
-          <li>Review, edit, and approve the FIR</li>
+          <li>On the case page, check and correct the transcript</li>
+          <li>Extract persons, locations and dates when you choose to, and check them</li>
+          <li>Generate the FIR draft when you choose to, then review, edit and approve it</li>
           <li>Download the final FIR as PDF</li>
         </ol>
       </div>
