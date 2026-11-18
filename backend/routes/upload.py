@@ -25,7 +25,7 @@ from services.transcript_versions import (
 )
 from services.whisper_service import whisper_service, DeepgramNotConfiguredError
 from services.case_files import AUDIO_EXTENSIONS, audio_path_for_case, delete_case_and_files
-from services.case_status import ensure_not_approved
+from services.case_status import APPROVED_CASE_MESSAGE, ensure_not_approved
 from core.config import settings
 from core.errors import internal_error
 
@@ -395,6 +395,11 @@ async def correct_transcript(
 
     If ``text`` is exactly the current text, no version is created and the
     current version is returned with ``version_created`` = false.
+
+    When a version is created, an existing FIR draft returns to DRAFT in the
+    same transaction (its review no longer applies). The draft's text and
+    the extracted entities are kept; both become stale by their provenance
+    and must be regenerated and re-extracted before review or approval.
     """
     case_uuid = _case_uuid(case_id)
 
@@ -420,6 +425,9 @@ async def correct_transcript(
 
     if outcome.status == "no_transcript":
         raise HTTPException(status_code=404, detail="Transcript not found")
+
+    if outcome.status == "approved":
+        raise HTTPException(status_code=400, detail=APPROVED_CASE_MESSAGE)
 
     if outcome.status == "stale":
         raise HTTPException(

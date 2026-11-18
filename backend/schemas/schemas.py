@@ -300,7 +300,11 @@ class EntityCreate(EntityBase):
 
 
 class EntityResponse(EntityBase):
-    """Schema for entity response."""
+    """
+    Schema for entity response. The provenance fields were added
+    compatibly; they are computed from stored data only
+    (services/entity_provenance.py).
+    """
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
@@ -308,6 +312,16 @@ class EntityResponse(EntityBase):
     raw_entities: Optional[Any] = None
     created_at: datetime
     updated_at: datetime
+
+    source_transcript_id: Optional[UUID] = Field(
+        None, description="Transcript version the stored extraction read; null = unknown")
+    source_version_number: Optional[int] = Field(
+        None, description="Version number of source_transcript_id; null = unknown")
+    extracted_at: Optional[datetime] = Field(
+        None, description="UTC time the extraction finished; null = unknown")
+    is_stale: bool = Field(
+        True, description="False only when the extraction was made from the current "
+                          "transcript version; true when its source is unknown or older")
 
 
 class EntityUpdate(BaseModel):
@@ -331,7 +345,11 @@ class FIRDraftCreate(FIRDraftBase):
 
 
 class FIRDraftResponse(FIRDraftBase):
-    """Schema for FIR draft response."""
+    """
+    Schema for FIR draft response. The provenance fields were added
+    compatibly; is_stale is computed from stored data only
+    (services/entity_provenance.py).
+    """
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
@@ -342,6 +360,12 @@ class FIRDraftResponse(FIRDraftBase):
     approved_by: Optional[str] = None
     created_at: datetime
     updated_at: datetime
+
+    source_transcript_id: Optional[UUID] = Field(
+        None, description="Transcript version the draft was generated from; null = unknown")
+    is_stale: bool = Field(
+        True, description="False only when the draft was generated from the current "
+                          "transcript version; a stale draft cannot be reviewed or approved")
 
 
 class FIRDraftUpdate(BaseModel):
@@ -375,8 +399,13 @@ class AudioUploadResponse(BaseModel):
 # ============== NER Extraction Schemas ==============
 
 class NERExtractionRequest(BaseModel):
-    """Request schema for NER extraction (if manual trigger needed)."""
-    text: Optional[str] = None  # If provided, use this instead of stored transcript
+    """
+    Request schema for NER extraction. Extraction always reads the current
+    stored transcript: ``text`` is kept only so that a client still sending
+    it is refused (422) rather than silently ignored. It must be omitted or null.
+    """
+    text: Optional[str] = Field(
+        None, description="Not accepted: must be omitted or null (any other value is refused with 422)")
 
 
 class NERExtractionResponse(BaseModel):
@@ -468,3 +497,166 @@ class ErrorResponse(BaseModel):
     success: bool = False
     message: str
     detail: Optional[str] = None
+
+
+# ============== Case People Schemas ==============
+
+PERSON_NAME_MAX_LENGTH = 255
+CONFIRMED_BY_LABEL_MAX_LENGTH = 255
+
+
+class PersonOriginEnum(str, Enum):
+    """Where a case person came from. Set by the server only."""
+    EXTRACTED = "EXTRACTED"
+    OFFICER_ADDED = "OFFICER_ADDED"
+
+
+class PersonRoleEnum(str, Enum):
+    """Roles an officer can assign. Never assigned automatically."""
+    COMPLAINANT = "COMPLAINANT"
+    VICTIM = "VICTIM"
+    ACCUSED = "ACCUSED"
+    SUSPECT = "SUSPECT"
+    WITNESS = "WITNESS"
+    OTHER = "OTHER"
+
+
+def clean_text(value, limit: int, required: bool):
+    """
+    Trim surrounding whitespace; refuse non-text, control characters and
+    over-long values. Blank is refused when required, otherwise "not given".
+    """
+    if value is None:
+        if required:
+            raise ValueError("must not be null")
+        return None
+    if not isinstance(value, str):
+        raise ValueError("must be a string")
+    value = value.strip()
+    if not value:
+        if required:
+            raise ValueError("must not be blank")
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("must not contain control characters")
+    if len(value) > limit:
+        raise ValueError(f"must be at most {limit} characters")
+    return value
+
+
+class _PersonName(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., description=f"Display name, 1-{PERSON_NAME_MAX_LENGTH} characters "
+                                       "after trimming")
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _name(cls, value):
+        return clean_text(value, PERSON_NAME_MAX_LENGTH, required=True)
+
+
+class PersonCreate(_PersonName):
+    """
+    Add a person an officer entered. Only ``name`` is accepted: origin
+    (always OFFICER_ADDED), provenance, confirmation and roles cannot be
+    supplied here (unknown fields are refused with 422).
+    """
+
+
+class PersonUpdate(_PersonName):
+    """Change the display name of an officer-added person. Nothing else."""
+
+
+class PersonRoleAssignment(BaseModel):
+    """Assign one role to a person."""
+    model_config = ConfigDict(extra="forbid")
+
+    role: PersonRoleEnum
+
+
+class PersonConfirmRequest(BaseModel):
+    """
+    Confirm a person against the CURRENT transcript version, chosen by the
+    server. The version, time and any identity claim cannot be supplied
+    (unknown fields are refused with 422). The label is free text, recorded
+    as unauthenticated.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    confirmed_by_label: Optional[str] = Field(
+        None, description="Free-text label; unauthenticated, not an identity")
+
+    @field_validator("confirmed_by_label", mode="before")
+    @classmethod
+    def _label(cls, value):
+        return clean_text(value, CONFIRMED_BY_LABEL_MAX_LENGTH, required=False)
+
+
+class PeopleImportRequest(BaseModel):
+    """
+    Import takes no input: names are read only from the stored extraction.
+    Any field (for example a list of names) is refused with 422.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+
+class PersonResponse(BaseModel):
+    """
+    A case person. Computed fields use stored data only:
+
+    - ``is_stale``: for EXTRACTED people, true unless the person was
+      extracted from the current transcript version. Always false for
+      OFFICER_ADDED people, to whom extraction staleness does not apply.
+    - ``is_confirmation_current``: true only when the person was confirmed
+      against the current transcript version; false when unconfirmed or
+      confirmed against an older version (the old confirmation is kept).
+    - ``confirmed_by_identity_assurance``: UNAUTHENTICATED whenever a
+      confirmation exists; the label is never proof of identity.
+    - ``roles`` are independent of confirmation.
+    """
+    id: UUID
+    case_id: UUID
+    name: str
+    origin: PersonOriginEnum
+    extracted_from_transcript_id: Optional[UUID] = None
+    roles: List[PersonRoleEnum] = Field(default_factory=list)
+    confirmed_against_transcript_id: Optional[UUID] = None
+    confirmed_at: Optional[datetime] = None
+    confirmed_by_label: Optional[str] = None
+    confirmed_by_identity_assurance: Optional[str] = None
+    is_confirmation_current: bool = False
+    is_stale: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class PeopleListResponse(BaseModel):
+    """All people of a case, oldest first."""
+    case_id: UUID
+    current_transcript_id: Optional[UUID] = Field(
+        None, description="The current transcript version; null when the case has none")
+    people: List[PersonResponse]
+
+
+class PeopleImportResponse(BaseModel):
+    """
+    Result of importing the AI-extracted names of the current extraction.
+    ``people`` are the EXTRACTED people of ``source_transcript_id``, whether
+    created now or by an earlier import (``already_imported``).
+    ``skipped_count`` and ``unverified_count`` describe the stored entries.
+    """
+    success: bool
+    case_id: UUID
+    source_transcript_id: UUID
+    already_imported: bool
+    created_count: int
+    skipped_count: int = Field(
+        0, description="Extracted entries that are not a usable name (blank, not text, "
+                       "too long or containing control characters); nothing was created for them")
+    unverified_count: int = Field(
+        0, description="Usable entries not backed by an AI-produced person-name span of the "
+                       "source transcript version (for example a name an officer typed or "
+                       "changed in the entity record). Nothing was created for them; an officer "
+                       "adds such a person explicitly")
+    people: List[PersonResponse]

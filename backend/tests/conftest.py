@@ -86,20 +86,36 @@ def db():
 
 @pytest.fixture()
 def make_case(db):
-    """Create a synthetic case with transcript (and optionally entities)."""
+    """
+    Create a synthetic case with transcript (and optionally entities).
+
+    Entities are recorded as extracted from the case's transcript (version
+    1), as the extraction route stores them. ``legacy_entities=True`` stores
+    them with unknown (NULL) provenance instead, like rows that existed
+    before provenance was recorded.
+    """
+    from datetime import datetime, timezone
+
     from models.models import Case, Entity, LanguageEnum, Transcript, TranscriptOrigin
 
-    def _make(language="en", entities=None, text="Synthetic transcript.", case_id=None):
+    def _make(language="en", entities=None, text="Synthetic transcript.", case_id=None,
+              legacy_entities=False):
         case = Case(language=LanguageEnum(language))
         if case_id is not None:
             case.id = case_id
         db.add(case)
         db.flush()
-        db.add(Transcript(
+        transcript = Transcript(
             case_id=case.id, version_number=1, origin=TranscriptOrigin.ASR_ORIGINAL,
             text=text, audio_filename="synthetic.wav",
-        ))
+        )
+        db.add(transcript)
+        db.flush()
         if entities is not None:
+            provenance = {} if legacy_entities else {
+                "source_transcript_id": transcript.id,
+                "extracted_at": datetime.now(timezone.utc).replace(tzinfo=None),
+            }
             db.add(Entity(
                 case_id=case.id,
                 person_names=entities.get("person_names", []),
@@ -107,6 +123,7 @@ def make_case(db):
                 dates=entities.get("dates", []),
                 incident=entities.get("incident", ""),
                 raw_entities=[],
+                **provenance,
             ))
         db.commit()
         return case

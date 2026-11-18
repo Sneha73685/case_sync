@@ -336,7 +336,7 @@ def test_every_route_returns_only_the_generic_body_on_an_unexpected_failure(capl
             caplog.clear()
             with caplog.at_level(logging.DEBUG):
                 response = strict_client.request(
-                    method, path.format(case_id=uuid4()),
+                    method, path.format(case_id=uuid4(), person_id=uuid4(), role="WITNESS"),
                     json={"content": "x", "status": "REVIEWED"},
                 )
             label = f"{method} {path}"

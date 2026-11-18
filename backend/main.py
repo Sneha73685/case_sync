@@ -20,7 +20,7 @@ from core.errors import INTERNAL_ERROR_MESSAGE, describe_error_location
 from database import init_db
 
 # Import routers
-from routes import upload, ner, fir, review, pdf
+from routes import upload, ner, fir, review, pdf, people
 from services.whisper_service import whisper_service
 
 logging.basicConfig(
@@ -178,6 +178,12 @@ app.include_router(
     pdf.router,
     prefix="/api/pdf",
     tags=["PDF Generation"]
+)
+
+app.include_router(
+    people.router,
+    prefix="/api/people",
+    tags=["Case People"]
 )
 
 

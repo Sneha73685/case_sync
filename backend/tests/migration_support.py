@@ -15,8 +15,11 @@ BASELINE = "0001_baseline"
 TRANSCRIPT_VERSIONS = "0002_transcript_versions"
 PROVENANCE = "0003_transcript_provenance"
 REGISTRATION = "0004_case_registration"
-HEAD = REGISTRATION  # the newest revision; update when one is added
-APP_TABLES = {"cases", "transcripts", "entities", "fir_drafts"}
+PEOPLE = "0005_case_people"
+HEAD = PEOPLE  # the newest revision; update when one is added
+APP_TABLES = {"cases", "transcripts", "entities", "fir_drafts"}  # the baseline tables
+PEOPLE_TABLES = {"case_people", "case_person_roles"}  # added by 0005_case_people
+PEOPLE_TRIGGERS = {"case_people_reject_provenance_update"}  # added by 0005_case_people
 
 # The schema every installation had before migrations were introduced:
 # exactly what create_all() wrote to SQLite from the pre-versioning models.

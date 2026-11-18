@@ -12,6 +12,7 @@ local `alembic/` folder would shadow the installed Alembic package.
 | `versions/0002_transcript_versions.py` | Turns each `transcripts` row into one immutable version (M1.2). SQLite only |
 | `versions/0003_entity_and_draft_transcript_provenance.py` | Revision `0003_transcript_provenance`: lets `entities` and `fir_drafts` record the transcript version they were derived from (M1.4). SQLite only |
 | `versions/0004_case_registration.py` | Adds nullable registration columns to `cases`, so a case can be registered without audio (Phase 2.1). SQLite only |
+| `versions/0005_case_people.py` | Adds `case_people` and `case_person_roles`: extracted and officer-added people, officer-assigned roles and confirmation against a transcript version (Phase 2.3). SQLite only |
 
 Run every command from `backend/`. The database URL and the `.env` file are
 both resolved relative to the working directory, so a command run from
@@ -20,12 +21,15 @@ anywhere else would act on a different (new, empty) database.
 ## Current status
 
 - Revisions `0001_baseline`, `0002_transcript_versions`,
-  `0003_transcript_provenance` and `0004_case_registration` exist and are
-  tested (`tests/test_migrations.py`, `tests/test_transcript_versions.py`,
-  `tests/test_transcript_provenance.py`,
-  `tests/test_case_registration_migration.py`), on disposable databases only.
-- **`backend/casesync.db` is at `0003_transcript_provenance`, one revision
-  behind head.** `0004_case_registration` has NOT been applied to it. It must
+  `0003_transcript_provenance`, `0004_case_registration` and
+  `0005_case_people` exist and are tested (`tests/test_migrations.py`,
+  `tests/test_transcript_versions.py`, `tests/test_transcript_provenance.py`,
+  `tests/test_case_registration_migration.py`,
+  `tests/test_case_people_migration.py`), on disposable databases only.
+- **`backend/casesync.db` is at `0003_transcript_provenance`, two revisions
+  behind head.** Neither `0004_case_registration` nor `0005_case_people` has
+  been applied to it; both must be, after a verified backup, before the
+  application code that uses them runs against it. It must
   be backed up (verified) and upgraded by the owner before the application
   code that reads the registration columns runs against it: otherwise every
   query on `cases` fails with "no such column". It was adopted (verified against the baseline, backed up and
@@ -35,7 +39,7 @@ anywhere else would act on a different (new, empty) database.
   backup, with its existing rows preserved.
   No other installation (Docker volume, PostgreSQL) has been touched; each
   still needs its own adoption.
-- **The models describe the `0004` schema.** The application cannot read
+- **The models describe the `0005` schema.** The application cannot read
   or write cases in a database that is still at `0003`, entities or FIR
   drafts in one at `0002`, nor transcripts in one at the pre-migration
   schema: such a database must be adopted (below) and upgraded to head
@@ -143,6 +147,34 @@ anywhere else would act on a different (new, empty) database.
   (SQLite 3.35 or later). It is refused, changing nothing, while any case
   holds registration data, and on an older SQLite (no table rebuild is
   attempted). Otherwise restore from a backup.
+
+## Case people (`0005_case_people`)
+
+- New table `case_people`: `id`, `case_id`, `name`, `origin`
+  (`EXTRACTED` or `OFFICER_ADDED`), `extracted_from_transcript_id`,
+  `confirmed_against_transcript_id`, `confirmed_at`, `confirmed_by_label`,
+  `created_at`, `updated_at`. `case_id` references `cases` with
+  `ON DELETE CASCADE`. Both transcript references are composite foreign
+  keys `(case_id, <id>)` to `transcripts (case_id, id)` with
+  `ON DELETE RESTRICT` (the `0003` pattern), so they can only name a
+  version of the same case.
+- CHECKs: origin is one of the two values; an extraction source is present
+  exactly when the origin is `EXTRACTED`; the name is 1-255 characters with
+  no surrounding spaces; the confirmation version and time are NULL
+  together or set together; a label exists only with a confirmation.
+- Trigger `case_people_reject_provenance_update`: a person's case, origin
+  and extraction source, and an extracted person's name, cannot be updated.
+  The model creates the identical trigger for `create_all()`.
+- New table `case_person_roles`: `id`, `person_id` (`ON DELETE CASCADE`),
+  `role` (CHECK: `COMPLAINANT`, `VICTIM`, `ACCUSED`, `SUSPECT`, `WITNESS`,
+  `OTHER`), `created_at`; UNIQUE `(person_id, role)`.
+- No existing table is changed and no row is created: there is no
+  backfill, and no person is inferred from stored extractions. Foreign
+  keys, row counts and the three transcript triggers are checked before and
+  after.
+- Downgrade to `0004` drops both tables and the trigger. It is refused,
+  changing nothing, while either table holds any row; otherwise restore
+  from a backup.
 
 ## Fresh installations
 

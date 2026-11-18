@@ -91,8 +91,6 @@ PROHIBITED_ON_APPROVED = {
     "transcript correction": lambda c, i: c.put(
         f"/api/upload/transcript/{i}", data={"text": "Changed transcript.", "base_version": "1"}),
     "entity re-extraction": lambda c, i: c.post(f"/api/ner/extract/{i}"),
-    "entity re-extraction from text": lambda c, i: c.post(
-        f"/api/ner/extract/{i}", json={"text": "Other text."}),
     "entity edit": lambda c, i: c.put(f"/api/ner/entities/{i}", json={"person_names": ["Changed"]}),
     "entity deletion": lambda c, i: c.delete(f"/api/ner/entities/{i}"),
     "FIR generation": lambda c, i: c.post(f"/api/fir/generate/{i}"),
@@ -120,6 +118,34 @@ def test_approved_case_cannot_be_changed(client, db, approved_case, operation):
 
     assert response.status_code == 400
     assert response.json() == APPROVED_DETAIL
+    assert snapshot(db, approved_case.id) == before
+    assert before[0] == CaseStatusEnum.APPROVED
+
+
+@pytest.mark.parametrize("text", ["Other text.", "", "   "])
+def test_extraction_text_is_refused_with_422_even_for_an_approved_case(
+        client, db, approved_case, monkeypatch, text):
+    """
+    Client-supplied text is refused (422) before anything else is checked,
+    so an approved case answers 422 too. Nothing runs and nothing changes;
+    extraction without text is still refused by the approval lock (above).
+    """
+    from services.ner_service import ner_service
+
+    calls = []
+
+    async def recorder(*args, **kwargs):
+        calls.append(True)
+        return {}
+
+    monkeypatch.setattr(ner_service, "extract_entities", recorder)
+    before = snapshot(db, approved_case.id)
+
+    response = client.post(f"/api/ner/extract/{approved_case.id}", json={"text": text})
+
+    assert response.status_code == 422
+    assert "current stored transcript" in response.json()["detail"]
+    assert calls == []
     assert snapshot(db, approved_case.id) == before
     assert before[0] == CaseStatusEnum.APPROVED
 
@@ -196,6 +222,15 @@ def test_every_mutating_route_is_covered_by_the_approval_tests(client):
         ("delete", "/api/pdf/{case_id}"),
         ("patch", "/api/review/case/{case_id}"),
         ("post", "/api/upload/audio/{case_id}"),
+        # People routes need a person: their approval locks are tested in
+        # tests/test_case_people.py (test_approved_case_people_cannot_be_changed)
+        ("post", "/api/people/{case_id}"),
+        ("post", "/api/people/{case_id}/import"),
+        ("put", "/api/people/{case_id}/{person_id}"),
+        ("delete", "/api/people/{case_id}/{person_id}"),
+        ("post", "/api/people/{case_id}/{person_id}/roles"),
+        ("delete", "/api/people/{case_id}/{person_id}/roles/{role}"),
+        ("post", "/api/people/{case_id}/{person_id}/confirm"),
     }
     schema = client.get("/openapi.json").json()
     mutating = {

@@ -9,6 +9,10 @@ Tables:
   transcript version they were extracted from
 - FIRDraft: Generated FIR content with review status, with the transcript
   version it was generated from
+- CasePerson: A person of a case, either extracted (with the transcript
+  version extracted from) or added by an officer, with an optional officer
+  confirmation against a transcript version
+- CasePersonRole: A role an officer assigned to a case person
 """
 
 import uuid
@@ -19,6 +23,7 @@ from sqlalchemy import (
     UniqueConstraint, event
 )
 from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import object_session, relationship
 import enum
 
@@ -132,7 +137,16 @@ class Case(Base):
         uselist=False,
         cascade="all, delete-orphan"
     )
-    
+    # People of the case (0005_case_people). Declared so that deleting the
+    # case deletes them (and their roles) before its transcript versions,
+    # which their provenance refers to with ON DELETE RESTRICT.
+    people = relationship(
+        "CasePerson",
+        back_populates="case",
+        order_by="CasePerson.created_at",
+        cascade="all, delete-orphan"
+    )
+
     @property
     def transcript(self):
         """The current (highest-numbered) transcript version, or None."""
@@ -569,3 +583,251 @@ class FIRDraft(Base):
     
     def __repr__(self):
         return f"<FIRDraft(id={self.id}, case_id={self.case_id}, status={self.status})>"
+
+
+# ============== Case people and roles (0005_case_people) ==============
+
+class PersonOrigin(str, enum.Enum):
+    """
+    Where a case person came from. Stored as text and constrained by the
+    database to exactly these values.
+    """
+    # Produced by the AI extraction: an Entity.person_names entry backed by
+    # an AI-produced person-name span in Entity.raw_entities (regex output
+    # or promoted model output) of the transcript version recorded with it.
+    # A name an officer typed or changed in the entity record is never
+    # EXTRACTED (see services/case_people.ai_backed_names).
+    EXTRACTED = "EXTRACTED"
+    # Typed in by an officer. Has no extraction source.
+    OFFICER_ADDED = "OFFICER_ADDED"
+
+
+class PersonRole(str, enum.Enum):
+    """
+    Roles an officer can assign to a case person. Only an officer assigns a
+    role: nothing assigns one automatically (not from extraction, the order
+    of names, or anything else).
+    """
+    COMPLAINANT = "COMPLAINANT"
+    VICTIM = "VICTIM"
+    ACCUSED = "ACCUSED"
+    SUSPECT = "SUSPECT"
+    WITNESS = "WITNESS"
+    OTHER = "OTHER"
+
+
+PERSON_NAME_MAX_LENGTH = 255
+CONFIRMED_BY_LABEL_MAX_LENGTH = 255
+
+
+class ImmutablePersonProvenanceError(RuntimeError):
+    """Raised when code tries to change what a case person's origin records."""
+
+
+class CasePerson(Base):
+    """
+    One person associated with a case.
+
+    - ``origin`` EXTRACTED: created from a stored extraction's person names.
+      ``extracted_from_transcript_id`` is the transcript version that
+      extraction read (required), and ``name`` is the extracted name.
+    - ``origin`` OFFICER_ADDED: typed in by an officer. No extraction source.
+
+    ``case_id``, ``origin`` and ``extracted_from_transcript_id`` never change
+    after creation, nor does the name of an EXTRACTED person (an ORM guard
+    below and a database trigger reject it).
+
+    Confirmation (``confirmed_against_transcript_id``, ``confirmed_at``,
+    ``confirmed_by_label``) records that an officer explicitly confirmed the
+    person against one transcript version. It is current only while that
+    version is the current one; a later correction makes it stale without
+    erasing it. ``confirmed_by_label`` is unauthenticated free text, never an
+    identity. Neither extraction nor any other automatic step sets it.
+    """
+    __tablename__ = "case_people"
+    __table_args__ = (
+        # Both transcript references must be versions of this same case.
+        ForeignKeyConstraint(
+            ["case_id", "extracted_from_transcript_id"],
+            ["transcripts.case_id", "transcripts.id"],
+            name="fk_case_people_extracted_from_transcript",
+            ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["case_id", "confirmed_against_transcript_id"],
+            ["transcripts.case_id", "transcripts.id"],
+            name="fk_case_people_confirmed_against_transcript",
+            ondelete="RESTRICT"),
+        CheckConstraint(
+            "origin IN ('EXTRACTED', 'OFFICER_ADDED')",
+            name="ck_case_people_origin_valid"),
+        CheckConstraint(
+            "(origin = 'EXTRACTED') = (extracted_from_transcript_id IS NOT NULL)",
+            name="ck_case_people_source_only_when_extracted"),
+        CheckConstraint(
+            "length(name) BETWEEN 1 AND 255 AND name = trim(name)",
+            name="ck_case_people_name_valid"),
+        CheckConstraint(
+            "(confirmed_against_transcript_id IS NULL) = (confirmed_at IS NULL)",
+            name="ck_case_people_confirmation_complete"),
+        CheckConstraint(
+            "confirmed_by_label IS NULL OR (confirmed_at IS NOT NULL "
+            "AND length(confirmed_by_label) BETWEEN 1 AND 255)",
+            name="ck_case_people_label_only_when_confirmed"),
+    )
+
+    id = Column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        index=True
+    )
+    case_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cases.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True
+    )
+    name = Column(
+        String(255),
+        nullable=False,
+        comment="Display name, trimmed; for EXTRACTED people the extracted name"
+    )
+    # No default: whoever creates a person must state where it came from.
+    origin = Column(
+        String(16),
+        nullable=False,
+        comment="EXTRACTED or OFFICER_ADDED"
+    )
+    extracted_from_transcript_id = Column(
+        UUID(as_uuid=True),
+        nullable=True,
+        comment="Transcript version the extraction read; set only for EXTRACTED"
+    )
+    confirmed_against_transcript_id = Column(
+        UUID(as_uuid=True),
+        nullable=True,
+        comment="Transcript version an officer confirmed the person against; NULL = unconfirmed"
+    )
+    confirmed_at = Column(
+        DateTime,
+        nullable=True,
+        comment="Server time (UTC) of the confirmation"
+    )
+    confirmed_by_label = Column(
+        String(255),
+        nullable=True,
+        comment="Free-text label typed at confirmation; unauthenticated, not an identity"
+    )
+    created_at = Column(
+        DateTime,
+        default=datetime.utcnow,
+        nullable=False
+    )
+    updated_at = Column(
+        DateTime,
+        default=datetime.utcnow,
+        onupdate=datetime.utcnow,
+        nullable=False
+    )
+
+    case = relationship("Case", back_populates="people")
+    roles = relationship(
+        "CasePersonRole",
+        back_populates="person",
+        order_by="CasePersonRole.created_at",
+        cascade="all, delete-orphan"
+    )
+
+    # One direction only, no backref, not view-only: see Entity.source_transcript.
+    extracted_from_transcript = relationship(
+        "Transcript",
+        primaryjoin="CasePerson.extracted_from_transcript_id == Transcript.id",
+        foreign_keys=[extracted_from_transcript_id]
+    )
+    confirmed_against_transcript = relationship(
+        "Transcript",
+        primaryjoin="CasePerson.confirmed_against_transcript_id == Transcript.id",
+        foreign_keys=[confirmed_against_transcript_id]
+    )
+
+    def __repr__(self):
+        return f"<CasePerson(id={self.id}, case_id={self.case_id}, origin={self.origin})>"
+
+
+@event.listens_for(CasePerson, "before_update")
+def _reject_person_provenance_update(_mapper, _connection, target):
+    """Application-level guard; the trigger below is the database-level one."""
+    state = sa_inspect(target)
+
+    def changed(key):
+        return state.attrs[key].history.has_changes()
+
+    # When origin is unchanged, its current value is the stored one.
+    if any(changed(key) for key in ("case_id", "origin", "extracted_from_transcript_id")) or (
+            changed("name") and target.origin == PersonOrigin.EXTRACTED.value):
+        raise ImmutablePersonProvenanceError(
+            "A case person's case, origin and extraction source (and an extracted "
+            "person's name) cannot be changed; add another person instead."
+        )
+
+
+# Database-level safeguard (SQLite). Migration 0005_case_people creates the
+# same trigger; a test keeps the definitions identical.
+CASE_PEOPLE_TRIGGER_IMMUTABLE_PROVENANCE = """\
+CREATE TRIGGER case_people_reject_provenance_update
+BEFORE UPDATE ON case_people
+WHEN NEW.case_id IS NOT OLD.case_id
+  OR NEW.origin IS NOT OLD.origin
+  OR NEW.extracted_from_transcript_id IS NOT OLD.extracted_from_transcript_id
+  OR (OLD.origin = 'EXTRACTED' AND NEW.name IS NOT OLD.name)
+BEGIN
+    SELECT RAISE(ABORT, 'case person origin and extraction source are immutable');
+END"""
+
+event.listen(
+    CasePerson.__table__,
+    "after_create",
+    DDL(CASE_PEOPLE_TRIGGER_IMMUTABLE_PROVENANCE).execute_if(dialect="sqlite"),
+)
+
+
+class CasePersonRole(Base):
+    """
+    One role an officer assigned to a case person. A person can hold several
+    roles, each at most once. A role says nothing about confirmation: an
+    assigned role does not mean the person is confirmed.
+    """
+    __tablename__ = "case_person_roles"
+    __table_args__ = (
+        UniqueConstraint("person_id", "role", name="uq_case_person_roles_person_id_role"),
+        CheckConstraint(
+            "role IN ('COMPLAINANT', 'VICTIM', 'ACCUSED', 'SUSPECT', 'WITNESS', 'OTHER')",
+            name="ck_case_person_roles_role_valid"),
+    )
+
+    id = Column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        index=True
+    )
+    person_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("case_people.id", ondelete="CASCADE"),
+        nullable=False
+    )
+    role = Column(
+        String(16),
+        nullable=False,
+        comment="COMPLAINANT, VICTIM, ACCUSED, SUSPECT, WITNESS or OTHER"
+    )
+    created_at = Column(
+        DateTime,
+        default=datetime.utcnow,
+        nullable=False
+    )
+
+    person = relationship("CasePerson", back_populates="roles")
+
+    def __repr__(self):
+        return f"<CasePersonRole(person_id={self.person_id}, role={self.role})>"

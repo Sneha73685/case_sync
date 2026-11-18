@@ -18,8 +18,9 @@ from uuid import UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from models.models import IdentityAssurance, Transcript, TranscriptOrigin
+from models.models import FIRDraft, IdentityAssurance, Transcript, TranscriptOrigin
 from schemas.schemas import TranscriptResponse
+from services.case_status import is_approved, return_to_draft
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +179,8 @@ class CorrectionOutcome(NamedTuple):
                        nothing was stored. ``current_version`` is the actual
                        current version number.
     - "no_transcript": the case has no transcript.
+    - "approved":      the case was approved before the correction could be
+                       stored; nothing was stored.
     """
     status: str
     version: Optional[Transcript] = None
@@ -203,7 +206,16 @@ def create_correction(
     Identical text is detected by plain string equality with the stored
     text: no trimming, case folding or Unicode normalisation.
 
-    This function commits the single insert itself, or rolls back.
+    An existing FIR draft was generated from an earlier version, so its
+    review (or rejection) no longer applies: it returns to DRAFT with the
+    reviewer cleared (services.case_status.return_to_draft). Its text,
+    provenance and the entities are not changed: both are now stale by
+    their provenance, and only an explicit regeneration replaces the draft.
+
+    The new version and the draft invalidation are committed together in
+    one transaction, or rolled back together. The flush of the new version
+    takes SQLite's write lock first, so the approval state and the draft are
+    read inside that transaction: a case approved meanwhile is refused.
     """
     current = get_current_transcript(db, case_id)
     if current is None:
@@ -226,6 +238,13 @@ def create_correction(
     )
     db.add(correction)
     try:
+        db.flush()
+        if is_approved(db, case_id):
+            db.rollback()
+            return CorrectionOutcome("approved", current_version=current.version_number)
+        fir_draft = db.query(FIRDraft).filter(FIRDraft.case_id == case_id).first()
+        if fir_draft is not None:
+            return_to_draft(db, fir_draft)
         db.commit()
     except IntegrityError:
         # Another request stored version n + 1 first: UNIQUE (case_id,

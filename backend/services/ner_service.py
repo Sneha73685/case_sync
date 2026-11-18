@@ -68,6 +68,14 @@ class NERService:
       input text, its source ('model' or 'regex') and, for the model, its
       confidence score, so it can be traced back to the transcript.
     - Low-confidence model output is recorded but not promoted.
+
+    Known limitation (pre-existing, unchanged): person_names, locations and
+    dates are de-duplicated by exact string. Two distinct people with the
+    same name become ONE person_names entry, although raw_entities keeps
+    every span. People import (routes/people.py) keeps the entries that
+    reach person_names separate and treats each extracted name as backing
+    one entry, so it cannot recover a second person whose identical name
+    was collapsed here; an officer adds that person explicitly.
     """
 
     def __init__(self):

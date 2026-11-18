@@ -21,7 +21,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from migration_support import (
-    APP_TABLES, BACKEND_DIR, BASELINE, BASELINE_DDL, HEAD, TRANSCRIPT_VERSIONS,
+    APP_TABLES, BACKEND_DIR, BASELINE, BASELINE_DDL, HEAD, PEOPLE_TABLES, PEOPLE_TRIGGERS,
+    TRANSCRIPT_VERSIONS,
     build_legacy_database, config, connect, objects, revision, schema,
     without_version_table,
 )
@@ -172,8 +173,10 @@ def test_empty_database_migrates_to_head(head):
     snapshot = schema(head)
 
     assert revision(head) == [HEAD]
-    assert set(snapshot["tables"]) == APP_TABLES | {"alembic_version"}
-    assert {name for kind, name in snapshot["objects"] if kind == "trigger"} == TRIGGERS
+    assert set(snapshot["tables"]) == APP_TABLES | PEOPLE_TABLES | {"alembic_version"}
+    # The head schema also has the case_people trigger of 0005_case_people
+    assert {name for kind, name in snapshot["objects"] if kind == "trigger"} == \
+        TRIGGERS | PEOPLE_TRIGGERS
     assert not [key for key in snapshot["objects"] if key[0] == "view"]
 
 
@@ -366,7 +369,7 @@ def test_triggers_are_created_after_the_backfill(legacy):
     trigger creation is the last statement of upgrade().
     """
     command.upgrade(config(legacy), "head")
-    assert {name for kind, name in objects(legacy) if kind == "trigger"} == TRIGGERS
+    assert {name for kind, name in objects(legacy) if kind == "trigger"} == TRIGGERS | PEOPLE_TRIGGERS
 
     source = pyinspect.getsource(_migration_module().upgrade)
     statements = [line.strip() for line in source.splitlines()
@@ -1096,7 +1099,7 @@ def test_create_all_builds_the_triggers_too(tmp_path):
         assert connection.execute(text("SELECT text FROM transcripts")).scalar() == "synthetic v1"
     engine.dispose()
 
-    assert {name for kind, name in objects(path) if kind == "trigger"} == TRIGGERS
+    assert {name for kind, name in objects(path) if kind == "trigger"} == TRIGGERS | PEOPLE_TRIGGERS
 
 
 def test_trigger_ddl_is_identical_after_migration_and_after_create_all(head, tmp_path):
@@ -1106,7 +1109,7 @@ def test_trigger_ddl_is_identical_after_migration_and_after_create_all(head, tmp
     def triggers(database):
         return {key: ddl for key, ddl in objects(database).items() if key[0] == "trigger"}
 
-    assert set(name for _kind, name in triggers(head)) == TRIGGERS
+    assert set(name for _kind, name in triggers(head)) == TRIGGERS | PEOPLE_TRIGGERS
     assert triggers(head) == triggers(path)
 
 

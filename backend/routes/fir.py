@@ -16,12 +16,19 @@ from schemas.schemas import (
 )
 from services.fir_service import fir_service
 from services.case_status import ensure_not_approved, return_to_draft
+from services.entity_provenance import fir_draft_response, is_stale_source
 from core.errors import internal_error
 
 logger = logging.getLogger(__name__)
 
 
 router = APIRouter()
+
+STALE_ENTITIES_MESSAGE = (
+    "The extracted information was not extracted from the current transcript version "
+    "(or its source is unknown). Re-extract it from the current transcript, then generate "
+    "the FIR draft. Nothing was changed."
+)
 
 
 def _generate_and_store(
@@ -67,6 +74,12 @@ def _generate_and_store(
             detail="Entities not found. Please run entity extraction first."
         )
 
+    # The draft is generated only from entities extracted from the current
+    # transcript version; its provenance is that version.
+    source_id = entity.source_transcript_id
+    if is_stale_source(db, case_uuid, source_id):
+        raise HTTPException(status_code=409, detail=STALE_ENTITIES_MESSAGE)
+
     # Prepare entity data
     entities_data = {
         'person_names': list(entity.person_names or []),
@@ -96,17 +109,28 @@ def _generate_and_store(
     except Exception as e:
         raise internal_error(logger, "FIR generation", e)
 
-    # Draft and case status are stored together, in one transaction
+    # Draft, its provenance and case status are stored together, in one
+    # transaction. Provenance is set only here, never by an edit.
     if existing_fir:
         existing_fir.content = fir_content
+        existing_fir.source_transcript_id = source_id
         return_to_draft(db, existing_fir)
     else:
         db.add(FIRDraft(
             case_id=case_uuid,
             content=fir_content,
-            status=CaseStatusEnum.DRAFT
+            status=CaseStatusEnum.DRAFT,
+            source_transcript_id=source_id
         ))
         case.status = CaseStatusEnum.DRAFT
+
+    # Checked again inside the write transaction (the flush takes SQLite's
+    # write lock): a correction committed since the check above means the
+    # draft would not be from the current version. Nothing is stored.
+    db.flush()
+    if is_stale_source(db, case_uuid, source_id):
+        db.rollback()
+        raise HTTPException(status_code=409, detail=STALE_ENTITIES_MESSAGE)
     db.commit()
 
     return FIRGenerateResponse(
@@ -133,6 +157,10 @@ async def generate_fir(
     A case that already has a draft is refused with 409 and nothing is
     changed: the draft may have been edited. Use the regenerate route to
     replace a draft deliberately. An approved case is refused with 400.
+
+    Entities that were not extracted from the current transcript version
+    (older or unknown provenance) are refused with 409: re-extract first.
+    The draft records the transcript version it was generated from.
 
     Args:
         case_id: UUID of the case
@@ -172,7 +200,7 @@ async def get_fir_draft(
             detail="FIR draft not found. Please generate FIR first."
         )
 
-    return fir_draft
+    return fir_draft_response(db, fir_draft)
 
 
 @router.put("/draft/{case_id}", response_model=FIRDraftResponse)
@@ -222,7 +250,7 @@ async def update_fir_draft(
     db.commit()
     db.refresh(fir_draft)
 
-    return fir_draft
+    return fir_draft_response(db, fir_draft)
 
 
 @router.post("/regenerate/{case_id}", response_model=FIRGenerateResponse)
@@ -234,7 +262,8 @@ async def regenerate_fir(
     """
     Regenerate FIR draft (overwrites existing, including any edits made to it).
     Use after entity corrections. The new draft is in DRAFT status and must
-    be reviewed again. An approved case is refused with 400.
+    be reviewed again. An approved case is refused with 400. Stale entities
+    are refused with 409, as for generate; the draft's provenance is updated.
 
     Args:
         case_id: UUID of the case

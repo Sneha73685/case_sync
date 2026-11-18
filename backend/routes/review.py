@@ -14,15 +14,22 @@ from database import get_db
 from models.models import Case, FIRDraft, CaseStatusEnum, Entity, Transcript
 from services.case_files import delete_case_and_files
 from services.case_status import ensure_not_approved, return_to_draft
+from services.entity_provenance import entity_response, fir_draft_response, is_stale_source
 from services.transcript_versions import current_transcript_response
 from schemas.schemas import (
     ReviewStatusUpdate, ReviewResponse, CaseResponse, CaseListItem, CaseListResponse,
-    CaseDetailResponse, FIRDraftResponse, EntityResponse, TranscriptResponse,
+    CaseDetailResponse, FIRDraftResponse, TranscriptResponse,
     DashboardStats, FIREditRequest, CaseRegistrationCreate, CaseRegistrationUpdate
 )
 
 
 router = APIRouter()
+
+STALE_DRAFT_MESSAGE = (
+    "This FIR draft was not generated from the current transcript version (or its source "
+    "is unknown), so it cannot be reviewed or approved. Re-extract the information from the "
+    "current transcript and regenerate the draft, then review it again. Nothing was changed."
+)
 
 
 @router.put("/status/{case_id}", response_model=ReviewResponse)
@@ -35,6 +42,11 @@ async def update_case_status(
     Update case and FIR status.
 
     Status lifecycle: DRAFT → REVIEWED → APPROVED
+
+    A draft can become REVIEWED or APPROVED only when it was generated from
+    the current transcript version. A draft with older or unknown (NULL)
+    provenance is refused with 409 and nothing changes: regenerate it from
+    entities extracted from the current transcript, then review it again.
 
     Args:
         case_id: UUID of the case
@@ -87,6 +99,12 @@ async def update_case_status(
             detail="The FIR draft must be reviewed before it can be approved"
         )
 
+    # Review and approval are of a draft generated from the current
+    # transcript version, never of one whose source is older or unknown.
+    needs_current_source = new_status in (CaseStatusEnum.REVIEWED, CaseStatusEnum.APPROVED)
+    if needs_current_source and is_stale_source(db, case_uuid, fir_draft.source_transcript_id):
+        raise HTTPException(status_code=409, detail=STALE_DRAFT_MESSAGE)
+
     # Update case status
     case.status = new_status
 
@@ -109,6 +127,14 @@ async def update_case_status(
 
     if status_update.notes:
         fir_draft.officer_notes = status_update.notes
+
+    # Checked again inside the write transaction (the flush takes SQLite's
+    # write lock): a correction committed since the check above makes the
+    # draft stale, and nothing is stored.
+    db.flush()
+    if needs_current_source and is_stale_source(db, case_uuid, fir_draft.source_transcript_id):
+        db.rollback()
+        raise HTTPException(status_code=409, detail=STALE_DRAFT_MESSAGE)
 
     db.commit()
     db.refresh(case)
@@ -183,7 +209,7 @@ async def edit_fir_content(
     db.commit()
     db.refresh(fir_draft)
 
-    return fir_draft
+    return fir_draft_response(db, fir_draft)
 
 
 @router.get("/cases", response_model=CaseListResponse)
@@ -355,8 +381,8 @@ async def get_case_detail(
     return CaseDetailResponse(
         case=CaseResponse.model_validate(case),
         transcript=transcript,
-        entities=EntityResponse.model_validate(entity) if entity else None,
-        fir_draft=FIRDraftResponse.model_validate(fir_draft) if fir_draft else None
+        entities=entity_response(db, entity) if entity else None,
+        fir_draft=fir_draft_response(db, fir_draft) if fir_draft else None
     )
 
 
