@@ -1,13 +1,21 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import Review from "./Review";
+
+const DRAFT_NOTE =
+  "Changes to extracted information do not automatically update an existing FIR draft. Regenerate the draft to incorporate the latest information, then review it again.";
 import useStore from "../store/useStore";
 import {
   extractEntities,
   generateFIR,
   getCaseDetail,
+  getPeople,
+  regenerateFIR,
+  updateCaseStatus,
+  updateEntities,
   updateRegistration,
+  updateTranscript,
   uploadAudioToCase,
 } from "../api/api";
 import { renderRoute } from "../test/renderRoute";
@@ -22,6 +30,10 @@ vi.mock("../api/api", () => ({
   downloadPDF: vi.fn(),
   uploadAudioToCase: vi.fn(),
   updateRegistration: vi.fn(),
+  regenerateFIR: vi.fn(),
+  updateTranscript: vi.fn(),
+  getTranscriptVersions: vi.fn(),
+  getPeople: vi.fn(),
 }));
 
 const CASE_ID = "11111111-2222-3333-4444-555555555555";
@@ -80,8 +92,17 @@ const openReview = () => {
 
 const audio = (name = "statement.flac") => new File(["sound"], name, { type: "" });
 
+// By default the server agrees with the page: no people, and the current
+// transcript version is the one the page shows
+const peopleAsShown = () => ({
+  case_id: CASE_ID,
+  current_transcript_id: useStore.getState().transcript?.id ?? null,
+  people: [],
+});
+
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(getPeople).mockImplementation(async () => peopleAsShown());
 });
 
 describe("Attach Recording panel", () => {
@@ -310,5 +331,929 @@ describe("existing review guards", () => {
     await user.type(screen.getByDisplayValue("FIR text"), " more");
     await user.click(screen.getByRole("link", { name: "← Back to Dashboard" }));
     expect(screen.getByRole("alertdialog").textContent).toMatch(/changes to the FIR text/);
+  });
+});
+
+
+// ============== Transcript panel and recovery after a correction ==============
+
+const versioned = (number = 1, overrides = {}) => ({
+  ...transcript,
+  id: `t${number}`,
+  text: `Recorded statement v${number}`,
+  version_number: number,
+  origin: number === 1 ? "ASR_ORIGINAL" : "HUMAN_CORRECTION",
+  is_current: true,
+  ...overrides,
+});
+const staleEntities = { ...entities, is_stale: true };
+const currentEntities = { ...entities, is_stale: false };
+const staleDraft = { ...draft(), is_stale: true };
+const currentDraft = { ...draft(), is_stale: false };
+
+describe("Transcript panel on the review page", () => {
+  it("replaces the old transcript card", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(detail(registeredCase(), { transcript: versioned(1) }));
+    openReview();
+    expect(await screen.findByText("Version 1 (current)")).toBeTruthy();
+    expect(screen.getByText(/Automatic transcription — not independently verified/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Correct transcript" })).toBeTruthy();
+    expect(screen.getAllByRole("heading", { name: "Transcript" })).toHaveLength(1);
+  });
+
+  it("still offers Attach Recording, not corrections, without a transcript", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(detail(registeredCase()));
+    openReview();
+    expect(await screen.findByLabelText("Complaint recording")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Correct transcript" })).toBeNull();
+  });
+
+  it("is read-only for an approved case", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase({ status: "APPROVED" }), { transcript: versioned(1), fir_draft: draft("APPROVED") }),
+    );
+    openReview();
+    expect(await screen.findByText("Version 1 (current)")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Correct transcript" })).toBeNull();
+  });
+
+  it("holds back leaving with an unsaved transcript correction", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(detail(registeredCase(), { transcript: versioned(1) }));
+    const { user } = openReview();
+    await user.click(await screen.findByRole("button", { name: "Correct transcript" }));
+    await user.type(screen.getByLabelText("Corrected transcript text"), " corrected");
+    await user.click(screen.getByRole("link", { name: "← Back to Dashboard" }));
+    expect(screen.getByRole("alertdialog").textContent).toMatch(/transcript correction has not been saved/);
+  });
+
+  it("does not save a correction while the FIR editor holds unsaved text", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: versioned(1), entities: currentEntities, fir_draft: currentDraft }),
+    );
+    const { user } = openReview();
+    await user.click(await screen.findByRole("button", { name: "Edit FIR" }));
+    await user.type(screen.getByDisplayValue("FIR text"), " more");
+    await user.click(screen.getByRole("button", { name: "Correct transcript" }));
+    await user.type(screen.getByLabelText("Corrected transcript text"), " corrected");
+
+    expect(screen.getByRole("button", { name: "Save as new version" }).disabled).toBe(true);
+    // The transcript panel's own reason (the regeneration block shows a similar one)
+    expect(screen.getByText(/FIR text first: saving a correction reloads the case/)).toBeTruthy();
+    expect(updateTranscript).not.toHaveBeenCalled();
+  });
+
+  it("saves a correction and redoes nothing automatically", async () => {
+    vi.mocked(getCaseDetail)
+      .mockResolvedValueOnce(
+        detail(registeredCase(), { transcript: versioned(1), entities: currentEntities, fir_draft: currentDraft }),
+      )
+      .mockResolvedValue(
+        detail(registeredCase(), { transcript: versioned(2), entities: staleEntities, fir_draft: staleDraft }),
+      );
+    vi.mocked(updateTranscript).mockResolvedValue({ ...versioned(2), version_created: true });
+    const { user } = openReview();
+    await user.click(await screen.findByRole("button", { name: "Correct transcript" }));
+    await user.type(screen.getByLabelText("Corrected transcript text"), " corrected");
+    await user.click(screen.getByRole("button", { name: "Save as new version" }));
+
+    expect(await screen.findByText(/Version 2 saved as an officer correction/)).toBeTruthy();
+    expect(updateTranscript).toHaveBeenCalledWith(CASE_ID, "Recorded statement v1 corrected", 1, {
+      authorLabel: null, reason: null,
+    });
+    expect(getCaseDetail).toHaveBeenCalledTimes(2);
+    expect(screen.getByText("Version 2 (current)")).toBeTruthy();
+    // Now out of date, and offered to the officer, but nothing was run
+    // The transcript panel's out-of-date notice (the entities panel has its own)
+    expect(
+      screen.getAllByRole("note").some((note) =>
+        /Made from an earlier transcript version[\s\S]*The extracted information/.test(note.textContent)),
+    ).toBe(true);
+    expect(screen.getByRole("button", { name: "Extract again from the current transcript" })).toBeTruthy();
+    expect(extractEntities).not.toHaveBeenCalled();
+    expect(regenerateFIR).not.toHaveBeenCalled();
+    expect(generateFIR).not.toHaveBeenCalled();
+  });
+});
+
+describe("Recovery after a transcript correction", () => {
+  it("offers extracting again for out-of-date information, and reloads after it", async () => {
+    vi.mocked(getCaseDetail)
+      .mockResolvedValueOnce(detail(registeredCase(), { transcript: versioned(2), entities: staleEntities }))
+      .mockResolvedValue(detail(registeredCase(), { transcript: versioned(2), entities: currentEntities }));
+    vi.mocked(extractEntities).mockResolvedValue({});
+    const { user } = openReview();
+
+    const button = await screen.findByRole("button", { name: "Extract again from the current transcript" });
+    expect(screen.getByText(/replaces this information,\s+including any edits/)).toBeTruthy();
+    await user.click(button);
+    await user.click(screen.getByRole("button", { name: "Replace and extract again" }));
+
+    await waitFor(() => expect(extractEntities).toHaveBeenCalledWith(CASE_ID));
+    await waitFor(() => expect(getCaseDetail).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("button", { name: "Extract again from the current transcript" })).toBeNull();
+    expect(regenerateFIR).not.toHaveBeenCalled();
+  });
+
+  it("does not offer extracting again for current information", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: versioned(1), entities: currentEntities }),
+    );
+    openReview();
+    await screen.findByText("Version 1 (current)");
+    expect(screen.queryByRole("button", { name: "Extract again from the current transcript" })).toBeNull();
+  });
+
+  it("does not offer regenerating while the information is itself out of date", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: versioned(2), entities: staleEntities, fir_draft: staleDraft }),
+    );
+    openReview();
+    const button = await screen.findByRole("button", { name: "Regenerate FIR draft" });
+    expect(button.disabled).toBe(true);
+    expect(screen.getByText(/Extract the information again from the current transcript\s+first/)).toBeTruthy();
+  });
+
+  it("regenerates an out-of-date draft from current information, and reloads after it", async () => {
+    vi.mocked(getCaseDetail)
+      .mockResolvedValueOnce(
+        detail(registeredCase(), { transcript: versioned(2), entities: currentEntities, fir_draft: staleDraft }),
+      )
+      .mockResolvedValue(
+        detail(registeredCase(), { transcript: versioned(2), entities: currentEntities, fir_draft: currentDraft }),
+      );
+    vi.mocked(regenerateFIR).mockResolvedValue({ status: "DRAFT" });
+    const { user } = openReview();
+
+    const button = await screen.findByRole("button", { name: "Regenerate FIR draft" });
+    expect(button.disabled).toBe(false);
+    expect(screen.getByText(/replaces the draft text, including any edits/)).toBeTruthy();
+    await user.click(button);
+    await user.click(screen.getByRole("button", { name: "Replace and regenerate" }));
+
+    await waitFor(() =>
+      expect(regenerateFIR).toHaveBeenCalledWith(CASE_ID, {
+        complainant_name: "Asha Verma",
+        complainant_address: "12 Park Road",
+        police_station: "Civil Lines",
+      }),
+    );
+    await waitFor(() => expect(getCaseDetail).toHaveBeenCalledTimes(2));
+    // The success message goes to the shared store (shown by the app layout)
+    await waitFor(() =>
+      expect(useStore.getState().successMessage).toMatch(/FIR draft regenerated from the current information/),
+    );
+    // The draft is current now: regeneration stays offered (Step 6), but no
+    // longer as a required step for an out-of-date draft
+    expect(screen.queryByText(/This draft was generated from an earlier transcript version/)).toBeNull();
+    expect(regenerateFIR).toHaveBeenCalledTimes(1);
+    expect(generateFIR).not.toHaveBeenCalled();
+  });
+
+  it("does not regenerate while the FIR editor holds unsaved text", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: versioned(2), entities: currentEntities, fir_draft: staleDraft }),
+    );
+    const { user } = openReview();
+    await user.click(await screen.findByRole("button", { name: "Edit FIR" }));
+    await user.type(screen.getByDisplayValue("FIR text"), " more");
+    expect(screen.getByRole("button", { name: "Regenerate FIR draft" }).disabled).toBe(true);
+  });
+
+  it("shows a refused regeneration and reloads the case", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: versioned(2), entities: currentEntities, fir_draft: staleDraft }),
+    );
+    vi.mocked(regenerateFIR).mockRejectedValue(
+      Object.assign(new Error("Re-extract it from the current transcript."), { status: 409 }),
+    );
+    const { user } = openReview();
+    await user.click(await screen.findByRole("button", { name: "Regenerate FIR draft" }));
+    await user.click(screen.getByRole("button", { name: "Replace and regenerate" }));
+    expect((await screen.findByText(/Regeneration failed: Re-extract it/)).getAttribute("role")).toBe("alert");
+    expect(getCaseDetail).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers no recovery for a current draft or an approved case", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase({ status: "APPROVED" }), {
+        transcript: versioned(2), entities: staleEntities, fir_draft: { ...draft("APPROVED"), is_stale: true },
+      }),
+    );
+    openReview();
+    await screen.findByText("Version 2 (current)");
+    expect(screen.queryByRole("button", { name: "Regenerate FIR draft" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Extract again from the current transcript" })).toBeNull();
+  });
+});
+
+
+// ============== Confirmation before replacing data, and stale drafts ==============
+
+const RECOVERY = {
+  extract: {
+    open: "Extract again from the current transcript",
+    confirm: "Replace and extract again",
+    title: "Replace extracted information?",
+    message: "Extracting information again will replace the currently stored extracted information, "
+      + "including any manual corrections. This action cannot be undone. Do you want to continue?",
+    api: () => extractEntities,
+    caseDetail: () =>
+      detail(registeredCase(), { transcript: versioned(2), entities: staleEntities }),
+  },
+  regenerate: {
+    open: "Regenerate FIR draft",
+    confirm: "Replace and regenerate",
+    title: "Replace FIR draft?",
+    message: "Regenerating this draft will replace its existing contents, including any manual edits. "
+      + "The new draft will return to DRAFT status and must be reviewed again. Do you want to continue?",
+    api: () => regenerateFIR,
+    caseDetail: () =>
+      detail(registeredCase(), { transcript: versioned(2), entities: currentEntities, fir_draft: staleDraft }),
+  },
+};
+
+describe.each(Object.entries(RECOVERY))("confirming %s", (_name, action) => {
+  beforeEach(() => {
+    vi.mocked(getCaseDetail).mockResolvedValue(action.caseDetail());
+  });
+
+  it("asks first, with the exact wording, and sends nothing before confirming", async () => {
+    const { user } = openReview();
+    await user.click(await screen.findByRole("button", { name: action.open }));
+
+    const dialog = screen.getByRole("alertdialog");
+    expect(within(dialog).getByRole("heading", { name: action.title })).toBeTruthy();
+    expect(within(dialog).getByText(action.message)).toBeTruthy();
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeTruthy();
+    expect(document.activeElement.textContent).toBe("Cancel");
+    expect(action.api()).not.toHaveBeenCalled();
+    // The warning beside the action stays
+    expect(screen.getByText(/including any edits made to it/)).toBeTruthy();
+  });
+
+  it("sends nothing when cancelled", async () => {
+    const { user } = openReview();
+    await user.click(await screen.findByRole("button", { name: action.open }));
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(action.api()).not.toHaveBeenCalled();
+    expect(getCaseDetail).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends exactly one request when confirmed", async () => {
+    vi.mocked(action.api()).mockResolvedValue({});
+    const { user } = openReview();
+    await user.click(await screen.findByRole("button", { name: action.open }));
+    await user.click(screen.getByRole("button", { name: action.confirm }));
+
+    await waitFor(() => expect(getCaseDetail).toHaveBeenCalledTimes(2));
+    expect(action.api()).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("does not send a second request for repeated clicks while running", async () => {
+    let finish;
+    vi.mocked(action.api()).mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    const { user } = openReview();
+    const button = await screen.findByRole("button", { name: action.open });
+    await user.click(button);
+    await user.click(screen.getByRole("button", { name: action.confirm }));
+
+    // Running: the action is disabled and cannot be confirmed again
+    await waitFor(() => expect(action.api()).toHaveBeenCalledTimes(1));
+    const running = screen.getAllByRole("button").find((b) => b.disabled && /…/.test(b.textContent));
+    expect(running).toBeTruthy();
+    await user.click(running);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+
+    finish({});
+    await waitFor(() => expect(getCaseDetail).toHaveBeenCalledTimes(2));
+    expect(action.api()).toHaveBeenCalledTimes(1);
+  });
+});
+
+it("ignores a second confirmation arriving before the page re-renders", async () => {
+  // Two confirm clicks dispatched together: the synchronous guard starts one run
+  vi.mocked(getCaseDetail).mockResolvedValue(RECOVERY.extract.caseDetail());
+  let finish;
+  vi.mocked(extractEntities).mockReturnValue(new Promise((resolve) => (finish = resolve)));
+  const { user } = openReview();
+  await user.click(await screen.findByRole("button", { name: RECOVERY.extract.open }));
+  const confirm = screen.getByRole("button", { name: RECOVERY.extract.confirm });
+  confirm.click();
+  confirm.click();
+
+  await waitFor(() => expect(extractEntities).toHaveBeenCalledTimes(1));
+  finish({});
+  await waitFor(() => expect(getCaseDetail).toHaveBeenCalledTimes(2));
+  expect(extractEntities).toHaveBeenCalledTimes(1);
+});
+
+it("does not extract again while the FIR editor holds unsaved text", async () => {
+  vi.mocked(getCaseDetail).mockResolvedValue(
+    detail(registeredCase(), { transcript: versioned(2), entities: staleEntities, fir_draft: currentDraft }),
+  );
+  const { user } = openReview();
+  await user.click(await screen.findByRole("button", { name: "Edit FIR" }));
+  await user.type(screen.getByDisplayValue("FIR text"), " more");
+
+  expect(screen.getByRole("button", { name: RECOVERY.extract.open }).disabled).toBe(true);
+  expect(screen.getAllByText("Save or cancel your changes to the FIR text first.").length).toBeGreaterThan(0);
+});
+
+describe("review actions for an out-of-date draft", () => {
+  it("cannot mark a stale DRAFT as reviewed", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: versioned(2), entities: currentEntities, fir_draft: staleDraft }),
+    );
+    openReview();
+    expect(
+      await screen.findByText(/must be regenerated from the current transcript\s+before it can be reviewed or approved/),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Mark as Reviewed" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Approve FIR" })).toBeNull();
+    // Regeneration stays available with current information
+    expect(screen.getByRole("button", { name: "Regenerate FIR draft" }).disabled).toBe(false);
+  });
+
+  it("cannot approve a stale REVIEWED draft, but can still return or reject it", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase({ status: "REVIEWED" }), {
+        transcript: versioned(1), entities: currentEntities, fir_draft: { ...draft("REVIEWED"), is_stale: true },
+      }),
+    );
+    openReview();
+    await screen.findByText(/before it can be reviewed or approved/);
+    expect(screen.queryByRole("button", { name: "Approve FIR" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Return to Draft" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reject FIR" })).toBeTruthy();
+  });
+
+  it.each([
+    ["DRAFT", ["Mark as Reviewed"]],
+    ["REVIEWED", ["Return to Draft", "Reject FIR", "Approve FIR"]],
+  ])("keeps the actions of a current %s draft unchanged", async (status, buttons) => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase({ status }), {
+        transcript: versioned(1), entities: currentEntities, fir_draft: { ...draft(status), is_stale: false },
+      }),
+    );
+    openReview();
+    for (const name of buttons) expect(await screen.findByRole("button", { name })).toBeTruthy();
+    expect(screen.queryByText(/before it can be reviewed or approved/)).toBeNull();
+    // Step 6: a current draft can be regenerated (after confirmation), never as a stale-draft step
+    expect(screen.getByRole("button", { name: "Regenerate FIR draft" }).disabled).toBe(false);
+    // The regeneration reminder for a current draft (exact approved wording)
+    expect(screen.getByText(DRAFT_NOTE).getAttribute("role")).toBe("note");
+    expect(screen.queryByText(/This draft was generated from an earlier transcript version/)).toBeNull();
+  });
+
+  it("still marks a current draft as reviewed", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: versioned(1), entities: currentEntities, fir_draft: currentDraft }),
+    );
+    vi.mocked(updateCaseStatus).mockResolvedValue({});
+    const { user } = openReview();
+    await user.type(await screen.findByPlaceholderText("Enter your name"), "Officer Synthetic");
+    await user.click(screen.getByRole("button", { name: "Mark as Reviewed" }));
+    await waitFor(() =>
+      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REVIEWED", "Officer Synthetic", ""),
+    );
+  });
+});
+
+// ============== Entities panel (Step 6) ==============
+
+const TEXT_V1 = "Recorded statement v1";
+const currentWithProvenance = (overrides = {}) => ({
+  ...entities,
+  person_names: ["Asha"],
+  raw_entities: [],
+  source_transcript_id: "t1",
+  source_version_number: 1,
+  extracted_at: STAMP,
+  is_stale: false,
+  incident: TEXT_V1,
+  ...overrides,
+});
+
+describe("Entities panel on the review page", () => {
+  it("replaces the old entity lists", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: versioned(1), entities: currentWithProvenance() }),
+    );
+    openReview();
+    expect(await screen.findByTestId("entity-provenance")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Edit extracted information" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Incident Statement" })).toBeTruthy();
+    // The old comma-separated editor and its per-list Edit buttons are gone
+    expect(screen.queryByPlaceholderText("Comma-separated values")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Incident Summary" })).toBeNull();
+  });
+
+  it("still runs the first extraction directly, without a confirmation", async () => {
+    vi.mocked(getCaseDetail)
+      .mockResolvedValueOnce(detail(registeredCase(), { transcript: versioned(1) }))
+      .mockResolvedValue(detail(registeredCase(), { transcript: versioned(1), entities: currentWithProvenance() }));
+    vi.mocked(extractEntities).mockResolvedValue({});
+    const { user } = openReview();
+    await user.click(await screen.findByRole("button", { name: "Extract information" }));
+
+    await waitFor(() => expect(extractEntities).toHaveBeenCalledWith(CASE_ID));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(await screen.findByRole("button", { name: "Edit extracted information" })).toBeTruthy();
+  });
+
+  it("holds back leaving with unsaved entity edits", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: versioned(1), entities: currentWithProvenance() }),
+    );
+    const { user } = openReview();
+    await user.click(await screen.findByRole("button", { name: "Edit extracted information" }));
+    await user.type(screen.getByLabelText("Locations"), "Civil Lines");
+    await user.click(screen.getByRole("link", { name: "← Back to Dashboard" }));
+    expect(screen.getByRole("alertdialog").textContent).toMatch(/changes to the extracted information have not been saved/);
+  });
+
+  it("cannot be edited or regenerated in a final case", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase({ status: "APPROVED" }), {
+        transcript: versioned(1), entities: currentWithProvenance(), fir_draft: { ...draft("APPROVED"), is_stale: false },
+      }),
+    );
+    openReview();
+    await screen.findByTestId("entity-provenance");
+    expect(screen.queryByRole("button", { name: "Edit extracted information" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Regenerate FIR draft" })).toBeNull();
+  });
+});
+
+describe("Re-extraction while edits are unsaved", () => {
+  it("is blocked when entity edits are kept across a correction that made the information stale", async () => {
+    vi.mocked(getCaseDetail)
+      .mockResolvedValueOnce(detail(registeredCase(), { transcript: versioned(1), entities: currentWithProvenance() }))
+      .mockResolvedValue(
+        detail(registeredCase(), { transcript: versioned(2), entities: currentWithProvenance({ is_stale: true }) }),
+      );
+    vi.mocked(updateTranscript).mockResolvedValue({ ...versioned(2), version_created: true });
+    const { user } = openReview();
+
+    await user.click(await screen.findByRole("button", { name: "Edit extracted information" }));
+    await user.type(screen.getByLabelText("Locations"), "Civil Lines");
+    await user.click(screen.getByRole("button", { name: "Correct transcript" }));
+    await user.type(screen.getByLabelText("Corrected transcript text"), " corrected");
+    await user.click(screen.getByRole("button", { name: "Save as new version" }));
+    await screen.findByText(/Version 2 saved as an officer correction/);
+
+    // The entity edits are kept (now read-only) and block extracting again
+    expect(screen.getByLabelText("Locations").value).toBe("Civil Lines");
+    const button = screen.getByRole("button", { name: "Extract again from the current transcript" });
+    expect(button.disabled).toBe(true);
+    expect(screen.getByText("Save or cancel your changes to the extracted information first.")).toBeTruthy();
+    await user.click(button);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(extractEntities).not.toHaveBeenCalled();
+  });
+
+  it("is refused at confirmation if FIR text became unsaved after the dialog opened", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), {
+        transcript: versioned(2), entities: currentWithProvenance({ is_stale: true }), fir_draft: currentDraft,
+      }),
+    );
+    const { user } = openReview();
+    await user.click(await screen.findByRole("button", { name: "Extract again from the current transcript" }));
+    expect(screen.getByRole("alertdialog")).toBeTruthy();
+    // Edits made while the dialog is open (not possible by pointer in a browser,
+    // but the action path must not rely on that)
+    await user.click(screen.getByRole("button", { name: "Edit FIR" }));
+    await user.type(screen.getByDisplayValue("FIR text"), " more");
+    await user.click(screen.getByRole("button", { name: "Replace and extract again" }));
+
+    expect(extractEntities).not.toHaveBeenCalled();
+    expect(useStore.getState().error).toBe("Save or cancel your changes to the FIR text first.");
+    expect(screen.getByDisplayValue("FIR text more")).toBeTruthy();
+  });
+});
+
+describe("Regenerating after editing the extracted information", () => {
+  it("offers regeneration of a current draft, only after confirmation and never automatically", async () => {
+    const before = detail(registeredCase(), {
+      transcript: versioned(1), entities: currentWithProvenance(), fir_draft: currentDraft,
+    });
+    vi.mocked(getCaseDetail).mockResolvedValue(before);
+    vi.mocked(updateEntities).mockResolvedValue(currentWithProvenance({ locations: ["Lakeview Gate"] }));
+    vi.mocked(regenerateFIR).mockResolvedValue({ status: "DRAFT" });
+    const { user } = openReview();
+
+    await user.click(await screen.findByRole("button", { name: "Edit extracted information" }));
+    await user.type(screen.getByLabelText("Locations"), "Lakeview Gate");
+    // Unsaved entity edits block regeneration
+    expect(screen.getByRole("button", { name: "Regenerate FIR draft" }).disabled).toBe(true);
+    expect(screen.getByText("Save or cancel your changes to the extracted information first.")).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Lakeview Gate");
+    expect(updateEntities).toHaveBeenCalledWith(CASE_ID, { locations: ["Lakeview Gate"] });
+    expect(regenerateFIR).not.toHaveBeenCalled();
+
+    const regenerate = screen.getByRole("button", { name: "Regenerate FIR draft" });
+    expect(regenerate.disabled).toBe(false);
+    await user.click(regenerate);
+    expect(within(screen.getByRole("alertdialog")).getByText(/including any manual edits/)).toBeTruthy();
+    expect(regenerateFIR).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Replace and regenerate" }));
+
+    await waitFor(() => expect(regenerateFIR).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(getCaseDetail).toHaveBeenCalledTimes(2));
+    expect(useStore.getState().successMessage).toMatch(/must be reviewed before approval/);
+  });
+
+  it("is not offered for a current draft while the information is out of date", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), {
+        transcript: versioned(2), entities: currentWithProvenance({ is_stale: true }), fir_draft: currentDraft,
+      }),
+    );
+    openReview();
+    await screen.findByTestId("entity-provenance");
+    expect(screen.queryByRole("button", { name: "Regenerate FIR draft" })).toBeNull();
+    expect(regenerateFIR).not.toHaveBeenCalled();
+  });
+});
+
+// ============== People panel (Step 7, read-only) ==============
+
+const peoplePanel = async () =>
+  (await screen.findByRole("heading", { name: "People and Roles" })).closest(".card");
+
+const extractedPerson = (overrides = {}) => ({
+  id: "p1", case_id: CASE_ID, name: "Asha", origin: "EXTRACTED", extracted_from_transcript_id: "t1",
+  roles: ["COMPLAINANT"], confirmed_against_transcript_id: null, confirmed_at: null,
+  confirmed_by_label: null, confirmed_by_identity_assurance: null, is_confirmation_current: false,
+  is_stale: false, created_at: STAMP, updated_at: STAMP, ...overrides,
+});
+
+describe("People panel on the review page", () => {
+  it("is shown below the extracted entities and loads the case's people", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: versioned(1), entities: currentWithProvenance() }),
+    );
+    vi.mocked(getPeople).mockResolvedValue({
+      case_id: CASE_ID, current_transcript_id: "t1", people: [extractedPerson()],
+    });
+    openReview();
+    const panel = await peoplePanel();
+
+    const entitiesHeading = screen.getByRole("heading", { name: "Extracted Entities" });
+    const officerHeading = screen.getByRole("heading", { name: "Officer Details" });
+    const FOLLOWING = Node.DOCUMENT_POSITION_FOLLOWING;
+    expect(entitiesHeading.compareDocumentPosition(panel) & FOLLOWING).toBeTruthy();
+    expect(panel.compareDocumentPosition(officerHeading) & FOLLOWING).toBeTruthy();
+
+    expect(getPeople).toHaveBeenCalledWith(CASE_ID);
+    expect(await within(panel).findByRole("heading", { name: "Asha" })).toBeTruthy();
+    expect(panel.textContent).toContain("AI-extracted from the current transcript version (version 1).");
+    expect(panel.textContent).toContain("Complainant");
+    // Import, add, and for the person: confirm and remove (an extracted
+    // person has no rename); nothing is confirmed or removed by itself
+    expect(within(panel).queryAllByRole("button").map((button) => button.textContent)).toEqual([
+      "Import people from the extracted information", "Add person", "Confirm Asha", "Remove person (Asha)",
+    ]);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(within(panel).getAllByRole("checkbox").map((box) => box.checked)).toEqual([
+      true, false, false, false, false, false,
+    ]);
+  });
+
+  it("is shown, with its empty state, for a case without a transcript", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(detail(registeredCase()));
+    openReview();
+    const panel = await peoplePanel();
+    expect(
+      await within(panel).findByText("No people yet. Import them from the extracted information, or add a person."),
+    ).toBeTruthy();
+    expect(screen.getByLabelText("Complaint recording")).toBeTruthy();
+  });
+
+  it("loads the people again after a transcript correction, without extra case reloads", async () => {
+    vi.mocked(getCaseDetail)
+      .mockResolvedValueOnce(
+        detail(registeredCase(), { transcript: versioned(1), entities: currentEntities, fir_draft: currentDraft }),
+      )
+      .mockResolvedValue(
+        detail(registeredCase(), { transcript: versioned(2), entities: staleEntities, fir_draft: staleDraft }),
+      );
+    vi.mocked(getPeople).mockImplementation(async () => ({
+      ...peopleAsShown(),
+      people: [extractedPerson({ is_stale: useStore.getState().transcript?.id !== "t1" })],
+    }));
+    vi.mocked(updateTranscript).mockResolvedValue({ ...versioned(2), version_created: true });
+    const { user } = openReview();
+    const panel = await peoplePanel();
+    await within(panel).findByText(/AI-extracted from the current transcript version/);
+
+    await user.click(screen.getByRole("button", { name: "Correct transcript" }));
+    await user.type(screen.getByLabelText("Corrected transcript text"), " corrected");
+    await user.click(screen.getByRole("button", { name: "Save as new version" }));
+
+    expect(await within(panel).findByText(/AI-extracted from an earlier transcript version/)).toBeTruthy();
+    expect(getPeople).toHaveBeenCalledTimes(2);
+    expect(getCaseDetail).toHaveBeenCalledTimes(2);
+    expect(within(panel).queryByText(/The transcript changed since/)).toBeNull();
+  });
+
+  it("loads the people again after extracting again", async () => {
+    vi.mocked(getCaseDetail)
+      .mockResolvedValueOnce(detail(registeredCase(), { transcript: versioned(2), entities: staleEntities }))
+      .mockResolvedValue(detail(registeredCase(), { transcript: versioned(2), entities: currentEntities }));
+    vi.mocked(extractEntities).mockResolvedValue({});
+    const { user } = openReview();
+    await peoplePanel();
+    await waitFor(() => expect(getPeople).toHaveBeenCalledTimes(1));
+
+    await user.click(await screen.findByRole("button", { name: "Extract again from the current transcript" }));
+    await user.click(screen.getByRole("button", { name: "Replace and extract again" }));
+
+    await waitFor(() => expect(extractEntities).toHaveBeenCalledWith(CASE_ID));
+    await waitFor(() => expect(getPeople).toHaveBeenCalledTimes(2));
+  });
+
+  it("warns when the people were checked against another version, and reloads the case once", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: versioned(1), entities: currentWithProvenance() }),
+    );
+    vi.mocked(getPeople).mockResolvedValue({ case_id: CASE_ID, current_transcript_id: "t2", people: [] });
+    openReview();
+    const panel = await peoplePanel();
+
+    expect(await within(panel).findByText(/The transcript changed since this page was loaded/)).toBeTruthy();
+    await waitFor(() => expect(getCaseDetail).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(getPeople).toHaveBeenCalledTimes(2));
+    expect(getCaseDetail).toHaveBeenCalledTimes(2);
+  });
+
+  it("is read-only in a final case", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase({ status: "APPROVED" }), {
+        transcript: versioned(1), entities: currentWithProvenance(), fir_draft: { ...draft("APPROVED"), is_stale: false },
+      }),
+    );
+    vi.mocked(getPeople).mockResolvedValue({
+      case_id: CASE_ID, current_transcript_id: "t1", people: [extractedPerson()],
+    });
+    openReview();
+    const panel = await peoplePanel();
+    expect(await within(panel).findByRole("heading", { name: "Asha" })).toBeTruthy();
+    expect(within(panel).getByText("This case is approved. The people below are shown read-only.")).toBeTruthy();
+    expect(within(panel).queryAllByRole("button")).toHaveLength(0);
+  });
+
+  it("holds back leaving with a typed name that has not been added", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: versioned(1), entities: currentWithProvenance() }),
+    );
+    const { user } = openReview();
+    await peoplePanel();
+    await user.type(screen.getByLabelText("Name of the person"), "Meera Iyer");
+    await user.click(screen.getByRole("link", { name: "← Back to Dashboard" }));
+    expect(screen.getByRole("alertdialog").textContent).toMatch(
+      /A name you typed under People and Roles has not been saved/,
+    );
+    await user.click(screen.getByRole("button", { name: "Stay and keep editing" }));
+    expect(screen.getByLabelText("Name of the person").value).toBe("Meera Iyer");
+  });
+
+  it("does not hold back leaving the page with an empty name field", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: versioned(1), entities: currentWithProvenance() }),
+    );
+    const { user } = openReview();
+    await peoplePanel();
+    await user.click(screen.getByRole("link", { name: "← Back to Dashboard" }));
+    expect(await screen.findByText("Dashboard page")).toBeTruthy();
+  });
+});
+
+// ============== Rendering hygiene ==============
+
+describe("left column", () => {
+  it("gives every panel its own key (no duplicate-key warning)", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      vi.mocked(getCaseDetail).mockResolvedValue(
+        detail(registeredCase(), {
+          transcript: versioned(1), entities: currentWithProvenance(), fir_draft: currentDraft,
+        }),
+      );
+      openReview();
+      // Registration card, transcript, entities and people all rendered together
+      await screen.findByRole("heading", { name: "People and Roles" });
+      expect(await screen.findByText("Version 1 (current)")).toBeTruthy();
+      expect(screen.getByTestId("entity-provenance")).toBeTruthy();
+      expect(screen.getAllByRole("heading").some((h) => /Registration/i.test(h.textContent))).toBe(true);
+
+      const duplicateKeys = errors.mock.calls.filter((args) =>
+        args.some((arg) => typeof arg === "string" && arg.includes("same key")),
+      );
+      expect(duplicateKeys).toEqual([]);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+});
+
+
+// ============== Final corrections: status guard, re-extraction, draft reminder ==============
+
+// The click handler itself, as React holds it: used only to show that the
+// handler refuses even when the disabled button would not let it run
+const reactOnClick = (element) =>
+  element[Object.keys(element).find((key) => key.startsWith("__reactProps"))].onClick;
+const isDisabled = (element) => element.matches(":disabled");
+const withDraft = (status = "DRAFT") =>
+  detail(registeredCase(), {
+    transcript: versioned(1), entities: currentWithProvenance(), fir_draft: { ...draft(status), is_stale: false },
+  });
+
+const MAKE_DIRTY = {
+  "FIR text": async (user) => {
+    await user.click(await screen.findByRole("button", { name: "Edit FIR" }));
+    await user.type(screen.getByDisplayValue("FIR text"), " more");
+    return () => expect(screen.getByDisplayValue("FIR text more")).toBeTruthy();
+  },
+  "transcript correction": async (user) => {
+    await user.click(await screen.findByRole("button", { name: "Correct transcript" }));
+    await user.type(screen.getByLabelText("Corrected transcript text"), " corrected");
+    return () => expect(screen.getByLabelText("Corrected transcript text").value).toMatch(/ corrected$/);
+  },
+  "extracted information": async (user) => {
+    await user.click(await screen.findByRole("button", { name: "Edit extracted information" }));
+    await user.type(screen.getByLabelText("Locations"), "Civil Lines");
+    return () => expect(screen.getByLabelText("Locations").value).toBe("Civil Lines");
+  },
+  "people and roles": async (user) => {
+    await user.type(await screen.findByLabelText("Name of the person"), "Meera Iyer");
+    return () => expect(screen.getByLabelText("Name of the person").value).toBe("Meera Iyer");
+  },
+};
+
+describe("status changes while anything is unsaved", () => {
+  it.each(Object.keys(MAKE_DIRTY))("are blocked by unsaved %s, in the buttons and the handler", async (panel) => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withDraft());
+    const { user } = openReview();
+    await user.type(await screen.findByPlaceholderText("Enter your name"), "Officer Synthetic");
+    const stillThere = await MAKE_DIRTY[panel](user);
+
+    const button = screen.getByRole("button", { name: "Mark as Reviewed" });
+    expect(isDisabled(button)).toBe(true);
+    const reason =
+      `Save or discard your unsaved changes first (${panel}). The status cannot be changed while changes are outstanding.`;
+    expect(screen.getByText(reason).getAttribute("role")).toBe("status");
+
+    await act(async () => reactOnClick(button)());
+    expect(updateCaseStatus).not.toHaveBeenCalled();
+    expect(useStore.getState().error).toBe(reason);
+    // Nothing typed was discarded
+    stillThere();
+  });
+
+  it("are blocked by unsaved registration details", async () => {
+    // The registration can be edited only before a draft exists; an open
+    // edit stays open (and unsaved) when the draft is then generated
+    vi.mocked(getCaseDetail)
+      .mockResolvedValueOnce(detail(registeredCase(), { transcript: versioned(1), entities: currentWithProvenance() }))
+      .mockResolvedValue(withDraft());
+    vi.mocked(generateFIR).mockResolvedValue({});
+    const { user } = openReview();
+    // Filled in, so that only the unsaved registration can stop the change
+    await user.type(await screen.findByPlaceholderText("Enter your name"), "Officer Synthetic");
+    await user.click(await screen.findByRole("button", { name: "Edit registration" }));
+    await user.type(screen.getByLabelText(/Phone number/), "+91 98765 43210");
+    await user.click(screen.getByRole("button", { name: "Generate FIR draft" }));
+
+    const button = await screen.findByRole("button", { name: "Mark as Reviewed" });
+    expect(isDisabled(button)).toBe(true);
+    const reason =
+      "Save or discard your unsaved changes first (registration details). The status cannot be changed while changes are outstanding.";
+    expect(screen.getByText(reason)).toBeTruthy();
+    await act(async () => reactOnClick(button)());
+    expect(updateCaseStatus).not.toHaveBeenCalled();
+    expect(useStore.getState().error).toBe(reason);
+    expect(screen.getByLabelText(/Phone number/).value).toBe("+91 98765 43210");
+  });
+
+  it("block approval too, naming every panel with unsaved changes", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withDraft("REVIEWED"));
+    const { user } = openReview();
+    await user.type(await screen.findByPlaceholderText("Enter your name"), "Officer Synthetic");
+    await MAKE_DIRTY["people and roles"](user);
+    await MAKE_DIRTY["transcript correction"](user);
+
+    const approve = screen.getByRole("button", { name: "Approve FIR" });
+    expect(isDisabled(approve)).toBe(true);
+    expect(
+      screen.getByText(/unsaved changes first \(transcript correction, people and roles\)/),
+    ).toBeTruthy();
+    await act(async () => reactOnClick(approve)());
+    expect(updateCaseStatus).not.toHaveBeenCalled();
+  });
+
+  it("are available again once the change is discarded, and work as before", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withDraft());
+    vi.mocked(updateCaseStatus).mockResolvedValue({});
+    const { user } = openReview();
+    await user.type(await screen.findByPlaceholderText("Enter your name"), "Officer Synthetic");
+    await MAKE_DIRTY["people and roles"](user);
+    expect(isDisabled(screen.getByRole("button", { name: "Mark as Reviewed" }))).toBe(true);
+
+    await user.clear(screen.getByLabelText("Name of the person"));
+    const button = screen.getByRole("button", { name: "Mark as Reviewed" });
+    expect(isDisabled(button)).toBe(false);
+    expect(screen.queryByText(/Save or discard your unsaved changes first/)).toBeNull();
+    await user.click(button);
+    await waitFor(() =>
+      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REVIEWED", "Officer Synthetic", ""),
+    );
+  });
+
+  it("are available with nothing unsaved", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withDraft("REVIEWED"));
+    openReview();
+    for (const name of ["Return to Draft", "Reject FIR", "Approve FIR"]) {
+      expect(isDisabled(await screen.findByRole("button", { name }))).toBe(false);
+    }
+    expect(screen.queryByText(/Save or discard your unsaved changes first/)).toBeNull();
+  });
+});
+
+describe("re-extraction and people", () => {
+  it("explains that people are kept, may become out of date, and may be duplicated by a new import", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: versioned(2), entities: staleEntities }),
+    );
+    const { user } = openReview();
+    await user.click(await screen.findByRole("button", { name: "Extract again from the current transcript" }));
+
+    const dialog = screen.getByRole("alertdialog");
+    expect(within(dialog).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "People already added to this case, and their roles, are kept.",
+      "People imported from the earlier extraction may then be shown as from an earlier transcript version.",
+      "Importing people from the new extraction may add further records with the same names.",
+      "You can review the list and remove duplicate records yourself under People and Roles.",
+    ]);
+    // Read as part of the dialog's description
+    expect(document.getElementById(dialog.getAttribute("aria-describedby")).textContent).toContain(
+      "remove duplicate records yourself",
+    );
+    expect(extractEntities).not.toHaveBeenCalled();
+  });
+
+  it("is not shown in the regeneration dialog", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withDraft());
+    const { user } = openReview();
+    await user.click(await screen.findByRole("button", { name: "Regenerate FIR draft" }));
+    expect(within(screen.getByRole("alertdialog")).queryByText(/People already added/)).toBeNull();
+  });
+});
+
+describe("draft reminder after editing the extracted information", () => {
+  const SAVED_HERE = "You saved changes to the extracted information on this page.";
+
+  it("is shown prominently beside the status actions after a save, until the draft is regenerated", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withDraft());
+    vi.mocked(updateEntities).mockResolvedValue(currentWithProvenance({ locations: ["Lakeview Gate"], updated_at: "2026-11-18T10:00:00" }));
+    vi.mocked(regenerateFIR).mockResolvedValue({});
+    const { user } = openReview();
+
+    await screen.findByRole("button", { name: "Mark as Reviewed" });
+    expect(screen.queryByText(new RegExp(SAVED_HERE))).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Edit extracted information" }));
+    await user.type(screen.getByLabelText("Locations"), "Lakeview Gate");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    const reminder = await screen.findByText(new RegExp(SAVED_HERE));
+    expect(reminder.textContent).toBe(`${SAVED_HERE} ${DRAFT_NOTE}`);
+    expect(reminder.closest("[role=status]")).toBeTruthy();
+    // Not an automatic update, and the status is not blocked by a saved change
+    expect(regenerateFIR).not.toHaveBeenCalled();
+    expect(isDisabled(screen.getByRole("button", { name: "Mark as Reviewed" }))).toBe(false);
+
+    await user.click(screen.getByRole("button", { name: "Regenerate FIR draft" }));
+    await user.click(screen.getByRole("button", { name: "Replace and regenerate" }));
+    await waitFor(() => expect(regenerateFIR).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByText(new RegExp(SAVED_HERE))).toBeNull());
+  });
+
+  it("is not shown when nothing was saved on this page, and claims nothing about earlier edits", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withDraft());
+    openReview();
+    await screen.findByRole("button", { name: "Mark as Reviewed" });
+    expect(screen.queryByText(new RegExp(SAVED_HERE))).toBeNull();
+    // The general reminder is always beside the regeneration action
+    expect(screen.getByText(DRAFT_NOTE).getAttribute("role")).toBe("note");
+    expect(screen.queryByText(/outdated|is out of date because/i)).toBeNull();
   });
 });
