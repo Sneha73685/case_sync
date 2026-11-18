@@ -1,10 +1,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import api, {
+  PERSON_ORIGINS,
+  PERSON_ROLES,
+  addPerson,
+  assignPersonRole,
+  confirmPerson,
+  deletePerson,
   formatValidationErrors,
   getCaseDetail,
+  getPeople,
+  getPerson,
+  getTranscript,
+  getTranscriptVersions,
+  generateFIR,
+  importExtractedPeople,
+  regenerateFIR,
   registerCase,
+  removePersonRole,
+  renamePerson,
   toApiError,
   updateRegistration,
+  updateTranscript,
   uploadAudioToCase,
 } from "./api";
 
@@ -228,5 +244,344 @@ describe("registration requests", () => {
     });
     await getCaseDetail("c1");
     expect(seen.url).toBe("/review/case/c1");
+  });
+});
+
+
+// ============== Transcript and people APIs ==============
+
+const CASE = "11111111-2222-3333-4444-555555555555";
+const PERSON = "66666666-7777-8888-9999-000000000000";
+const NAME = "Meera Iyer";
+const LABEL = "Desk Officer Sharma";
+const STATEMENT = "My name is Asha Verma. I saw Mr. Ravi Kumar near the market.";
+
+// Record each request and answer it with `data` (and `status`)
+function recordRequests(data = {}, status = 200) {
+  const seen = [];
+  useAdapter((config) => {
+    seen.push(config);
+    return { status, data, headers: {}, config };
+  });
+  return seen;
+}
+
+// The body as the backend receives it: JSON text parsed, nothing for no body
+const sentBody = (config) => (config.data === undefined ? undefined : JSON.parse(config.data));
+
+const PERSON_RESPONSE = {
+  id: PERSON, case_id: CASE, name: NAME, origin: "OFFICER_ADDED",
+  extracted_from_transcript_id: null, roles: ["WITNESS"],
+  confirmed_against_transcript_id: null, confirmed_at: null, confirmed_by_label: null,
+  confirmed_by_identity_assurance: null, is_confirmation_current: false, is_stale: false,
+  created_at: "2026-11-18T10:00:00", updated_at: "2026-11-18T10:00:00",
+};
+
+describe("transcript requests", () => {
+  it("corrects a transcript with multipart form fields: text and base_version", async () => {
+    const seen = recordRequests({ version_number: 3, version_created: true });
+
+    await expect(updateTranscript(CASE, STATEMENT, 2)).resolves.toEqual({
+      version_number: 3, version_created: true,
+    });
+
+    const [config] = seen;
+    expect(config.method).toBe("put");
+    expect(config.url).toBe(`/upload/transcript/${CASE}`);
+    // Still FormData when it reaches the adapter: not converted to JSON
+    expect(config.data).toBeInstanceOf(FormData);
+    expect(config.headers["Content-Type"]).toBe("multipart/form-data");
+    expect([...config.data.keys()]).toEqual(["text", "base_version"]);
+    expect(config.data.get("text")).toBe(STATEMENT);
+    expect(config.data.get("base_version")).toBe("2");
+    expect(config.params).toBeUndefined();
+  });
+
+  it("sends the optional author label and reason only when given", async () => {
+    const seen = recordRequests({});
+
+    await updateTranscript(CASE, STATEMENT, 1, { authorLabel: LABEL, reason: "Name misheard" });
+    await updateTranscript(CASE, STATEMENT, 1, { authorLabel: null, reason: undefined });
+
+    expect([...seen[0].data.keys()]).toEqual(["text", "base_version", "author_label", "reason"]);
+    expect(seen[0].data.get("author_label")).toBe(LABEL);
+    expect(seen[0].data.get("reason")).toBe("Name misheard");
+    expect([...seen[1].data.keys()]).toEqual(["text", "base_version"]);
+  });
+
+  it("leaves base_version out when it is not given, so the backend reports it", async () => {
+    const seen = recordRequests({});
+    await updateTranscript(CASE, STATEMENT);
+    expect([...seen[0].data.keys()]).toEqual(["text"]);
+  });
+
+  it("propagates a stale-version 409 without logging the text", async () => {
+    useAdapter((config) => {
+      throw httpError(409, {
+        detail: "The transcript has changed since the version this correction was based on. "
+          + "Nothing was stored. Reload the current version and correct that.",
+      }, config);
+    });
+
+    const failure = updateTranscript(CASE, STATEMENT, 1, { authorLabel: LABEL });
+
+    await expect(failure).rejects.toMatchObject({ status: 409 });
+    await expect(failure).rejects.toThrow("Nothing was stored");
+    expect(consoleText()).toContain(`PUT /upload/transcript/${CASE}`);
+    for (const value of [STATEMENT, LABEL, "Asha"]) expect(consoleText()).not.toContain(value);
+  });
+
+  it("lists the version history with a GET", async () => {
+    const history = { case_id: CASE, current_version: 2, total: 2, versions: [] };
+    const seen = recordRequests(history);
+
+    await expect(getTranscriptVersions(CASE)).resolves.toEqual(history);
+    expect(seen[0].method).toBe("get");
+    expect(seen[0].url).toBe(`/upload/transcript/${CASE}/versions`);
+    expect(seen[0].data).toBeUndefined();
+  });
+
+  it("leaves reading the transcript unchanged", async () => {
+    const seen = recordRequests({});
+    await getTranscript(CASE);
+    expect(seen[0].method).toBe("get");
+    expect(seen[0].url).toBe(`/upload/transcript/${CASE}`);
+  });
+});
+
+describe("people constants", () => {
+  it("lists exactly the backend's roles and origins, in the backend's order", () => {
+    // backend/schemas/schemas.py: PersonRoleEnum and PersonOriginEnum
+    expect(PERSON_ROLES).toEqual(["COMPLAINANT", "VICTIM", "ACCUSED", "SUSPECT", "WITNESS", "OTHER"]);
+    expect(PERSON_ORIGINS).toEqual(["EXTRACTED", "OFFICER_ADDED"]);
+    expect(Object.isFrozen(PERSON_ROLES)).toBe(true);
+    expect(Object.isFrozen(PERSON_ORIGINS)).toBe(true);
+  });
+});
+
+describe("people requests", () => {
+  const cases = [
+    ["getPeople", () => getPeople(CASE), "get", `/people/${CASE}`, undefined],
+    ["getPerson", () => getPerson(CASE, PERSON), "get", `/people/${CASE}/${PERSON}`, undefined],
+    ["addPerson", () => addPerson(CASE, NAME), "post", `/people/${CASE}`, { name: NAME }],
+    ["importExtractedPeople", () => importExtractedPeople(CASE), "post", `/people/${CASE}/import`, undefined],
+    ["renamePerson", () => renamePerson(CASE, PERSON, NAME), "put", `/people/${CASE}/${PERSON}`, { name: NAME }],
+    ["deletePerson", () => deletePerson(CASE, PERSON), "delete", `/people/${CASE}/${PERSON}`, undefined],
+    ["assignPersonRole", () => assignPersonRole(CASE, PERSON, "WITNESS"), "post",
+      `/people/${CASE}/${PERSON}/roles`, { role: "WITNESS" }],
+    ["removePersonRole", () => removePersonRole(CASE, PERSON, "WITNESS"), "delete",
+      `/people/${CASE}/${PERSON}/roles/WITNESS`, undefined],
+    ["confirmPerson", () => confirmPerson(CASE, PERSON, LABEL), "post",
+      `/people/${CASE}/${PERSON}/confirm`, { confirmed_by_label: LABEL }],
+  ];
+
+  it.each(cases)("%s sends exactly the method, URL and body", async (_name, call, method, url, body) => {
+    const seen = recordRequests({});
+
+    await call();
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0].method).toBe(method);
+    expect(seen[0].url).toBe(url);
+    expect(sentBody(seen[0])).toEqual(body);
+    expect(seen[0].params).toBeUndefined();
+  });
+
+  it.each(cases)("%s resolves with response.data", async (_name, call) => {
+    const data = { ...PERSON_RESPONSE, marker: "response data" };
+    recordRequests(data, 201);
+    await expect(call()).resolves.toEqual(data);
+  });
+
+  it("imports with no request body at all", async () => {
+    const seen = recordRequests({ created_count: 0 });
+    await importExtractedPeople(CASE);
+    expect(seen[0].data).toBeUndefined();
+  });
+
+  it("confirms with only the label, and with a null label when none is given", async () => {
+    const seen = recordRequests(PERSON_RESPONSE);
+
+    await confirmPerson(CASE, PERSON);
+    await confirmPerson(CASE, PERSON, null);
+
+    for (const config of seen) {
+      expect(sentBody(config)).toEqual({ confirmed_by_label: null });
+      expect(Object.keys(sentBody(config))).toEqual(["confirmed_by_label"]);
+    }
+  });
+
+  it("renames with PUT, never PATCH", async () => {
+    const seen = recordRequests(PERSON_RESPONSE);
+    await renamePerson(CASE, PERSON, NAME);
+    expect(seen[0].method).toBe("put");
+  });
+
+  it("sends no server-controlled field, whatever the arguments", async () => {
+    const seen = recordRequests(PERSON_RESPONSE);
+    const extra = { origin: "EXTRACTED", extracted_from_transcript_id: "t1", confirmed_at: "x" };
+
+    await addPerson(CASE, NAME, extra);
+    await renamePerson(CASE, PERSON, NAME, extra);
+    await assignPersonRole(CASE, PERSON, "VICTIM", extra);
+    await confirmPerson(CASE, PERSON, LABEL, extra);
+    await importExtractedPeople(CASE, extra);
+
+    expect(seen.map(sentBody)).toEqual([
+      { name: NAME }, { name: NAME }, { role: "VICTIM" }, { confirmed_by_label: LABEL }, undefined,
+    ]);
+  });
+
+  it("encodes every path segment", async () => {
+    const seen = recordRequests(PERSON_RESPONSE);
+
+    await removePersonRole("case/../x", "p?q#r", "WITNESS/../ACCUSED");
+    await getPerson("a b", "c%d");
+
+    expect(seen[0].url).toBe("/people/case%2F..%2Fx/p%3Fq%23r/roles/WITNESS%2F..%2FACCUSED");
+    expect(seen[1].url).toBe("/people/a%20b/c%25d");
+  });
+
+  it("never puts a name or label in the URL", async () => {
+    const seen = recordRequests(PERSON_RESPONSE);
+
+    await addPerson(CASE, NAME);
+    await renamePerson(CASE, PERSON, NAME);
+    await confirmPerson(CASE, PERSON, LABEL);
+
+    for (const config of seen) {
+      expect(config.url).not.toContain("Meera");
+      expect(config.url).not.toContain("Sharma");
+      expect(config.params).toBeUndefined();
+    }
+  });
+});
+
+describe("people errors", () => {
+  it.each([
+    [400, "This case is approved and can no longer be changed.", () => addPerson(CASE, NAME)],
+    [404, "Person not found for this case", () => getPerson(CASE, PERSON)],
+    [409, "The extracted information was not extracted from the current transcript version "
+      + "(or its source is unknown). Re-extract it from the current transcript, then import "
+      + "the people. Nothing was changed.", () => importExtractedPeople(CASE)],
+    [409, "The name of an extracted person is the name the extraction found and cannot be "
+      + "changed. Add the person under the correct name instead. Nothing was changed.",
+    () => renamePerson(CASE, PERSON, NAME)],
+    [409, "The person already has the role WITNESS. Nothing was changed.",
+      () => assignPersonRole(CASE, PERSON, "WITNESS")],
+    [409, "The transcript was changed while this request was being stored. Nothing was "
+      + "changed. Reload the case and try again.", () => confirmPerson(CASE, PERSON, LABEL)],
+    [404, "The person does not have the role VICTIM", () => removePersonRole(CASE, PERSON, "VICTIM")],
+  ])("propagates a %i with the backend's message", async (status, detail, call) => {
+    useAdapter((config) => {
+      throw httpError(status, { detail }, config);
+    });
+
+    const failure = call();
+
+    await expect(failure).rejects.toMatchObject({ status, message: detail, fieldErrors: {} });
+  });
+
+  it("turns a 422 for the name into fieldErrors.name without the submitted name", async () => {
+    useAdapter((config) => {
+      throw httpError(422, {
+        detail: [{
+          type: "value_error", loc: ["body", "name"],
+          msg: "Value error, must not contain control characters", input: NAME,
+        }],
+      }, config);
+    });
+
+    const failure = addPerson(CASE, NAME);
+
+    await expect(failure).rejects.toMatchObject({
+      status: 422,
+      fieldErrors: { name: "must not contain control characters" },
+      message: "Name: must not contain control characters",
+    });
+    await expect(failure).rejects.not.toThrow(NAME);
+  });
+
+  it("turns a 422 for an invalid role into fieldErrors.role", async () => {
+    useAdapter((config) => {
+      throw httpError(422, {
+        detail: [{ type: "enum", loc: ["body", "role"], msg: "Input should be 'COMPLAINANT', ...", input: "X" }],
+      }, config);
+    });
+    await expect(assignPersonRole(CASE, PERSON, "X")).rejects.toMatchObject({
+      status: 422, fieldErrors: { role: "Input should be 'COMPLAINANT', ..." },
+    });
+  });
+
+  it("logs only method, URL and status: never names, labels or response bodies", async () => {
+    useAdapter((config) => {
+      throw httpError(409, { detail: `Conflict about ${NAME} confirmed by ${LABEL}` }, config);
+    });
+
+    await expect(confirmPerson(CASE, PERSON, LABEL)).rejects.toThrow(NAME);
+    await expect(renamePerson(CASE, PERSON, NAME)).rejects.toMatchObject({ status: 409 });
+
+    const logged = consoleText();
+    expect(logged).toContain(`POST /people/${CASE}/${PERSON}/confirm`);
+    expect(logged).toContain(`PUT /people/${CASE}/${PERSON}`);
+    expect(logged).toContain("409");
+    for (const value of [NAME, LABEL, "Conflict", "detail"]) expect(logged).not.toContain(value);
+  });
+});
+
+describe("FIR regeneration", () => {
+  const OVERRIDES = {
+    complainant_name: "Asha Verma",
+    complainant_address: "12 Park Road",
+    police_station: "Civil Lines",
+  };
+
+  it("posts the overrides to /fir/regenerate/{case_id} in the body", async () => {
+    const seen = recordRequests({ success: true, case_id: CASE, status: "DRAFT" });
+
+    await expect(regenerateFIR(CASE, OVERRIDES)).resolves.toEqual({
+      success: true, case_id: CASE, status: "DRAFT",
+    });
+
+    expect(seen[0].method).toBe("post");
+    expect(seen[0].url).toBe(`/fir/regenerate/${CASE}`);
+    expect(sentBody(seen[0])).toEqual(OVERRIDES);
+    expect(seen[0].params).toBeUndefined();
+  });
+
+  it("sends an empty body without overrides, as generation does", async () => {
+    const seen = recordRequests({});
+    await regenerateFIR(CASE);
+    await generateFIR(CASE);
+    expect(sentBody(seen[0])).toEqual({});
+    expect(sentBody(seen[1])).toEqual({});
+    expect(seen[1].url).toBe(`/fir/generate/${CASE}`);
+  });
+
+  it("encodes the case ID and never puts personal data in the URL", async () => {
+    const seen = recordRequests({});
+    await regenerateFIR("a/b", OVERRIDES);
+    expect(seen[0].url).toBe("/fir/regenerate/a%2Fb");
+    for (const value of Object.values(OVERRIDES)) expect(seen[0].url).not.toContain(value);
+  });
+
+  it.each([
+    [409, "The extracted information was not extracted from the current transcript version "
+      + "(or its source is unknown). Re-extract it from the current transcript, then generate "
+      + "the FIR draft. Nothing was changed."],
+    [400, "This case is approved and can no longer be changed."],
+    [404, "Entities not found. Please run entity extraction first."],
+  ])("propagates a %i with the backend's message, logging no personal data", async (status, detail) => {
+    useAdapter((config) => {
+      throw httpError(status, { detail }, config);
+    });
+
+    await expect(regenerateFIR(CASE, OVERRIDES)).rejects.toMatchObject({ status, message: detail });
+
+    const logged = consoleText();
+    expect(logged).toContain(`POST /fir/regenerate/${CASE}`);
+    expect(logged).toContain(String(status));
+    for (const value of Object.values(OVERRIDES)) expect(logged).not.toContain(value);
+    expect(logged).not.toContain("detail");
   });
 });

@@ -33,6 +33,10 @@ api.interceptors.request.use(
   },
 );
 
+// One URL path segment. Identifiers are UUIDs, but are encoded regardless so
+// that no value can change the path. Personal data never goes in a URL.
+const segment = (value) => encodeURIComponent(String(value));
+
 // Location parts of a FastAPI validation error that are not field names
 const VALIDATION_LOCATIONS = new Set(["body", "query", "path", "form", "header"]);
 
@@ -181,16 +185,64 @@ export const getTranscript = async (caseId) => {
 };
 
 /**
- * Update transcript text
+ * Correct a transcript by storing a NEW version (PUT /upload/transcript/{case_id}).
+ * No stored version is ever changed.
+ *
+ * Sent as form fields (the backend reads Form parameters): `text` and
+ * `base_version` always; `author_label` and `reason` only when given.
+ * The multipart Content-Type is set explicitly: with the instance's JSON
+ * default, axios would turn the FormData into a JSON body.
+ *
+ * Refused, storing nothing: 409 when `baseVersion` is no longer the current
+ * version (the response header X-Current-Transcript-Version names it), 400
+ * once the case is approved, 404 without a transcript, 422 for blank text or
+ * invalid fields. Identical text stores nothing and answers with the current
+ * version and `version_created` = false.
+ *
  * @param {string} caseId - Case UUID
- * @param {string} text - New transcript text
- * @returns {Promise} Updated transcript
+ * @param {string} text - Corrected transcript text
+ * @param {number} baseVersion - Version number the correction was based on
+ * @param {{authorLabel?: (string|null), reason?: (string|null)}} [options]
+ *   authorLabel: free-text label, recorded as UNAUTHENTICATED (not an identity);
+ *   reason: optional reason for the correction
+ * @returns {Promise<Object>} The stored (or, if identical, current) version
  */
-export const updateTranscript = async (caseId, text) => {
+export const updateTranscript = async (
+  caseId,
+  text,
+  baseVersion,
+  { authorLabel = null, reason = null } = {},
+) => {
   const formData = new FormData();
   formData.append("text", text);
+  // Left out when not given, so the backend reports it as missing (422)
+  if (baseVersion !== undefined && baseVersion !== null) {
+    formData.append("base_version", String(baseVersion));
+  }
+  if (authorLabel !== null && authorLabel !== undefined) {
+    formData.append("author_label", authorLabel);
+  }
+  if (reason !== null && reason !== undefined) {
+    formData.append("reason", reason);
+  }
 
-  const response = await api.put(`/upload/transcript/${caseId}`, formData);
+  const response = await api.put(`/upload/transcript/${segment(caseId)}`, formData, {
+    headers: {
+      "Content-Type": "multipart/form-data",
+    },
+  });
+  return response.data;
+};
+
+/**
+ * Complete version history of a case's transcript, oldest first
+ * (GET /upload/transcript/{case_id}/versions). 404 without a transcript.
+ * @param {string} caseId - Case UUID
+ * @returns {Promise<{case_id: string, current_version: number, total: number, versions: Object[]}>}
+ *   Each version has the same shape as getTranscript's response
+ */
+export const getTranscriptVersions = async (caseId) => {
+  const response = await api.get(`/upload/transcript/${segment(caseId)}/versions`);
   return response.data;
 };
 
@@ -241,6 +293,24 @@ export const updateEntities = async (caseId, entities) => {
  */
 export const generateFIR = async (caseId, options = {}) => {
   const response = await api.post(`/fir/generate/${caseId}`, options);
+  return response.data;
+};
+
+/**
+ * Regenerate the FIR draft of a case from its current entities
+ * (POST /fir/regenerate/{case_id}). Replaces the existing draft text,
+ * including any edits made to it; the new draft is in DRAFT status and must
+ * be reviewed again. Takes the same optional overrides as generateFIR
+ * (complainant_name, complainant_address, police_station), sent in the body.
+ * Refused, changing nothing: 409 when the entities were not extracted from
+ * the current transcript version (extract again first), 400 once the case is
+ * approved, 404 without entities.
+ * @param {string} caseId - Case UUID
+ * @param {Object} options - Optional overrides
+ * @returns {Promise} { success, case_id, fir_content, language, status }
+ */
+export const regenerateFIR = async (caseId, options = {}) => {
+  const response = await api.post(`/fir/regenerate/${segment(caseId)}`, options);
   return response.data;
 };
 
@@ -395,6 +465,263 @@ export const downloadPDF = async (caseId) => {
  */
 export const getPDFPreview = async (caseId) => {
   const response = await api.get(`/pdf/preview/${caseId}`);
+  return response.data;
+};
+
+// ============== People APIs ==============
+//
+// People of a case, the roles an officer assigns to them, and officer
+// confirmation against the current transcript version (backend:
+// routes/people.py). Each function builds its own request body from the
+// arguments it names: origin, extraction provenance, transcript versions,
+// confirmation times and identity are set by the server and cannot be sent.
+//
+// Errors are the usual rejected Error with `status` and `message` (see
+// toApiError). Every route answers 400 for a malformed ID and 404 for an
+// unknown case; every change answers 400 once the case is approved. A 400
+// therefore does not by itself say which of the two applies. Statuses
+// specific to each operation are listed on the function.
+//
+// The backend recomputes is_stale and is_confirmation_current from the
+// current transcript on every read; after any change, getPeople returns the
+// state as stored.
+
+/**
+ * Where a person came from. Set by the server only.
+ * - "EXTRACTED": produced by the AI extraction. The name is a stored
+ *   extraction entry backed by a qualifying AI-produced person-name span
+ *   (regex output, or promoted model output) of the exact transcript version
+ *   recorded in extracted_from_transcript_id. A name an officer typed or
+ *   changed in the entity record is never EXTRACTED.
+ * - "OFFICER_ADDED": added explicitly by an officer.
+ * @typedef {"EXTRACTED"|"OFFICER_ADDED"} PersonOrigin
+ */
+
+/**
+ * A role an officer assigned. Never assigned automatically, and it says
+ * nothing about confirmation.
+ * @typedef {"COMPLAINANT"|"VICTIM"|"ACCUSED"|"SUSPECT"|"WITNESS"|"OTHER"} PersonRole
+ */
+
+/**
+ * A person of a case (PersonResponse).
+ * @typedef {Object} Person
+ * @property {string} id
+ * @property {string} case_id
+ * @property {string} name - Display name (trimmed). For EXTRACTED people, the extracted name
+ * @property {PersonOrigin} origin
+ * @property {(string|null)} extracted_from_transcript_id - Transcript version the AI
+ *   extraction read; null for OFFICER_ADDED people
+ * @property {PersonRole[]} roles - In the fixed order of PERSON_ROLES. Independent of confirmation
+ * @property {(string|null)} confirmed_against_transcript_id - Version an officer confirmed
+ *   the person against; null when unconfirmed. Kept (not erased) when the transcript changes
+ * @property {(string|null)} confirmed_at - Server time of the confirmation (UTC, ISO text without offset)
+ * @property {(string|null)} confirmed_by_label - Free text typed at confirmation; not an identity
+ * @property {("UNAUTHENTICATED"|null)} confirmed_by_identity_assurance - "UNAUTHENTICATED"
+ *   whenever a confirmation exists (nobody is authenticated); null when unconfirmed
+ * @property {boolean} is_confirmation_current - True only when confirmed against the
+ *   CURRENT transcript version; false when unconfirmed or confirmed against an older one
+ * @property {boolean} is_stale - Extraction provenance only, not confirmation: true for an
+ *   EXTRACTED person whose source is not the current transcript version; always false for
+ *   OFFICER_ADDED people
+ * @property {string} created_at
+ * @property {string} updated_at
+ */
+
+/**
+ * All people of a case (PeopleListResponse), ordered by creation time, then id.
+ * @typedef {Object} PeopleList
+ * @property {string} case_id
+ * @property {(string|null)} current_transcript_id - Current transcript version; null without a transcript
+ * @property {Person[]} people
+ */
+
+/**
+ * Result of importing the AI-extracted names (PeopleImportResponse).
+ * @typedef {Object} PeopleImportResult
+ * @property {boolean} success
+ * @property {string} case_id
+ * @property {string} source_transcript_id - Version the stored extraction read (the current one)
+ * @property {boolean} already_imported - True when EXTRACTED people of this version already
+ *   existed: nothing was created by this request
+ * @property {number} created_count - EXTRACTED people created by this request
+ * @property {number} skipped_count - Stored entries that are not a usable name (blank, not
+ *   text, too long, control characters); nothing is created for them
+ * @property {number} unverified_count - Usable names not backed by a qualifying AI span of the
+ *   source version (for example a name an officer typed or changed in the entity record).
+ *   They are NOT created as people; an officer adds them with addPerson
+ * @property {Person[]} people - The EXTRACTED people of source_transcript_id, created now or earlier
+ *
+ * skipped_count and unverified_count describe the stored entries as they are now, also when
+ * already_imported is true.
+ */
+
+/**
+ * Result of deleting a person: the person is not returned.
+ * @typedef {Object} DeleteResult
+ * @property {boolean} success
+ * @property {string} message
+ */
+
+/**
+ * Body of addPerson and renamePerson: the name only.
+ * @typedef {Object} PersonNameRequest
+ * @property {string} name - 1-255 characters after trimming, no control characters
+ */
+
+/**
+ * Body of assignPersonRole.
+ * @typedef {Object} PersonRoleRequest
+ * @property {PersonRole} role
+ */
+
+/**
+ * Body of confirmPerson: the label only. The transcript version and the
+ * time are chosen by the server.
+ * @typedef {Object} PersonConfirmRequest
+ * @property {(string|null)} confirmed_by_label - Optional free text, max 255; blank is "not given"
+ */
+
+/** The roles, in the backend's order (PersonRole in backend/schemas/schemas.py). */
+export const PERSON_ROLES = Object.freeze([
+  "COMPLAINANT",
+  "VICTIM",
+  "ACCUSED",
+  "SUSPECT",
+  "WITNESS",
+  "OTHER",
+]);
+
+/** The origins, in the backend's order (PersonOrigin in backend/schemas/schemas.py). */
+export const PERSON_ORIGINS = Object.freeze(["EXTRACTED", "OFFICER_ADDED"]);
+
+const peoplePath = (caseId) => `/people/${segment(caseId)}`;
+const personPath = (caseId, personId) => `${peoplePath(caseId)}/${segment(personId)}`;
+
+/**
+ * All people of a case (GET /people/{case_id}).
+ * @param {string} caseId
+ * @returns {Promise<PeopleList>}
+ */
+export const getPeople = async (caseId) => {
+  const response = await api.get(peoplePath(caseId));
+  return response.data;
+};
+
+/**
+ * One person (GET /people/{case_id}/{person_id}). 404 when the person does
+ * not exist or belongs to another case.
+ * @param {string} caseId
+ * @param {string} personId
+ * @returns {Promise<Person>}
+ */
+export const getPerson = async (caseId, personId) => {
+  const response = await api.get(personPath(caseId, personId));
+  return response.data;
+};
+
+/**
+ * Add a person an officer entered (POST /people/{case_id}; 201). Origin is
+ * always OFFICER_ADDED; no role or confirmation is set. 422 for an invalid
+ * name (error.fieldErrors.name).
+ * @param {string} caseId
+ * @param {string} name
+ * @returns {Promise<Person>}
+ */
+export const addPerson = async (caseId, name) => {
+  /** @type {PersonNameRequest} */
+  const body = { name };
+  const response = await api.post(peoplePath(caseId), body);
+  return response.data;
+};
+
+/**
+ * Create EXTRACTED people from the AI-extracted names of the current
+ * extraction (POST /people/{case_id}/import). No request body: names are
+ * read only from the stored extraction. Idempotent per transcript version
+ * (already_imported). 404 without an extraction; 409 when the extraction is
+ * not from the current transcript version (or its source is unknown: extract
+ * again first) or the transcript changed while importing.
+ * @param {string} caseId
+ * @returns {Promise<PeopleImportResult>}
+ */
+export const importExtractedPeople = async (caseId) => {
+  const response = await api.post(`${peoplePath(caseId)}/import`);
+  return response.data;
+};
+
+/**
+ * Change the display name of an OFFICER_ADDED person (PUT
+ * /people/{case_id}/{person_id}). Clears the person's confirmation (it was
+ * of the earlier name); roles are kept. 409 for an EXTRACTED person, whose
+ * name cannot be changed; 422 for an invalid name.
+ * @param {string} caseId
+ * @param {string} personId
+ * @param {string} name
+ * @returns {Promise<Person>}
+ */
+export const renamePerson = async (caseId, personId, name) => {
+  /** @type {PersonNameRequest} */
+  const body = { name };
+  const response = await api.put(personPath(caseId, personId), body);
+  return response.data;
+};
+
+/**
+ * Delete a person and its roles (DELETE /people/{case_id}/{person_id}).
+ * @param {string} caseId
+ * @param {string} personId
+ * @returns {Promise<DeleteResult>}
+ */
+export const deletePerson = async (caseId, personId) => {
+  const response = await api.delete(personPath(caseId, personId));
+  return response.data;
+};
+
+/**
+ * Assign a role (POST /people/{case_id}/{person_id}/roles; 201). 409 when the
+ * person already has it; 422 for a role not in PERSON_ROLES.
+ * @param {string} caseId
+ * @param {string} personId
+ * @param {PersonRole} role
+ * @returns {Promise<Person>}
+ */
+export const assignPersonRole = async (caseId, personId, role) => {
+  /** @type {PersonRoleRequest} */
+  const body = { role };
+  const response = await api.post(`${personPath(caseId, personId)}/roles`, body);
+  return response.data;
+};
+
+/**
+ * Remove a role (DELETE /people/{case_id}/{person_id}/roles/{role}). 404 when
+ * the person does not have it; 422 for a role not in PERSON_ROLES.
+ * @param {string} caseId
+ * @param {string} personId
+ * @param {PersonRole} role
+ * @returns {Promise<Person>}
+ */
+export const removePersonRole = async (caseId, personId, role) => {
+  const response = await api.delete(`${personPath(caseId, personId)}/roles/${segment(role)}`);
+  return response.data;
+};
+
+/**
+ * Confirm a person against the CURRENT transcript version
+ * (POST /people/{case_id}/{person_id}/confirm). The server chooses the
+ * version and the time; only the label is sent. The label is recorded as
+ * UNAUTHENTICATED: a confirmation is not identity verification.
+ * Re-confirming replaces the earlier confirmation; roles are not changed.
+ * 404 without a transcript; 409 when the transcript changed meanwhile.
+ * @param {string} caseId
+ * @param {string} personId
+ * @param {(string|null)} [confirmedByLabel]
+ * @returns {Promise<Person>}
+ */
+export const confirmPerson = async (caseId, personId, confirmedByLabel = null) => {
+  /** @type {PersonConfirmRequest} */
+  const body = { confirmed_by_label: confirmedByLabel };
+  const response = await api.post(`${personPath(caseId, personId)}/confirm`, body);
   return response.data;
 };
 
