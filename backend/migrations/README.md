@@ -26,32 +26,27 @@ anywhere else would act on a different (new, empty) database.
   `tests/test_transcript_versions.py`, `tests/test_transcript_provenance.py`,
   `tests/test_case_registration_migration.py`,
   `tests/test_case_people_migration.py`), on disposable databases only.
-- **`backend/casesync.db` is at `0003_transcript_provenance`, two revisions
-  behind head.** Neither `0004_case_registration` nor `0005_case_people` has
-  been applied to it; both must be, after a verified backup, before the
-  application code that uses them runs against it. It must
-  be backed up (verified) and upgraded by the owner before the application
-  code that reads the registration columns runs against it: otherwise every
-  query on `cases` fails with "no such column". It was adopted (verified against the baseline, backed up and
-  stamped at `0001_baseline`) and upgraded to `0002_transcript_versions` on
-  2026-11-15 (`docs/architecture/m1_2_1_database_adoption_execution_report.md`),
-  and later upgraded to `0003_transcript_provenance` after a fresh verified
-  backup, with its existing rows preserved.
+- **`backend/casesync.db` is at `0005_case_people` (head).** It was adopted
+  (verified against the baseline, backed up and stamped at `0001_baseline`)
+  and upgraded to `0002_transcript_versions` on 2026-11-15
+  (`docs/architecture/m1_2_1_database_adoption_execution_report.md`), later
+  upgraded to `0003_transcript_provenance`, and on 2026-11-18 upgraded to
+  `0005_case_people` (through `0004_case_registration`) with
+  `adopt_database.py upgrade`, after a fresh verified backup and a rehearsal
+  on a copy. Each time its existing rows were preserved.
   No other installation (Docker volume, PostgreSQL) has been touched; each
   still needs its own adoption.
-- **The models describe the `0005` schema.** The application cannot read
-  or write cases in a database that is still at `0003`, entities or FIR
-  drafts in one at `0002`, nor transcripts in one at the pre-migration
-  schema: such a database must be adopted (below) and upgraded to head
-  first. Startup does not detect this yet.
-- **The provenance columns exist but are not populated.** `0003` added
+- **The models describe the `0005` schema, and startup enforces it.** The
+  application starts only on a database at the head revision (see "Startup
+  schema check" below). A database at an earlier revision, or without
+  `alembic_version`, is refused with a message naming what to do.
+- **Provenance is recorded for new rows only.** `0003` added
   `entities.source_transcript_id`, `entities.extracted_at` and
-  `fir_drafts.source_transcript_id`. No application code writes them:
-  every row, old or new, has NULL there. NULL means "not recorded", and
-  nothing fills it in afterwards by assumption.
-- The application still calls `create_all()` at startup (see "Startup
-  transition" below). It does not run migrations. On a new, empty database
-  `create_all()` builds the current schema including the triggers.
+  `fir_drafts.source_transcript_id`. Extraction and FIR generation now
+  fill them in; rows stored before that keep NULL. NULL means "not
+  recorded", and nothing fills it in afterwards by assumption.
+- The application never calls `create_all()` and never runs migrations.
+  Every schema, including a new one, is built with `alembic upgrade head`.
 - Application connections to SQLite now enforce foreign keys
   (`database.py`). Migrations run with enforcement off and check integrity
   themselves.
@@ -112,10 +107,9 @@ anywhere else would act on a different (new, empty) database.
   that refer to them and case deletion fails. Do not add a reverse
   relationship on `Transcript`; it would make the session set the
   provenance to NULL when a version is deleted.
-- Nothing writes provenance yet: the columns are in the schema, and
-  extraction and FIR generation leave them NULL. Recording them is not
-  scheduled; if it is added, it belongs in the two places that store an
-  extraction result and a generated draft.
+- Provenance is written in the two places that store an extraction result
+  and a generated draft (`routes/ner.py`, `routes/fir.py`). Rows from before
+  that keep NULL.
 - Downgrade to `0002` is refused, changing nothing, while any entity or
   draft row carries provenance; otherwise restore from a backup.
 - The revision ID is shorter than the file name because Alembic stores it
@@ -189,9 +183,24 @@ This creates the tables and triggers and records the revision in
 `alembic_version`.
 Running it again changes nothing. Start the application afterwards as usual.
 
-Until the startup transition below is made, a fresh install that skips this
-command still works (startup creates the tables), but it then counts as an
-existing unmanaged database and must go through the adoption procedure.
+This command is required: the application does not create tables. Started
+without it, it refuses to start (the database file does not exist, or has
+no `alembic_version`), and creates nothing.
+
+With Docker, run the same command once in the backend container, against the
+database on the `backend_data` volume, before the first start:
+
+```
+docker compose build
+docker compose run --rm backend alembic upgrade head
+docker compose up -d
+```
+
+There is no automatic migration entrypoint. After an update that adds a
+revision, the application refuses to start until the same one-off command
+has been run (back up the volume's `casesync.db` first). A volume whose
+database was created by an earlier version at startup (tables, but no
+`alembic_version`) must be adopted first (below).
 
 ## Existing installations (adoption)
 
@@ -242,29 +251,35 @@ unmanaged database only when the calling code sets
 all checks have passed and which cannot be done from the `alembic` command
 line.
 
-## Startup transition (not done yet)
+## Startup schema check
 
-Today `init_db()` (`database.py`) calls `Base.metadata.create_all()`. It is
-reached from application startup (`main.py`, lifespan) and from the test
-fixture `db` (`tests/conftest.py`). `README.md` now tells fresh installs to
-run `alembic upgrade head`; the Windows batch scripts and the Docker image
-still rely on startup creating the tables.
-`drop_db()` (`drop_all()`) has no caller.
+Application startup (`main.py`, lifespan) calls
+`verify_schema_revision()` (`database.py`). It replaced `init_db()` /
+`create_all()`, which created missing tables and never altered existing
+ones, and so could leave an un-migrated database in a hybrid state that no
+revision describes.
 
-`create_all()` creates missing tables and never alters existing ones. Once a
-later revision changes a table, it would leave an un-migrated database in a
-hybrid state. The planned transition, in a separately reviewed checkpoint
-**after** every existing database to be kept has been stamped:
+- The required revision is the single head of the scripts in `versions/`,
+  read with Alembic's `ScriptDirectory` from `alembic.ini` (no hard-coded
+  value; nothing to update when a revision is added). More than one head
+  is a configuration error, reported before the database is opened.
+- For a file-based SQLite URL, a database file that does not exist is
+  refused before connecting, so no empty file is created.
+- Then it reads `alembic_version` on the application's engine (read-only
+  SELECT and PRAGMA queries only), and starts only if the table holds exactly one row equal
+  to the head. It refuses, naming the required revision and what to do, when
+  the table is missing, empty, holds several rows or a malformed value, or
+  names an earlier revision or one these scripts do not contain.
+- It never creates, migrates or repairs anything. Connection errors
+  (database unavailable or locked) stop startup too.
+- These refusals (`SchemaRevisionError`) are logged and shown with their
+  text, which holds only fixed text, revision IDs and counts. Any other
+  error is logged as type and code location only, never its message, which
+  may contain the URL.
 
-1. Startup stops calling `init_db()`. It performs a read-only check that the
-   database's `alembic_version` equals the code's head revision, and refuses
-   to start otherwise. It never migrates and never creates tables.
-2. The `db` test fixture builds its schema with `alembic upgrade head`.
-3. Setup scripts, `README.md`, `DATABASE_SETUP.md` and the Docker procedure
-   use `alembic upgrade head` for fresh installs.
-
-Doing step 1 before adoption would make the current, unstamped database
-unusable, which is why it is not part of M1.1.
+The test suite builds its temporary database with `alembic upgrade head`
+(`tests/conftest.py`); `tests/test_schema_revision_check.py` covers each case.
+`drop_db()` (`drop_all()`) is unchanged and has no caller.
 
 ## Rules for new revisions
 

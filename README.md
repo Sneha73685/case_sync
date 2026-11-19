@@ -18,7 +18,7 @@ This is an undergraduate project under development. Read [Current limitations](#
 - **Recovery of partly processed cases**: if extraction or draft generation did not complete, the case page offers the missing step again without a new upload.
 - **PDF download** of the draft, in English and Hindi.
 - **Dashboard**: case list with status and language filters, counts per status, deletion of draft cases. Each case shows whether it was registered or created by the audio-first upload, the complainant and police station where recorded, and how far it has got.
-- **Transcript versions**: the original transcript is never changed; a correction is stored as a new version (API only, see limitations).
+- **Transcript versions**: the original transcript is never changed. On the case page, "Correct transcript" opens an editor that saves the correction as a new version, and "Show version history" lists every version. Saving a correction does not extract information again or regenerate the draft.
 
 ## Technology
 
@@ -109,7 +109,7 @@ uvicorn main:app --reload --port 8000
 
 Keep the `.env` file out of version control and do not enable `DEBUG` outside local debugging (it logs SQL statements).
 
-If the server is started on a database that does not exist yet without running `alembic upgrade head` first, it still creates the tables, but that database is then not tracked by Alembic and must be adopted before any later migration. See `backend/migrations/README.md`. An existing database from an earlier version is upgraded with the procedure described there, never by deleting it.
+The server never creates tables and never runs migrations. At startup it checks, read-only, that the database is at the newest migration revision, and refuses to start otherwise: when the database file does not exist, has no Alembic version table, or is at an older or unknown revision. The message names the revision required and the command to run. After an update that adds a migration, back up `casesync.db` and run `alembic upgrade head` again. A database created by an earlier version without Alembic is adopted with the procedure in `backend/migrations/README.md`, never by deleting it.
 
 ### Frontend
 
@@ -129,11 +129,19 @@ The development server forwards `/api` requests to `http://localhost:8000` (`fro
 
 ### Windows helper scripts
 
-`setup-casesync.bat` installs dependencies and creates `backend\.env` from the sample; `start-casesync.bat` and `quick-start.bat` start both servers (backend on port 8000); `stop-casesync.bat` stops them. They do not run Alembic: on a new machine the database is created by the server at first start (see the note above).
+`setup-casesync.bat` installs dependencies, creates `backend\.env` from the sample, and creates the database with `alembic upgrade head` only when `DATABASE_URL` is the default local `backend\casesync.db` and that file does not exist yet (an existing database is left unchanged; upgrade it by hand after a backup; an external database, or a configuration that cannot be checked safely, is never migrated by the script and must be prepared by hand); `start-casesync.bat` and `quick-start.bat` start both servers (backend on port 8000); `stop-casesync.bat` stops them. The start scripts do not run Alembic: if the database is missing or not at the newest revision, the backend refuses to start (see the note above).
 
 ### Docker
 
-`docker compose up --build` builds both images; the application is then served on http://localhost with the API on port 8000. Set `DEEPGRAM_API_KEY` in the environment first. The database in the Docker volume is created by the server at first start and is not tracked by Alembic.
+Set `DEEPGRAM_API_KEY` in the environment first. Build the images, then create the database on the `backend_data` volume with an explicit one-off command, then start:
+
+```bash
+docker compose build
+docker compose run --rm backend alembic upgrade head
+docker compose up -d
+```
+
+The application is then served on http://localhost with the API on port 8000. The container never migrates by itself: after an update that adds a migration, the backend refuses to start until `docker compose run --rm backend alembic upgrade head` has been run again (back up the volume's `casesync.db` first). A volume whose database was created at startup by an earlier version (tables, but no Alembic version table) must be adopted first, as described in `backend/migrations/README.md`.
 
 ### Tests
 
@@ -159,8 +167,9 @@ npm run build       # check the production build
 | Route | Page |
 |---|---|
 | `/dashboard` | Dashboard |
-| `/cases/new` | Register a case (header: **New Case**) |
-| `/` | Audio-first upload (header: **Upload Audio**) |
+| `/` | Opens registration (`/cases/new`) |
+| `/cases/new` | Register a case (header: **New Case**; also the logo) |
+| `/upload` | Audio-first upload (header: **Upload Audio**) |
 | `/review/{case_id}` | Case page |
 
 ### Registration workflow
@@ -174,7 +183,7 @@ The registration is shown on the case page and can be edited ("Edit") until an F
 
 ### Audio-first workflow
 
-The original workflow is unchanged. **Upload Audio** (`/`): choose or drop an audio file and press "Process Audio & Generate FIR". The recording is transcribed, entities are extracted and the first draft is generated, all in one step. The language is detected automatically. The case has no registration details; the dashboard marks it "Audio upload", and none are inferred or filled in later.
+Registration is the default; the audio-first workflow remains available. **Upload Audio** (`/upload`): choose or drop an audio file and press "Upload and Transcribe". The recording is transcribed, opened as a new case, and nothing more is done: check the transcript on the case page, then start **Extract information** and **Generate FIR draft** there yourself. The language is detected automatically. The case has no registration details; the dashboard marks it "Audio upload", and none are inferred or filled in later. Cases created this way before registration existed open and work as before.
 
 ### Case page
 
@@ -264,7 +273,7 @@ All routes are under `/api`. The complete, generated reference is at http://loca
 
 ## Database
 
-SQLite file `backend/casesync.db`, four tables:
+SQLite file `backend/casesync.db`. Main tables:
 
 | Table | Content |
 |---|---|
@@ -273,7 +282,9 @@ SQLite file `backend/casesync.db`, four tables:
 | `entities` | One row per case: person names, locations, dates/times, the incident statement, raw extraction output |
 | `fir_drafts` | One row per case: draft text, status, officer notes, reviewer and approver names |
 
-`entities` and `fir_drafts` also have columns for the transcript version they were derived from. The application does not fill them yet. Schema changes are made only through Alembic migrations (`backend/migrations/README.md`). The current revision is `0004_case_registration`.
+`case_people` and `case_person_roles` hold the people of a case (extracted or added by an officer), their roles and officer confirmations.
+
+`entities` and `fir_drafts` also have columns for the transcript version they were derived from. They are filled in for extractions and drafts made since provenance was recorded; older rows keep NULL ("not recorded"). Schema changes are made only through Alembic migrations (`backend/migrations/README.md`). The current revision is `0005_case_people`; the server starts only on a database at that revision.
 
 Uploaded audio is stored in `backend/uploads/` and generated PDFs in `backend/pdfs/`, named after the case ID.
 
@@ -307,13 +318,14 @@ If a font file or the `uharfbuzz` package is missing, PDF download is refused wi
 - **Times on screen.** The server stores times in UTC without a timezone marker, and the interface shows them as if they were local time.
 - **Hindi PDFs.** Hindi rendering was checked by eye on generated pages of synthetic FIRs (vowel signs, conjuncts, punctuation, mixed Hindi-English text, numbers, wrapping). It has not been reviewed by an independent Hindi reader or tried with real statements.
 - **PDF status.** A PDF can be downloaded at any status and does not show the status, the reviewer or the approver; the template's "DRAFT" notice is part of the draft text.
-- **Corrections do not update the draft automatically.** After correcting entities, the draft changes only if it is regenerated through the API (which discards manual edits); the case page has no regenerate button.
-- **No transcript editor or in-browser recording** in the interface. Transcript correction exists in the API only.
+- **Corrections do not update the draft automatically.** After correcting entities or the transcript, the draft changes only when the officer uses "Regenerate FIR draft" on the case page, after a confirmation; this replaces the draft text, including manual edits. A draft made from an earlier transcript version cannot be reviewed or approved until the information has been extracted again and the draft regenerated.
+- **No in-browser recording** in the interface.
 - **Not a legally validated FIR format.** No claim of legal compliance or production-grade security is made.
 
 ## Troubleshooting
 
 - **Every request fails in the browser**: the backend is not running on port 8000.
+- **Backend stops at startup with "Database schema check failed"**: the database is missing or not at the newest migration revision; the message says which. Back up `casesync.db` if it exists, then run `alembic upgrade head` in `backend/` (Docker: `docker compose run --rm backend alembic upgrade head`). Start the backend from `backend/`: the default database path is relative to the working directory.
 - **"Speech-to-text is not configured"**: set `DEEPGRAM_API_KEY` in `backend/.env` and restart the backend.
 - **First extraction is slow**: the entity model is downloaded and loaded the first time it is used.
 - **PDF download fails with 503**: run `pip install -r requirements.txt` in the backend environment (the `uharfbuzz` package is missing) or restore `backend/services/fonts/`.

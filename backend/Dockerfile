@@ -43,5 +43,8 @@ RUN mkdir -p /app/.hf_cache
 
 EXPOSE 8000
 
-# Run with uvicorn; DEBUG is controlled by the .env / compose env vars
+# Run with uvicorn; DEBUG is controlled by the .env / compose env vars.
+# The server never creates tables or migrates: it refuses to start unless the
+# database is at the newest migration revision. Create or upgrade it first,
+# as an explicit one-off: docker compose run --rm backend alembic upgrade head
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

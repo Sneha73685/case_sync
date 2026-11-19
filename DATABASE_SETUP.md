@@ -6,16 +6,22 @@ The application has been configured to use SQLite by default for easier developm
 
 ## Quick Start (Recommended)
 
-The app is now configured with SQLite database. Just run the backend:
+The app is configured with an SQLite database. Create it with the migrations, then run the backend (both from `backend/`):
 
 ```bash
 cd backend
+alembic upgrade head
 uvicorn main:app --reload
 ```
 
-The SQLite database file `casesync.db` will be created automatically in the backend directory.
+`alembic upgrade head` creates `casesync.db` in the backend directory and records its schema revision. The server never creates tables itself: it checks at startup that the database is at the newest revision and refuses to start otherwise, naming the command to run. Run `alembic upgrade head` again (after backing up `casesync.db`) when an update adds a migration. See `backend/migrations/README.md`.
 
 ## Alternative: PostgreSQL Setup
+
+> **Not currently usable.** The migrations after the baseline
+> (`0002`–`0005`) are implemented for SQLite only, so a PostgreSQL database
+> cannot reach the revision the server requires, and the server refuses to
+> start on it. The steps below are kept for reference.
 
 If you prefer PostgreSQL, follow these steps:
 
@@ -86,7 +92,7 @@ DATABASE_URL=sqlite:///./casesync.db
 DATABASE_URL=postgresql://postgres:your_password@localhost:5432/casesync
 ```
 
-Just update the DATABASE_URL in your `.env` file and restart the application.
+A different `DATABASE_URL` names a different database: run `alembic upgrade head` against it before starting the application (PostgreSQL: see the note above).
 
 ## Troubleshooting
 
@@ -104,7 +110,7 @@ Just update the DATABASE_URL in your `.env` file and restart the application.
 
 ## Database Features
 
-Both SQLite and PostgreSQL support all CaseSync features:
+SQLite supports all CaseSync features (PostgreSQL currently does not; see the note above):
 
 - ✅ Case management
 - ✅ Audio transcription storage
@@ -113,4 +119,4 @@ Both SQLite and PostgreSQL support all CaseSync features:
 - ✅ Review workflow
 - ✅ PDF export
 
-**Note**: PostgreSQL is recommended for production, SQLite is perfect for development.
+**Note**: PostgreSQL support needs PostgreSQL versions of the migrations, which do not exist yet.
