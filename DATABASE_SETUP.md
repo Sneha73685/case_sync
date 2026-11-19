@@ -19,7 +19,7 @@ uvicorn main:app --reload
 ## Alternative: PostgreSQL Setup
 
 > **Not currently usable.** The migrations after the baseline
-> (`0002`–`0005`) are implemented for SQLite only, so a PostgreSQL database
+> (`0002`–`0006`) are implemented for SQLite only, so a PostgreSQL database
 > cannot reach the revision the server requires, and the server refuses to
 > start on it. The steps below are kept for reference.
 

@@ -209,6 +209,7 @@ DRAFT ──review──▶ REVIEWED ──approve──▶ APPROVED (final)
 - A draft can be approved only from REVIEWED.
 - **Changing the draft text invalidates the review.** Saving different text, or regenerating the draft, returns a REVIEWED or REJECTED draft to DRAFT and clears the reviewer's name; it must be reviewed again. Saving unchanged text or only notes does not.
 - Returning a draft to DRAFT clears the reviewer's name. Approval keeps it and records the approver.
+- A rejection records the rejecting officer separately (`rejected_by`) and keeps the reviewer's name. The rejecting officer stays recorded after the draft is edited, reviewed again or approved; a later rejection replaces it. The case page shows a rejected draft's rejecting officer as "Rejected by" ("Not recorded" when the rejection named nobody, as for rejections made before this was recorded), and an earlier rejection of a draft that has since been edited, reviewed again or approved as "Previously rejected by". The reviewer and the rejecting officer are always shown separately; the reviewer is never shown as the rejecting officer.
 - **An approved case is final.** No request can change its transcript, entities, draft, status or stored PDFs, or delete it; such requests are refused with HTTP 400 and the message "This case is approved and can no longer be changed." Reading the case and downloading its PDF remain possible.
 - Only DRAFT cases can be deleted.
 
@@ -280,11 +281,11 @@ SQLite file `backend/casesync.db`. Main tables:
 | `cases` | One row per case: language, status, timestamps, and the registration fields (all NULL for a case created by audio upload; `registered_at` is set only by registration) |
 | `transcripts` | Transcript versions of a case. Version 1 is the speech-to-text output; every later version is a human correction that names the version it was made from. Rows are never updated |
 | `entities` | One row per case: person names, locations, dates/times, the incident statement, raw extraction output |
-| `fir_drafts` | One row per case: draft text, status, officer notes, reviewer and approver names |
+| `fir_drafts` | One row per case: draft text, status, officer notes, reviewer, approver and rejecting officer names |
 
 `case_people` and `case_person_roles` hold the people of a case (extracted or added by an officer), their roles and officer confirmations.
 
-`entities` and `fir_drafts` also have columns for the transcript version they were derived from. They are filled in for extractions and drafts made since provenance was recorded; older rows keep NULL ("not recorded"). Schema changes are made only through Alembic migrations (`backend/migrations/README.md`). The current revision is `0005_case_people`; the server starts only on a database at that revision.
+`entities` and `fir_drafts` also have columns for the transcript version they were derived from. They are filled in for extractions and drafts made since provenance was recorded; older rows keep NULL ("not recorded"). Schema changes are made only through Alembic migrations (`backend/migrations/README.md`). The current revision is `0006_rejection_attribution`; the server starts only on a database at that revision.
 
 Uploaded audio is stored in `backend/uploads/` and generated PDFs in `backend/pdfs/`, named after the case ID.
 
