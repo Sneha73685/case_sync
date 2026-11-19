@@ -358,6 +358,9 @@ class FIRDraftResponse(FIRDraftBase):
     officer_notes: Optional[str] = None
     reviewed_by: Optional[str] = None
     approved_by: Optional[str] = None
+    rejected_by: Optional[str] = Field(
+        None, description="Officer named in the most recent rejection; kept as history "
+                          "after the draft is edited, reviewed again or approved")
     created_at: datetime
     updated_at: datetime
 

@@ -114,10 +114,17 @@ async def update_case_status(
     # reviewed_by names the reviewer of a draft that is REVIEWED. A draft
     # that goes back to DRAFT has no current review, so the name is cleared
     # (as when its text is edited). It is kept on APPROVED (the review the
-    # approval rests on) and on REJECTED (who rejected), and nothing else
-    # (notes, approver) is touched.
+    # approval rests on) and on REJECTED (the review that was rejected), and
+    # nothing else (notes, approver) is touched.
     if new_status == CaseStatusEnum.DRAFT:
         fir_draft.reviewed_by = None
+
+    # rejected_by names whoever this rejection names, independently of the
+    # reviewer, and is replaced on every rejection (None when it names
+    # nobody), so an earlier rejection is never attributed to this one. It
+    # is kept afterwards as history.
+    if new_status == CaseStatusEnum.REJECTED:
+        fir_draft.rejected_by = status_update.officer_name or None
 
     if status_update.officer_name:
         if new_status == CaseStatusEnum.REVIEWED:

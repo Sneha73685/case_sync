@@ -15,8 +15,8 @@ from alembic.util import CommandError
 from sqlalchemy import create_engine, inspect, text
 
 from migration_support import (
-    APP_TABLES, BACKEND_DIR, BASELINE, BASELINE_DDL, PEOPLE, PROVENANCE, REGISTRATION,
-    TRANSCRIPT_VERSIONS,
+    APP_TABLES, BACKEND_DIR, BASELINE, BASELINE_DDL, HEAD, PEOPLE, PROVENANCE, REGISTRATION,
+    REJECTION, TRANSCRIPT_VERSIONS,
     build_legacy_database as _build_legacy_database,
     config as _config,
     revision as _revision,
@@ -56,13 +56,14 @@ def test_history_is_one_line_starting_at_the_baseline():
 
     assert script.get_bases() == [BASELINE]
     assert script.get_revision(BASELINE).down_revision is None
-    assert script.get_heads() == [PEOPLE]
+    assert script.get_heads() == [REJECTION]
+    assert script.get_revision(REJECTION).down_revision == PEOPLE
     assert script.get_revision(PEOPLE).down_revision == REGISTRATION
     assert script.get_revision(REGISTRATION).down_revision == PROVENANCE
     assert script.get_revision(PROVENANCE).down_revision == TRANSCRIPT_VERSIONS
     assert script.get_revision(TRANSCRIPT_VERSIONS).down_revision == BASELINE
     assert [rev.revision for rev in script.walk_revisions()] == [
-        PEOPLE, REGISTRATION, PROVENANCE, TRANSCRIPT_VERSIONS, BASELINE]
+        REJECTION, PEOPLE, REGISTRATION, PROVENANCE, TRANSCRIPT_VERSIONS, BASELINE]
 
 
 def test_alembic_ini_holds_no_database_url():
@@ -280,4 +281,4 @@ def test_application_startup_verifies_but_never_writes_the_revision(client):
         tables = set(inspect(conn).get_table_names())
         rows = [row[0] for row in conn.execute(text("SELECT version_num FROM alembic_version"))]
     assert APP_TABLES <= tables
-    assert rows == [PEOPLE]
+    assert rows == [HEAD]

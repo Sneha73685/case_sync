@@ -571,6 +571,17 @@ class FIRDraft(Base):
         comment="Transcript version consumed when the draft was generated; NULL = unknown"
     )
 
+    # Added by 0006_rejection_attribution (declared last: SQLite's ADD COLUMN
+    # appends it). The officer named in the most recent rejection; NULL if the
+    # draft was never rejected or the rejection named nobody. Kept when the
+    # draft is edited, regenerated, reviewed again or approved: it is history,
+    # and the draft's status says whether it is rejected now.
+    rejected_by = Column(
+        String(255),
+        nullable=True,
+        comment="Name/ID of the officer who performed the latest rejection"
+    )
+
     # Relationship back to case
     case = relationship("Case", back_populates="fir_draft")
 

@@ -928,11 +928,12 @@ def test_model_schema_is_identical_to_the_migrated_schema(head, tmp_path):
         # SQLite quotes the name of a table that a migration rebuilt and renamed
         if key == ("table", "transcripts"):
             assert clauses(_unquoted(migrated["objects"][key])) == clauses(ddl)
-        elif key == ("table", "cases"):
-            # 0004_case_registration adds columns with ALTER TABLE ADD COLUMN
-            # (no rebuild), which SQLite splices into the stored DDL without
-            # the line breaks create_all() writes. Same text otherwise.
-            assert " ".join(migrated["objects"][key].split()) == " ".join(ddl.split())
+        elif key in (("table", "cases"), ("table", "fir_drafts")):
+            # 0004_case_registration (cases) and 0006_rejection_attribution
+            # (fir_drafts) add columns with ALTER TABLE ADD COLUMN (no
+            # rebuild), which SQLite splices into the stored DDL without the
+            # line breaks create_all() writes. Same text otherwise.
+            assert " ".join(_unquoted(migrated["objects"][key]).split()) == " ".join(ddl.split()), key
         else:
             assert _unquoted(migrated["objects"][key]) == ddl, key
 

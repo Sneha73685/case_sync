@@ -419,6 +419,84 @@ def test_approval_keeps_the_reviewer_and_records_the_approver(client, db, review
     assert statuses(db, reviewed_case.id) == ("APPROVED", "APPROVED")
 
 
+def test_rejection_by_another_officer_records_the_rejecter_and_keeps_the_reviewer(
+        client, db, reviewed_case):
+    """Officer A reviewed the draft; officer B rejects it. Both are recorded, separately."""
+    before = client.get(f"/api/fir/draft/{reviewed_case.id}").json()
+    assert before["reviewed_by"] == "Synthetic Officer"  # officer A
+
+    response = client.put(
+        f"/api/review/status/{reviewed_case.id}",
+        json={"status": "REJECTED", "officer_name": "Rejecting Officer",
+              "notes": "Rejected: synthetic reason."},
+    )
+
+    assert response.status_code == 200
+    after = client.get(f"/api/fir/draft/{reviewed_case.id}").json()
+    assert after["status"] == "REJECTED"
+    assert after.get("rejected_by") == "Rejecting Officer"  # officer B
+    assert after["reviewed_by"] == "Synthetic Officer"     # officer A, not overwritten
+    assert after["approved_by"] is None
+    assert after["officer_notes"] == "Rejected: synthetic reason."
+    # Nothing else about the draft changes
+    for key in ("id", "content", "source_transcript_id", "is_stale", "created_at"):
+        assert after[key] == before[key], key
+    draft = draft_row(db, reviewed_case.id)
+    assert (draft.rejected_by, draft.reviewed_by, draft.approved_by) == (
+        "Rejecting Officer", "Synthetic Officer", None)
+    assert statuses(db, reviewed_case.id) == ("REJECTED", "REJECTED")
+
+
+def attribution(db, case_id):
+    draft = draft_row(db, case_id)
+    return draft.status.value, draft.reviewed_by, draft.rejected_by, draft.approved_by
+
+
+def test_rejection_attribution_is_kept_as_history_and_names_only_its_own_rejection(
+        client, db, reviewed_case):
+    case_id = reviewed_case.id
+
+    def review_by(officer):
+        assert client.put(f"/api/review/status/{case_id}",
+                          json={"status": "REVIEWED", "officer_name": officer}).status_code == 200
+
+    def reject_by(officer=None):
+        body = {"status": "REJECTED", **({"officer_name": officer} if officer else {})}
+        assert client.put(f"/api/review/status/{case_id}", json=body).status_code == 200
+
+    reject_by("Officer B")
+    assert attribution(db, case_id) == ("REJECTED", "Synthetic Officer", "Officer B", None)
+
+    # Back to DRAFT: the review is cleared, the rejection is kept as history
+    assert set_status(client, case_id, "DRAFT").status_code == 200
+    assert attribution(db, case_id) == ("DRAFT", None, "Officer B", None)
+
+    # A second rejection, by another officer, names that officer only
+    review_by("Officer C")
+    reject_by("Officer D")
+    assert attribution(db, case_id) == ("REJECTED", "Officer C", "Officer D", None)
+
+    # A rejection that names nobody does not credit the earlier rejecter
+    assert set_status(client, case_id, "DRAFT").status_code == 200
+    review_by("Officer C")
+    reject_by()
+    assert attribution(db, case_id) == ("REJECTED", "Officer C", None, None)
+
+    # Rejected by E, then edited: back to DRAFT, rejection kept
+    assert set_status(client, case_id, "DRAFT").status_code == 200
+    review_by("Officer C")
+    reject_by("Officer E")
+    assert client.put(f"/api/fir/draft/{case_id}", json={"content": "Synthetic edit."}).status_code == 200
+    assert attribution(db, case_id) == ("DRAFT", None, "Officer E", None)
+
+    # A new review and approval record their own officers and keep the rejection history
+    review_by("Officer F")
+    assert client.put(f"/api/review/status/{case_id}",
+                      json={"status": "APPROVED", "officer_name": "Officer G"}).status_code == 200
+    assert attribution(db, case_id) == ("APPROVED", "Officer F", "Officer E", "Officer G")
+    assert client.get(f"/api/fir/draft/{case_id}").json()["rejected_by"] == "Officer E"
+
+
 @pytest.mark.parametrize("status", ["DRAFT", "REVIEWED", "REJECTED"])
 def test_repeating_the_current_status_changes_nothing(client, db, reviewed_case, status):
     """A status update to the status the case already has is refused; metadata stays as it was."""

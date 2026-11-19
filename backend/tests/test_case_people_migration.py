@@ -116,17 +116,18 @@ def migrated(seeded_0004):
 
 # --- revision -----------------------------------------------------------------------------
 
-def test_revision_follows_0004_by_its_actual_identifier_and_is_head():
+def test_revision_follows_0004_by_its_actual_identifier():
     module = _migration_module()
     script = ScriptDirectory.from_config(Config(str(BACKEND_DIR / "alembic.ini")))
 
-    assert module.revision == PEOPLE == HEAD == "0005_case_people"
+    assert module.revision == PEOPLE == "0005_case_people"
     # the revision identifier of 0004_case_registration.py, read from that revision
     assert module.down_revision == script.get_revision(REGISTRATION).revision
-    assert script.get_heads() == [PEOPLE]
+    # 0006_rejection_attribution follows it (test_rejection_attribution_migration.py)
+    assert script.get_revision(HEAD).down_revision == PEOPLE
     assert len(module.revision) <= 32  # alembic_version.version_num is VARCHAR(32)
     assert [r.revision for r in script.walk_revisions()] == [
-        "0005_case_people", "0004_case_registration", "0003_transcript_provenance",
+        "0006_rejection_attribution", "0005_case_people", "0004_case_registration", "0003_transcript_provenance",
         "0002_transcript_versions", "0001_baseline"]
 
 
@@ -252,11 +253,11 @@ def test_failure_part_way_rolls_the_upgrade_back(seeded_0004, monkeypatch):
     assert revision(path) == [PEOPLE]
 
 
-def test_repeated_upgrade_to_head_changes_nothing(migrated):
+def test_repeated_upgrade_to_0005_changes_nothing(migrated):
     path, _ = migrated
     before = schema(path)
 
-    command.upgrade(config(path), "head")
+    command.upgrade(config(path), PEOPLE)
 
     assert schema(path) == before
 

@@ -341,9 +341,10 @@ def test_e6_rejection_edit_re_review_and_approval(client, speech):
     assert _set_status(client, case_id, "REVIEWED", "Synthetic Reviewer").status_code == 200
     assert _draft(client, case_id)["reviewed_by"] == "Synthetic Reviewer"
 
-    # --- Reject, with a reason. The same officer rejects (see the report:
-    # the name of a different rejecting officer is not stored).
-    rejected = _set_status(client, case_id, "REJECTED", "Synthetic Reviewer",
+    # --- Reject, with a reason, by another officer. The rejecting officer is
+    # recorded in rejected_by (0006_rejection_attribution); the reviewer's name
+    # is kept and is not overwritten.
+    rejected = _set_status(client, case_id, "REJECTED", "Synthetic Rejecting Officer",
                            notes="Rejected: the place of the incident is incomplete.")
     assert rejected.status_code == 200
     assert (rejected.json()["previous_status"], rejected.json()["new_status"]) == (
@@ -353,6 +354,7 @@ def test_e6_rejection_edit_re_review_and_approval(client, speech):
             after_rejection["approved_by"], after_rejection["officer_notes"]) == (
         "REJECTED", "Synthetic Reviewer", None,
         "Rejected: the place of the incident is incomplete.")
+    assert after_rejection["rejected_by"] == "Synthetic Rejecting Officer"
     assert after_rejection["content"] == generated["content"]
     assert _statuses(client, case_id) == ("REJECTED", "REJECTED")
 
@@ -373,6 +375,7 @@ def test_e6_rejection_edit_re_review_and_approval(client, speech):
     assert after_edit["content"] == edited_text
     # The rejection reason is kept; the edit never changes provenance
     assert after_edit["officer_notes"] == after_rejection["officer_notes"]
+    assert after_edit["rejected_by"] == "Synthetic Rejecting Officer"  # kept as history
     assert (after_edit["source_transcript_id"], after_edit["is_stale"]) == (v1, False)
     assert _statuses(client, case_id) == ("DRAFT", "DRAFT")
 
@@ -391,6 +394,7 @@ def test_e6_rejection_edit_re_review_and_approval(client, speech):
         "APPROVED", "Second Synthetic Reviewer", "Synthetic Approver")
     assert final["content"] == edited_text
     assert final["officer_notes"] == after_rejection["officer_notes"]
+    assert final["rejected_by"] == "Synthetic Rejecting Officer"  # the earlier rejection
     assert (final["source_transcript_id"], final["is_stale"]) == (v1, False)
     assert _statuses(client, case_id) == ("APPROVED", "APPROVED")
 

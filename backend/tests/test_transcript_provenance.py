@@ -56,6 +56,16 @@ def _unquoted(ddl):
     return re.sub(r'^CREATE TABLE "(\w+)"', r"CREATE TABLE \1", ddl)
 
 
+# Added to fir_drafts by 0006_rejection_attribution with ALTER TABLE ... ADD
+# COLUMN, which SQLite writes into the table's DDL without create_all's line break.
+ADDED_COLUMN_DDL = ", rejected_by VARCHAR(255), \n\tPRIMARY KEY (id)"
+
+
+def _as_created(ddl):
+    """DDL with the column 0006 added spaced as create_all() writes it; nothing else changes."""
+    return ddl.replace(ADDED_COLUMN_DDL, ", \n\trejected_by VARCHAR(255), \n\tPRIMARY KEY (id)")
+
+
 def _rows(path, table):
     """All rows of a table as a sorted list (synthetic data only)."""
     engine = connect(path)
@@ -252,8 +262,10 @@ def test_entities_table_has_the_approved_columns_and_constraints(head):
     ]
 
 
-def test_fir_drafts_table_has_the_approved_columns_and_constraints(head):
-    table = schema(head)["tables"]["fir_drafts"]
+def test_fir_drafts_table_has_the_approved_columns_and_constraints(at_0003):
+    # Revision 0003's table. Later revisions add columns (0006: rejected_by,
+    # tested in test_rejection_attribution_migration.py).
+    table = schema(at_0003)["tables"]["fir_drafts"]
 
     assert [(c[0], c[1], c[2]) for c in table["columns"]] == [
         ("id", "NUMERIC", False),
@@ -709,7 +721,8 @@ def test_model_schema_matches_the_migrated_schema(head, tmp_path):
     assert set(migrated["objects"]) == set(modelled["objects"])
     for key in (("table", "entities"), ("table", "fir_drafts"), ("index", "uq_transcripts_case_id_id")):
         # exact DDL, apart from the quotes SQLite puts round a renamed table
-        assert _unquoted(migrated["objects"][key]) == modelled["objects"][key], key
+        # and the spacing ALTER TABLE ... ADD COLUMN writes (0006)
+        assert _as_created(_unquoted(migrated["objects"][key])) == modelled["objects"][key], key
 
 
 def test_autogenerate_finds_no_difference_from_the_models(head):
