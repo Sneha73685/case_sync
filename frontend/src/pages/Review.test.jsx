@@ -1257,3 +1257,102 @@ describe("draft reminder after editing the extracted information", () => {
     expect(screen.queryByText(/outdated|is out of date because/i)).toBeNull();
   });
 });
+
+// ============== Officer attribution (rejected_by) ==============
+
+describe("officer attribution on the FIR draft", () => {
+  // A current draft in the given status, with the given officer names
+  const attributed = (status, names = {}) =>
+    detail(registeredCase({ status }), {
+      transcript: versioned(1),
+      entities: currentEntities,
+      fir_draft: { ...currentDraft, status, rejected_by: null, ...names },
+    });
+
+  it("names the rejecting officer of a rejected draft, separately from the reviewer", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      attributed("REJECTED", { reviewed_by: "Officer A", rejected_by: "Officer B" }),
+    );
+    openReview();
+    expect(await screen.findByText("Rejected by: Officer B")).toBeTruthy();
+    expect(screen.getByText("Reviewed by: Officer A")).toBeTruthy();
+    // The reviewer is never shown as the rejecting officer
+    expect(screen.queryByText("Rejected by: Officer A")).toBeNull();
+    expect(screen.queryByText(/Approved by:/)).toBeNull();
+  });
+
+  it("says the rejecting officer was not recorded, and never names the reviewer instead", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      attributed("REJECTED", { reviewed_by: "Officer A", rejected_by: null }),
+    );
+    openReview();
+    expect(await screen.findByText("Rejected by: Not recorded")).toBeTruthy();
+    expect(screen.getByText("Reviewed by: Officer A")).toBeTruthy();
+    expect(screen.queryByText("Rejected by: Officer A")).toBeNull();
+  });
+
+  it("says not recorded for a rejected draft from before rejection attribution existed", async () => {
+    const { rejected_by: _omitted, ...older } = attributed("REJECTED", { reviewed_by: "Officer A" })
+      .fir_draft;
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase({ status: "REJECTED" }), {
+        transcript: versioned(1), entities: currentEntities, fir_draft: older,
+      }),
+    );
+    openReview();
+    expect(await screen.findByText("Rejected by: Not recorded")).toBeTruthy();
+  });
+
+  it("shows the reviewer of a reviewed draft and nothing about a rejection", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(attributed("REVIEWED", { reviewed_by: "Officer A" }));
+    openReview();
+    expect(await screen.findByText("Reviewed by: Officer A")).toBeTruthy();
+    expect(screen.queryByText(/rejected by/i)).toBeNull();
+    expect(screen.queryByText(/Approved by:/)).toBeNull();
+  });
+
+  it("shows the reviewer and the approver of an approved draft", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      attributed("APPROVED", { reviewed_by: "Officer A", approved_by: "Officer G" }),
+    );
+    openReview();
+    expect(await screen.findByText("Approved by: Officer G")).toBeTruthy();
+    expect(screen.getByText("Reviewed by: Officer A")).toBeTruthy();
+    expect(screen.queryByText(/rejected by/i)).toBeNull();
+  });
+
+  it("keeps an earlier rejection visible, as earlier, after the draft is edited and reviewed again", async () => {
+    // Rejected by B, then edited: back in DRAFT, the reviewer cleared, the rejection kept
+    vi.mocked(getCaseDetail).mockResolvedValueOnce(
+      attributed("DRAFT", { reviewed_by: null, rejected_by: "Officer B" }),
+    );
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      attributed("REVIEWED", { reviewed_by: "Officer C", rejected_by: "Officer B" }),
+    );
+    vi.mocked(updateCaseStatus).mockResolvedValue({});
+    const { user } = openReview();
+
+    expect(await screen.findByText("Previously rejected by: Officer B")).toBeTruthy();
+    expect(screen.queryByText(/Reviewed by:/)).toBeNull();
+    expect(screen.queryByText(/^Rejected by:/)).toBeNull();
+
+    await user.type(screen.getByPlaceholderText("Enter your name"), "Officer C");
+    await user.click(screen.getByRole("button", { name: "Mark as Reviewed" }));
+
+    expect(await screen.findByText("Reviewed by: Officer C")).toBeTruthy();
+    expect(screen.getByText("Previously rejected by: Officer B")).toBeTruthy();
+    expect(screen.queryByText(/^Rejected by:/)).toBeNull();
+    expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REVIEWED", "Officer C", "");
+  });
+
+  it("keeps an earlier rejection visible on an approved draft", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      attributed("APPROVED", { reviewed_by: "Officer C", approved_by: "Officer G", rejected_by: "Officer B" }),
+    );
+    openReview();
+    expect(await screen.findByText("Previously rejected by: Officer B")).toBeTruthy();
+    expect(screen.getByText("Reviewed by: Officer C")).toBeTruthy();
+    expect(screen.getByText("Approved by: Officer G")).toBeTruthy();
+    expect(screen.queryByText(/^Rejected by:/)).toBeNull();
+  });
+});

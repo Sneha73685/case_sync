@@ -981,7 +981,11 @@ function Review() {
             </div>
 
             {/* Approval Info */}
-            {(firDraft?.reviewed_by || firDraft?.approved_by) && (
+            {/* The rejecting officer is the draft's own rejected_by, never
+                the reviewer. It is kept after a rejected draft is edited or
+                reviewed again, and then shown as an earlier rejection. */}
+            {(firDraft?.reviewed_by || firDraft?.approved_by || firDraft?.rejected_by ||
+              firDraft?.status === "REJECTED") && (
               <div className="mt-4 pt-4 border-t border-gray-200 text-sm text-gray-500">
                 {firDraft?.reviewed_by && (
                   <p>Reviewed by: {firDraft.reviewed_by}</p>
@@ -989,10 +993,14 @@ function Review() {
                 {firDraft?.approved_by && (
                   <p>Approved by: {firDraft.approved_by}</p>
                 )}
-                {firDraft?.status === "REJECTED" && firDraft?.reviewed_by && (
+                {firDraft?.status === "REJECTED" ? (
                   <p className="text-red-600">
-                    Rejected by: {firDraft.reviewed_by}
+                    Rejected by: {firDraft.rejected_by || "Not recorded"}
                   </p>
+                ) : (
+                  firDraft?.rejected_by && (
+                    <p>Previously rejected by: {firDraft.rejected_by}</p>
+                  )
                 )}
               </div>
             )}
