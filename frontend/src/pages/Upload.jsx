@@ -480,7 +480,7 @@ function Upload() {
         <h3 className="font-medium text-gray-900 mb-2">How it works</h3>
         <ol className="list-decimal list-inside space-y-2 text-sm text-gray-600">
           <li>Upload an audio recording of the complaint (Hindi or English)</li>
-          <li>AI transcribes the audio using Whisper speech recognition</li>
+          <li>AI transcribes the audio using Deepgram speech recognition</li>
           <li>On the case page, check and correct the transcript</li>
           <li>Extract persons, locations and dates when you choose to, and check them</li>
           <li>Generate the FIR draft when you choose to, then review, edit and approve it</li>
