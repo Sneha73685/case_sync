@@ -10,6 +10,15 @@ from conftest import BACKEND_DIR, REPO_DIR
 
 def test_app_imports_and_serves_health_without_deepgram_credentials(tmp_path):
     """Fresh interpreter, no DEEPGRAM_API_KEY, no .env: import + /health work."""
+    from alembic import command
+    from alembic.config import Config
+
+    # Startup only verifies the schema revision; the database is built first,
+    # explicitly, with the migrations (as a real installation is).
+    cfg = Config(str(BACKEND_DIR / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", f"sqlite:///{tmp_path / 'startup.db'}")
+    command.upgrade(cfg, "head")
+
     env = {
         k: v for k, v in os.environ.items()
         if k not in ("DEEPGRAM_API_KEY", "DEBUG")

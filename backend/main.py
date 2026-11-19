@@ -17,7 +17,7 @@ import time
 
 from core.config import settings
 from core.errors import INTERNAL_ERROR_MESSAGE, describe_error_location
-from database import init_db
+from database import SchemaRevisionError, schema_error_message, verify_schema_revision
 
 # Import routers
 from routes import upload, ner, fir, review, pdf, people
@@ -36,20 +36,27 @@ async def lifespan(app: FastAPI):
     Application lifespan manager.
     Handles startup and shutdown events.
     """
-    # Startup: Initialize database
+    # Startup: verify, read-only, that the database is at the migration head.
+    # Startup never creates tables and never migrates (backend/migrations/README.md).
     logger.info("Starting %s v%s", settings.APP_NAME, settings.APP_VERSION)
     try:
-        init_db()
+        revision = verify_schema_revision()
+    except SchemaRevisionError as exc:
+        # Built from fixed text, revision IDs and counts only: safe to show.
+        message = schema_error_message(exc)
+        logger.error("Database schema check failed: %s", message)
+        raise RuntimeError(f"Database schema check failed: {message}") from None
     except Exception as exc:
-        # A database error message can contain the connection URL, host or
-        # user. Log only type and location, and stop startup with a clean
-        # error ("from None" keeps the original message out of the server's
-        # startup traceback).
+        # Any other database error message can contain the connection URL,
+        # host or user. Log only type and location, and stop startup with a
+        # clean error ("from None" keeps the original message out of the
+        # server's startup traceback).
         logger.error(
-            "Database initialisation failed: %s at %s",
+            "Database schema check failed: %s at %s",
             type(exc).__name__, describe_error_location(exc)
         )
-        raise RuntimeError("Database initialisation failed; see the application log.") from None
+        raise RuntimeError("Database schema check failed; see the application log.") from None
+    logger.info("Database schema is at revision %s.", revision)
     logger.info("Application startup complete.")
 
     yield  # Application runs here

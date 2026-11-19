@@ -266,15 +266,18 @@ def test_stamp_after_verification_writes_only_the_version_table(tmp_path):
 
 # --- Runtime behaviour is unchanged in M1.1 -------------------------------------
 
-def test_application_startup_does_not_require_or_create_a_revision(client):
+def test_application_startup_verifies_but_never_writes_the_revision(client):
     """
-    Startup still initialises tables as before and never runs migrations:
-    an existing, unstamped database keeps working until it is adopted.
+    Startup requires the database to be at the head revision (the test
+    database is built by the migrations, see conftest) and never runs
+    migrations: the revision stays exactly one row at head.
+    (tests/test_schema_revision_check.py covers the refused states.)
     """
     from database import engine
 
     assert client.get("/health").status_code == 200
     with engine.connect() as conn:
         tables = set(inspect(conn).get_table_names())
+        rows = [row[0] for row in conn.execute(text("SELECT version_num FROM alembic_version"))]
     assert APP_TABLES <= tables
-    assert "alembic_version" not in tables
+    assert rows == [PEOPLE]

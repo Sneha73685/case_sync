@@ -64,8 +64,28 @@ def _isolation(monkeypatch):
     yield
 
 
+TEST_DATABASE_URL = f"sqlite:///{TEST_ROOT / 'test.db'}"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _schema_at_head():
+    """
+    Build the temporary test database with the migrations, as a real
+    installation is built: startup only verifies the revision and never
+    creates tables. The URL is explicit and points into TEST_ROOT.
+    """
+    from alembic import command
+    from alembic.config import Config
+
+    assert TEST_DATABASE_URL == os.environ["DATABASE_URL"]
+    cfg = Config(str(BACKEND_DIR / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", TEST_DATABASE_URL)
+    command.upgrade(cfg, "head")
+    yield
+
+
 @pytest.fixture(scope="session")
-def client():
+def client(_schema_at_head):
     from main import app
 
     with TestClient(app, raise_server_exceptions=False) as test_client:
@@ -73,10 +93,9 @@ def client():
 
 
 @pytest.fixture()
-def db():
-    from database import SessionLocal, init_db
+def db(_schema_at_head):
+    from database import SessionLocal
 
-    init_db()
     session = SessionLocal()
     try:
         yield session

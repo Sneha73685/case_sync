@@ -367,7 +367,10 @@ def test_no_handler_builds_a_response_from_an_exception_object():
     for folder in ("core", "routes", "services"):
         sources += sorted((BACKEND_DIR / folder).glob("*.py"))
 
-    allowed_wrappers = {"type", "internal_error", "describe_error_location", "_safe_error_response", "_restore"}
+    # schema_error_message (database.py) returns the text of a SchemaRevisionError
+    # only, built from fixed text, revision IDs and counts; None for anything else.
+    allowed_wrappers = {"type", "internal_error", "describe_error_location", "_safe_error_response", "_restore",
+                        "schema_error_message"}
     handlers_seen = 0
     violations = []
 
@@ -477,7 +480,9 @@ def test_startup_database_failure_does_not_expose_the_error_message(monkeypatch,
     import main
     from fastapi.testclient import TestClient
 
-    monkeypatch.setattr(main, "init_db", boom)
+    # An unexpected error (not a SchemaRevisionError) during the startup
+    # schema check: only its type and location may be logged.
+    monkeypatch.setattr(main, "verify_schema_revision", boom)
 
     with caplog.at_level(logging.DEBUG):
         with pytest.raises(RuntimeError) as raised:
@@ -486,9 +491,9 @@ def test_startup_database_failure_does_not_expose_the_error_message(monkeypatch,
 
     # What the server would print for the failed startup
     printed = "".join(traceback.format_exception(raised.value))
-    assert "Database initialisation failed" in printed
+    assert "Database schema check failed" in printed
     logs = app_logs(caplog)
     for fragment in SECRET_FRAGMENTS[:-3]:
         assert fragment not in printed, fragment
         assert fragment not in logs, fragment
-    assert "Database initialisation failed: SyntheticFailure at " in logs
+    assert "Database schema check failed: SyntheticFailure at " in logs
