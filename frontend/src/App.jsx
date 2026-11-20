@@ -3,22 +3,25 @@
  * Sets up routing and global layout
  */
 
+import { useEffect } from "react";
 import {
-  BrowserRouter,
-  Routes,
-  Route,
+  createBrowserRouter,
+  RouterProvider,
+  Outlet,
   Link,
+  Navigate,
   useLocation,
 } from "react-router-dom";
 import Upload from "./pages/Upload";
 import Dashboard from "./pages/Dashboard";
 import Review from "./pages/Review";
+import Register from "./pages/Register";
 import useStore from "./store/useStore";
 
 // Navigation Header Component
 function Header() {
   const location = useLocation();
-  const { currentCase, reset } = useStore();
+  const currentCase = useStore((state) => state.currentCase);
 
   const isActive = (path) => location.pathname === path;
 
@@ -26,8 +29,16 @@ function Header() {
     <header className="bg-police-navy text-white shadow-lg">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex items-center justify-between h-16">
-          {/* Logo and Title */}
-          <Link to="/" className="flex items-center space-x-3" onClick={reset}>
+          {/* Logo and Title: a fresh registration. The current case is
+              cleared when the page is reached (state.newCase, see Layout),
+              not on the click itself: a click can be cancelled by the
+              unsaved-changes guard of the case page, and must then change
+              nothing. */}
+          <Link
+            to="/cases/new"
+            state={{ newCase: true }}
+            className="flex items-center space-x-3"
+          >
             <div className="w-10 h-10 bg-police-gold rounded-full flex items-center justify-center">
               <svg
                 className="w-6 h-6 text-police-navy"
@@ -52,14 +63,6 @@ function Header() {
           {/* Navigation Links */}
           <nav className="flex items-center space-x-4">
             <Link
-              to="/"
-              className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                isActive("/") ? "bg-primary-600" : "hover:bg-primary-700"
-              }`}
-            >
-              New Case
-            </Link>
-            <Link
               to="/dashboard"
               className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
                 isActive("/dashboard")
@@ -68,6 +71,24 @@ function Header() {
               }`}
             >
               Dashboard
+            </Link>
+            <Link
+              to="/cases/new"
+              className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
+                isActive("/cases/new")
+                  ? "bg-primary-600"
+                  : "hover:bg-primary-700"
+              }`}
+            >
+              New Case
+            </Link>
+            <Link
+              to="/upload"
+              className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
+                isActive("/upload") ? "bg-primary-600" : "hover:bg-primary-700"
+              }`}
+            >
+              Upload Audio
             </Link>
             {currentCase && (
               <Link
@@ -196,27 +217,59 @@ function Footer() {
   );
 }
 
+// Page frame shared by every route
+function Layout() {
+  // Arriving with state.newCase (the logo) starts afresh: the current case
+  // is cleared here, once the navigation has really happened
+  const location = useLocation();
+  const startNewCase = location.state?.newCase === true;
+  const reset = useStore((state) => state.reset);
+  useEffect(() => {
+    if (startNewCase) reset();
+  }, [startNewCase, location.key, reset]);
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      <Header />
+      <ToastNotification />
+      <LoadingOverlay />
+
+      <main className="flex-1">
+        <Outlet />
+      </main>
+
+      <Footer />
+    </div>
+  );
+}
+
+// "/" opens registration, keeping any navigation state (such as newCase)
+function RegistrationFirst() {
+  const location = useLocation();
+  return <Navigate to="/cases/new" replace state={location.state} />;
+}
+
+// Registration first; the audio-first upload stays available at /upload.
+// A data router is used because only it lets a page hold back a navigation
+// (the unsaved-changes guards). Exported for tests.
+export const routes = [
+  {
+    element: <Layout />,
+    children: [
+      { path: "/", element: <RegistrationFirst /> },
+      { path: "/cases/new", element: <Register /> },
+      { path: "/upload", element: <Upload /> },
+      { path: "/dashboard", element: <Dashboard /> },
+      { path: "/review/:caseId", element: <Review /> },
+    ],
+  },
+];
+
+const router = createBrowserRouter(routes);
+
 // Main App Component
 function App() {
-  return (
-    <BrowserRouter>
-      <div className="min-h-screen flex flex-col">
-        <Header />
-        <ToastNotification />
-        <LoadingOverlay />
-
-        <main className="flex-1">
-          <Routes>
-            <Route path="/" element={<Upload />} />
-            <Route path="/dashboard" element={<Dashboard />} />
-            <Route path="/review/:caseId" element={<Review />} />
-          </Routes>
-        </main>
-
-        <Footer />
-      </div>
-    </BrowserRouter>
-  );
+  return <RouterProvider router={router} />;
 }
 
 export default App;

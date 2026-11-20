@@ -13,4 +13,9 @@ export default defineConfig({
       },
     },
   },
+  // Frontend unit tests (npm test). API calls are mocked; no backend needed.
+  test: {
+    environment: "jsdom",
+    setupFiles: "./src/test/setup.js",
+  },
 });

@@ -11,7 +11,10 @@ services:
       APP_NAME: CaseSync
       APP_VERSION: "1.0.0"
       DEBUG: "false"
-      DATABASE_URL: sqlite:///./casesync.db
+      # Persistent data lives under /app/data (the backend_data volume)
+      DATABASE_URL: sqlite:////app/data/casesync.db
+      UPLOAD_DIR: /app/data/uploads
+      PDF_OUTPUT_DIR: /app/data/pdfs
       CORS_ORIGINS: '["http://localhost", "http://localhost:80", "http://frontend"]'
       DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
       DEEPGRAM_API_URL: https://api.deepgram.com/v1/listen
@@ -19,8 +22,11 @@ services:
       DEFAULT_LANGUAGE: en
       NER_MODEL: bert-base-multilingual-cased
       MAX_UPLOAD_SIZE: "52428800"
+      # Legal provision under the FIR title; empty = not configured (marker shown)
+      FIR_LEGAL_REFERENCE_EN: ${FIR_LEGAL_REFERENCE_EN:-}
+      FIR_LEGAL_REFERENCE_HI: ${FIR_LEGAL_REFERENCE_HI:-}
     volumes:
-      - backend_data:/app # persists casesync.db, uploads/, pdfs/
+      - backend_data:/app/data # persists casesync.db, uploads/, pdfs/
       - hf_cache:/app/.hf_cache # persists HuggingFace model downloads
     ports:
       - "8000:8000" # optional: direct API access during development

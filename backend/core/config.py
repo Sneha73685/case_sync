@@ -5,7 +5,7 @@ Environment variables can override default values.
 """
 
 from pydantic_settings import BaseSettings
-from typing import List
+from typing import List, Optional
 import os
 
 
@@ -14,20 +14,20 @@ class Settings(BaseSettings):
     Application settings loaded from environment variables.
     Default values provided for local development.
     """
-    
+
     # Application metadata
     APP_NAME: str = "CaseSync"
     APP_VERSION: str = "1.0.0"
-    DEBUG: bool = True
-    
+    DEBUG: bool = False
+
     # Database configuration
     # Format: postgresql://user:password@host:port/database
     # SQLite fallback for development: sqlite:///./casesync.db
     DATABASE_URL: str = "sqlite:///./casesync.db"
-    
+
     # CORS settings for frontend access
     CORS_ORIGINS: List[str] = ["http://localhost:5173", "http://localhost:3000"]
-    
+
     # File upload settings
     UPLOAD_DIR: str = os.path.join(os.path.dirname(os.path.dirname(__file__)), "uploads")
     MAX_UPLOAD_SIZE: int = 50 * 1024 * 1024  # 50MB
@@ -35,25 +35,34 @@ class Settings(BaseSettings):
         "audio/wav", "audio/mpeg", "audio/mp3", "audio/mp4",
         "audio/x-m4a", "audio/webm", "audio/ogg"
     ]
-    
+
     # Deepgram API settings
-    DEEPGRAM_API_KEY: str  # Must be set via environment variable (.env file)
+    # Optional at startup: the app must boot without it. Transcription
+    # raises a clear error when invoked without a configured key.
+    DEEPGRAM_API_KEY: str = ""
     DEEPGRAM_API_URL: str = "https://api.deepgram.com/v1/listen"
-    
+
     # NER model for multilingual entity extraction
     NER_MODEL: str = "bert-base-multilingual-cased"
-    
+
     # Speech-to-text settings
     # Supported languages for Deepgram
     SUPPORTED_LANGUAGES: List[str] = ["en", "hi"]
     DEFAULT_LANGUAGE: str = "en"
-    
+
+    # Legal provision printed under the FIR title, per language template.
+    # Deliberately unset by default: the application never assumes which
+    # legislation applies. When unset, the draft shows an explicit
+    # "[Legal provision - to be confirmed by officer]" marker.
+    FIR_LEGAL_REFERENCE_EN: Optional[str] = None
+    FIR_LEGAL_REFERENCE_HI: Optional[str] = None
+
     # PDF generation settings
     PDF_OUTPUT_DIR: str = os.path.join(os.path.dirname(os.path.dirname(__file__)), "pdfs")
-    
+
     # Hindi font path for PDF generation (Noto Sans Devanagari)
     HINDI_FONT_PATH: str = ""  # Will be set during initialization
-    
+
     class Config:
         env_file = ".env"
         case_sensitive = True

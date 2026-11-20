@@ -4,18 +4,27 @@ SQLAlchemy ORM models for the FIR generation system.
 
 Tables:
 - Case: Main case record with language and status
-- Transcript: Audio transcription text
-- Entity: Extracted named entities (persons, locations, dates)
-- FIRDraft: Generated FIR content with review status
+- Transcript: One immutable version of a case's transcript
+- Entity: Extracted named entities (persons, locations, dates), with the
+  transcript version they were extracted from
+- FIRDraft: Generated FIR content with review status, with the transcript
+  version it was generated from
+- CasePerson: A person of a case, either extracted (with the transcript
+  version extracted from) or added by an officer, with an optional officer
+  confirmation against a transcript version
+- CasePersonRole: A role an officer assigned to a case person
 """
 
 import uuid
 from datetime import datetime
 from sqlalchemy import (
-    Column, String, Text, DateTime, Enum, ForeignKey, JSON
+    CheckConstraint, Column, DDL, Date, DateTime, Enum, ForeignKey,
+    ForeignKeyConstraint, Index, Integer, JSON, String, Text, Time,
+    UniqueConstraint, event
 )
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import relationship
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.orm import object_session, relationship
 import enum
 
 from database import Base
@@ -38,7 +47,16 @@ class CaseStatusEnum(str, enum.Enum):
 class Case(Base):
     """
     Main case record that ties together all related data.
-    Each audio upload creates a new case.
+
+    A case is created either by registration (POST /api/review/cases, no
+    audio needed; ``registered_at`` is set) or by the audio-first upload
+    (POST /api/upload/audio; every registration column stays NULL).
+
+    The registration columns (migration 0004_case_registration) are all
+    nullable: a case created from audio has none of them, and NULL means
+    "not recorded". Nothing fills them in by inference. ``id`` is the
+    internal Case ID; ``official_fir_number`` is a separate value that only
+    an officer enters and that is never generated.
     """
     __tablename__ = "cases"
     
@@ -71,12 +89,40 @@ class Case(Base):
         onupdate=datetime.utcnow,
         nullable=False
     )
-    
+
+    # Registration (0004_case_registration). All nullable, no defaults.
+    official_fir_number = Column(
+        String(64), nullable=True,
+        comment="Official FIR number entered by an officer; never generated"
+    )
+    police_station = Column(String(255), nullable=True)
+    district = Column(String(255), nullable=True)
+    complainant_name = Column(String(255), nullable=True)
+    complainant_address = Column(Text, nullable=True)
+    complainant_phone = Column(String(20), nullable=True)
+    incident_date = Column(Date, nullable=True)
+    incident_time = Column(Time, nullable=True)
+    incident_location = Column(Text, nullable=True)
+    incident_description = Column(
+        Text, nullable=True,
+        comment="Officer-entered description; independent of any transcript"
+    )
+    registering_officer_label = Column(
+        String(255), nullable=True,
+        comment="Free-text label typed at registration; not an identity"
+    )
+    registered_at = Column(
+        DateTime, nullable=True,
+        comment="Server time of registration; NULL for cases created from audio"
+    )
+
     # Relationships
-    transcript = relationship(
+    # Every transcript version of the case, oldest first. Deleting the case
+    # deletes all of its versions (newest first, see Transcript.parent).
+    transcripts = relationship(
         "Transcript",
         back_populates="case",
-        uselist=False,
+        order_by="Transcript.version_number",
         cascade="all, delete-orphan"
     )
     entities = relationship(
@@ -91,18 +137,102 @@ class Case(Base):
         uselist=False,
         cascade="all, delete-orphan"
     )
-    
+    # People of the case (0005_case_people). Declared so that deleting the
+    # case deletes them (and their roles) before its transcript versions,
+    # which their provenance refers to with ON DELETE RESTRICT.
+    people = relationship(
+        "CasePerson",
+        back_populates="case",
+        order_by="CasePerson.created_at",
+        cascade="all, delete-orphan"
+    )
+
+    @property
+    def transcript(self):
+        """The current (highest-numbered) transcript version, or None."""
+        return self.transcripts[-1] if self.transcripts else None
+
     def __repr__(self):
         return f"<Case(id={self.id}, language={self.language}, status={self.status})>"
 
 
+class TranscriptOrigin:
+    """
+    Where a transcript version came from. Stored as text and constrained by
+    the database to exactly these values.
+    """
+    # Output of the ASR engine, stored by the upload operation and by nothing else.
+    ASR_ORIGINAL = "ASR_ORIGINAL"
+    # A correction made by a person from an identified parent version.
+    HUMAN_CORRECTION = "HUMAN_CORRECTION"
+    # A transcript that existed before versioning. Its text could have been
+    # edited in place, so it is never presented as original ASR output.
+    # Written only by migration 0002_transcript_versions.
+    LEGACY_UNVERSIONED = "LEGACY_UNVERSIONED"
+
+    ALL = (ASR_ORIGINAL, HUMAN_CORRECTION, LEGACY_UNVERSIONED)
+
+
+class IdentityAssurance:
+    """How far the author of a human correction has been identified."""
+    # The only level that exists: nobody is authenticated in this system.
+    UNAUTHENTICATED = "UNAUTHENTICATED"
+
+
+class ImmutableTranscriptError(RuntimeError):
+    """Raised when code tries to change a stored transcript version."""
+
+
 class Transcript(Base):
     """
-    Stores the raw transcription from Whisper ASR.
-    One transcript per case.
+    One immutable version of a case's transcript.
+
+    Version 1 is the ASR output (or a legacy transcript); every later version
+    is a human correction that names the version it was made from. Rows are
+    inserted and never updated: an ORM guard below and database triggers
+    reject any change. A correction is a new row.
     """
     __tablename__ = "transcripts"
-    
+    __table_args__ = (
+        UniqueConstraint("case_id", "version_number",
+                         name="uq_transcripts_case_id_version_number"),
+        CheckConstraint("version_number >= 1",
+                        name="ck_transcripts_version_number_positive"),
+        CheckConstraint(
+            "origin IN ('ASR_ORIGINAL', 'HUMAN_CORRECTION', 'LEGACY_UNVERSIONED')",
+            name="ck_transcripts_origin_valid"),
+        CheckConstraint(
+            "origin <> 'HUMAN_CORRECTION' OR parent_version_id IS NOT NULL",
+            name="ck_transcripts_correction_has_parent"),
+        CheckConstraint(
+            "(version_number = 1) = (parent_version_id IS NULL)",
+            name="ck_transcripts_only_first_version_has_no_parent"),
+        CheckConstraint(
+            "(origin = 'HUMAN_CORRECTION') = (version_number > 1)",
+            name="ck_transcripts_later_versions_are_corrections"),
+        CheckConstraint(
+            "parent_version_id IS NULL OR parent_version_id <> id",
+            name="ck_transcripts_not_its_own_parent"),
+        CheckConstraint(
+            "identity_assurance IS NULL OR identity_assurance IN ('UNAUTHENTICATED')",
+            name="ck_transcripts_identity_assurance_valid"),
+        CheckConstraint(
+            "(origin = 'HUMAN_CORRECTION') = (identity_assurance IS NOT NULL)",
+            name="ck_transcripts_identity_assurance_on_corrections_only"),
+        CheckConstraint(
+            "origin = 'HUMAN_CORRECTION' OR (author_label IS NULL AND correction_reason IS NULL)",
+            name="ck_transcripts_author_fields_on_corrections_only"),
+        CheckConstraint(
+            "asr_metadata IS NULL OR origin = 'ASR_ORIGINAL'",
+            name="ck_transcripts_asr_metadata_on_asr_original_only"),
+        # Parent key of the composite foreign keys on entities and
+        # fir_drafts: (case_id, id) lets them require that a source version
+        # belongs to the same case. It is an index, not a UNIQUE constraint,
+        # because a migration can add an index to the existing table without
+        # rebuilding it (0003_entity_and_draft_transcript_provenance).
+        Index("uq_transcripts_case_id_id", "case_id", "id", unique=True),
+    )
+
     id = Column(
         UUID(as_uuid=True),
         primary_key=True,
@@ -113,8 +243,30 @@ class Transcript(Base):
         UUID(as_uuid=True),
         ForeignKey("cases.id", ondelete="CASCADE"),
         nullable=False,
-        unique=True,
         index=True
+    )
+    # No default on version_number or origin: whoever creates a version must
+    # state what it is.
+    version_number = Column(
+        Integer,
+        nullable=False,
+        comment="1, 2, 3 ... within a case; defines version order"
+    )
+    parent_version_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            "transcripts.id",
+            name="fk_transcripts_parent_version_id",
+            ondelete="RESTRICT"
+        ),
+        nullable=True,
+        index=True,
+        comment="The exact version this one was made from; NULL only for version 1"
+    )
+    origin = Column(
+        String(32),
+        nullable=False,
+        comment="ASR_ORIGINAL, HUMAN_CORRECTION or LEGACY_UNVERSIONED"
     )
     text = Column(
         Text,
@@ -131,26 +283,133 @@ class Transcript(Base):
         nullable=True,
         comment="Audio duration in seconds"
     )
+    asr_metadata = Column(
+        JSON(none_as_null=True),
+        nullable=True,
+        comment="ASR execution metadata; only on ASR_ORIGINAL rows"
+    )
+    author_label = Column(
+        String(255),
+        nullable=True,
+        comment="Free-text label of whoever made a correction; not an identity"
+    )
+    identity_assurance = Column(
+        String(32),
+        nullable=True,
+        comment="UNAUTHENTICATED for human corrections; NULL otherwise"
+    )
+    correction_reason = Column(
+        Text,
+        nullable=True,
+        comment="Optional reason given for a correction"
+    )
     created_at = Column(
         DateTime,
         default=datetime.utcnow,
         nullable=False
     )
-    
+
     # Relationship back to case
-    case = relationship("Case", back_populates="transcript")
-    
+    case = relationship("Case", back_populates="transcripts")
+
+    # The version this one was made from. Declaring it lets the session
+    # insert a parent before its correction and delete a correction before
+    # its parent, which ON DELETE RESTRICT requires.
+    parent = relationship("Transcript", remote_side=[id])
+
     def __repr__(self):
-        return f"<Transcript(id={self.id}, case_id={self.case_id})>"
+        return (
+            f"<Transcript(id={self.id}, case_id={self.case_id}, "
+            f"version={self.version_number}, origin={self.origin})>"
+        )
+
+
+@event.listens_for(Transcript, "before_update")
+def _reject_transcript_update(_mapper, _connection, target):
+    """Application-level immutability: a stored version is never changed."""
+    if object_session(target).is_modified(target, include_collections=False):
+        raise ImmutableTranscriptError(
+            "Transcript versions are immutable; create a new version instead."
+        )
+
+
+# Database-level safeguards (SQLite). Migration 0002_transcript_versions
+# creates the same triggers; a test keeps the definitions identical.
+TRANSCRIPT_TRIGGER_NO_UPDATE = """\
+CREATE TRIGGER transcripts_reject_update
+BEFORE UPDATE ON transcripts
+BEGIN
+    SELECT RAISE(ABORT, 'transcript versions are immutable');
+END"""
+
+TRANSCRIPT_TRIGGER_PARENT_IS_PREVIOUS_VERSION = """\
+CREATE TRIGGER transcripts_parent_is_previous_version
+BEFORE INSERT ON transcripts
+WHEN NEW.parent_version_id IS NOT NULL
+ AND NOT EXISTS (
+    SELECT 1 FROM transcripts AS parent
+    WHERE parent.id = NEW.parent_version_id
+      AND parent.case_id = NEW.case_id
+      AND parent.version_number = NEW.version_number - 1
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'transcript parent must be the previous version of the same case');
+END"""
+
+# INSERT OR REPLACE (and REPLACE INTO) would delete a conflicting row and
+# insert another without any UPDATE, so the update trigger alone does not
+# stop it. A BEFORE INSERT trigger runs before SQLite resolves the conflict
+# and aborts the statement while the existing row is still in place.
+TRANSCRIPT_TRIGGER_NO_REPLACE = """\
+CREATE TRIGGER transcripts_reject_replace
+BEFORE INSERT ON transcripts
+WHEN EXISTS (
+    SELECT 1 FROM transcripts AS existing
+    WHERE existing.id = NEW.id
+       OR (existing.case_id = NEW.case_id
+           AND existing.version_number = NEW.version_number)
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'transcript versions are immutable: an existing version cannot be replaced');
+END"""
+
+TRANSCRIPT_TRIGGERS = (
+    TRANSCRIPT_TRIGGER_NO_UPDATE,
+    TRANSCRIPT_TRIGGER_NO_REPLACE,
+    TRANSCRIPT_TRIGGER_PARENT_IS_PREVIOUS_VERSION,
+)
+
+for _trigger in TRANSCRIPT_TRIGGERS:
+    event.listen(
+        Transcript.__table__,
+        "after_create",
+        DDL(_trigger).execute_if(dialect="sqlite"),
+    )
 
 
 class Entity(Base):
     """
     Stores extracted named entities from the transcript.
     Uses JSON columns for flexible entity storage.
+
+    Provenance: ``source_transcript_id`` and ``extracted_at`` say which
+    transcript version the stored extraction read and when. Both are NULL
+    when that is not known (rows that existed before provenance was
+    recorded); nothing ever fills them in afterwards by assumption.
     """
     __tablename__ = "entities"
-    
+    __table_args__ = (
+        # The source version must be a version of this same case.
+        ForeignKeyConstraint(
+            ["case_id", "source_transcript_id"],
+            ["transcripts.case_id", "transcripts.id"],
+            name="fk_entities_source_transcript",
+            ondelete="RESTRICT"),
+        CheckConstraint(
+            "(source_transcript_id IS NULL) = (extracted_at IS NULL)",
+            name="ck_entities_provenance_complete"),
+    )
+
     id = Column(
         UUID(as_uuid=True),
         primary_key=True,
@@ -204,9 +463,34 @@ class Entity(Base):
         nullable=False
     )
     
+    # No default and no onupdate on either provenance column: they change
+    # only when an extraction result is stored, never on a human edit.
+    source_transcript_id = Column(
+        UUID(as_uuid=True),
+        nullable=True,
+        comment="Transcript version the stored extraction read; NULL = unknown"
+    )
+    extracted_at = Column(
+        DateTime,
+        nullable=True,
+        comment="UTC time the extraction finished and its result was prepared "
+                "for storage (not the commit time); NULL = unknown"
+    )
+
     # Relationship back to case
     case = relationship("Case", back_populates="entities")
-    
+
+    # The version the extraction read. One direction only, with no backref:
+    # a reverse collection on Transcript would make the session set
+    # source_transcript_id to NULL when a version is deleted. It is not
+    # view-only, because the session needs it to delete this row before the
+    # transcript versions when a case is deleted (ON DELETE RESTRICT).
+    source_transcript = relationship(
+        "Transcript",
+        primaryjoin="Entity.source_transcript_id == Transcript.id",
+        foreign_keys=[source_transcript_id]
+    )
+
     def __repr__(self):
         return f"<Entity(id={self.id}, case_id={self.case_id})>"
 
@@ -215,9 +499,20 @@ class FIRDraft(Base):
     """
     Stores the generated FIR draft content.
     Tracks review status and modifications.
+
+    ``source_transcript_id`` is the transcript version the draft was
+    generated from, or NULL when that is not known.
     """
     __tablename__ = "fir_drafts"
-    
+    __table_args__ = (
+        # The source version must be a version of this same case.
+        ForeignKeyConstraint(
+            ["case_id", "source_transcript_id"],
+            ["transcripts.case_id", "transcripts.id"],
+            name="fk_fir_drafts_source_transcript",
+            ondelete="RESTRICT"),
+    )
+
     id = Column(
         UUID(as_uuid=True),
         primary_key=True,
@@ -269,8 +564,293 @@ class FIRDraft(Base):
         nullable=False
     )
     
+    # Set only when a draft is generated; never by an edit of its content.
+    source_transcript_id = Column(
+        UUID(as_uuid=True),
+        nullable=True,
+        comment="Transcript version consumed when the draft was generated; NULL = unknown"
+    )
+
+    # Added by 0006_rejection_attribution (declared last: SQLite's ADD COLUMN
+    # appends it). The officer named in the most recent rejection; NULL if the
+    # draft was never rejected or the rejection named nobody. Kept when the
+    # draft is edited, regenerated, reviewed again or approved: it is history,
+    # and the draft's status says whether it is rejected now.
+    rejected_by = Column(
+        String(255),
+        nullable=True,
+        comment="Name/ID of the officer who performed the latest rejection"
+    )
+
+    # Added by 0007_rejection_reason (declared last: SQLite's ADD COLUMN
+    # appends it). The reason given with the most recent rejection; NULL if
+    # the draft was never rejected or that rejection gave no reason. Written
+    # only by a rejection, independently of officer_notes, and kept as history
+    # (like rejected_by) when the draft is edited, regenerated, reviewed
+    # again or approved.
+    rejection_reason = Column(
+        Text,
+        nullable=True,
+        comment="Reason given with the latest rejection"
+    )
+
     # Relationship back to case
     case = relationship("Case", back_populates="fir_draft")
+
+    # One direction only, no backref, not view-only: see Entity.source_transcript.
+    source_transcript = relationship(
+        "Transcript",
+        primaryjoin="FIRDraft.source_transcript_id == Transcript.id",
+        foreign_keys=[source_transcript_id]
+    )
     
     def __repr__(self):
         return f"<FIRDraft(id={self.id}, case_id={self.case_id}, status={self.status})>"
+
+
+# ============== Case people and roles (0005_case_people) ==============
+
+class PersonOrigin(str, enum.Enum):
+    """
+    Where a case person came from. Stored as text and constrained by the
+    database to exactly these values.
+    """
+    # Produced by the AI extraction: an Entity.person_names entry backed by
+    # an AI-produced person-name span in Entity.raw_entities (regex output
+    # or promoted model output) of the transcript version recorded with it.
+    # A name an officer typed or changed in the entity record is never
+    # EXTRACTED (see services/case_people.ai_backed_names).
+    EXTRACTED = "EXTRACTED"
+    # Typed in by an officer. Has no extraction source.
+    OFFICER_ADDED = "OFFICER_ADDED"
+
+
+class PersonRole(str, enum.Enum):
+    """
+    Roles an officer can assign to a case person. Only an officer assigns a
+    role: nothing assigns one automatically (not from extraction, the order
+    of names, or anything else).
+    """
+    COMPLAINANT = "COMPLAINANT"
+    VICTIM = "VICTIM"
+    ACCUSED = "ACCUSED"
+    SUSPECT = "SUSPECT"
+    WITNESS = "WITNESS"
+    OTHER = "OTHER"
+
+
+PERSON_NAME_MAX_LENGTH = 255
+CONFIRMED_BY_LABEL_MAX_LENGTH = 255
+
+
+class ImmutablePersonProvenanceError(RuntimeError):
+    """Raised when code tries to change what a case person's origin records."""
+
+
+class CasePerson(Base):
+    """
+    One person associated with a case.
+
+    - ``origin`` EXTRACTED: created from a stored extraction's person names.
+      ``extracted_from_transcript_id`` is the transcript version that
+      extraction read (required), and ``name`` is the extracted name.
+    - ``origin`` OFFICER_ADDED: typed in by an officer. No extraction source.
+
+    ``case_id``, ``origin`` and ``extracted_from_transcript_id`` never change
+    after creation, nor does the name of an EXTRACTED person (an ORM guard
+    below and a database trigger reject it).
+
+    Confirmation (``confirmed_against_transcript_id``, ``confirmed_at``,
+    ``confirmed_by_label``) records that an officer explicitly confirmed the
+    person against one transcript version. It is current only while that
+    version is the current one; a later correction makes it stale without
+    erasing it. ``confirmed_by_label`` is unauthenticated free text, never an
+    identity. Neither extraction nor any other automatic step sets it.
+    """
+    __tablename__ = "case_people"
+    __table_args__ = (
+        # Both transcript references must be versions of this same case.
+        ForeignKeyConstraint(
+            ["case_id", "extracted_from_transcript_id"],
+            ["transcripts.case_id", "transcripts.id"],
+            name="fk_case_people_extracted_from_transcript",
+            ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["case_id", "confirmed_against_transcript_id"],
+            ["transcripts.case_id", "transcripts.id"],
+            name="fk_case_people_confirmed_against_transcript",
+            ondelete="RESTRICT"),
+        CheckConstraint(
+            "origin IN ('EXTRACTED', 'OFFICER_ADDED')",
+            name="ck_case_people_origin_valid"),
+        CheckConstraint(
+            "(origin = 'EXTRACTED') = (extracted_from_transcript_id IS NOT NULL)",
+            name="ck_case_people_source_only_when_extracted"),
+        CheckConstraint(
+            "length(name) BETWEEN 1 AND 255 AND name = trim(name)",
+            name="ck_case_people_name_valid"),
+        CheckConstraint(
+            "(confirmed_against_transcript_id IS NULL) = (confirmed_at IS NULL)",
+            name="ck_case_people_confirmation_complete"),
+        CheckConstraint(
+            "confirmed_by_label IS NULL OR (confirmed_at IS NOT NULL "
+            "AND length(confirmed_by_label) BETWEEN 1 AND 255)",
+            name="ck_case_people_label_only_when_confirmed"),
+    )
+
+    id = Column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        index=True
+    )
+    case_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cases.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True
+    )
+    name = Column(
+        String(255),
+        nullable=False,
+        comment="Display name, trimmed; for EXTRACTED people the extracted name"
+    )
+    # No default: whoever creates a person must state where it came from.
+    origin = Column(
+        String(16),
+        nullable=False,
+        comment="EXTRACTED or OFFICER_ADDED"
+    )
+    extracted_from_transcript_id = Column(
+        UUID(as_uuid=True),
+        nullable=True,
+        comment="Transcript version the extraction read; set only for EXTRACTED"
+    )
+    confirmed_against_transcript_id = Column(
+        UUID(as_uuid=True),
+        nullable=True,
+        comment="Transcript version an officer confirmed the person against; NULL = unconfirmed"
+    )
+    confirmed_at = Column(
+        DateTime,
+        nullable=True,
+        comment="Server time (UTC) of the confirmation"
+    )
+    confirmed_by_label = Column(
+        String(255),
+        nullable=True,
+        comment="Free-text label typed at confirmation; unauthenticated, not an identity"
+    )
+    created_at = Column(
+        DateTime,
+        default=datetime.utcnow,
+        nullable=False
+    )
+    updated_at = Column(
+        DateTime,
+        default=datetime.utcnow,
+        onupdate=datetime.utcnow,
+        nullable=False
+    )
+
+    case = relationship("Case", back_populates="people")
+    roles = relationship(
+        "CasePersonRole",
+        back_populates="person",
+        order_by="CasePersonRole.created_at",
+        cascade="all, delete-orphan"
+    )
+
+    # One direction only, no backref, not view-only: see Entity.source_transcript.
+    extracted_from_transcript = relationship(
+        "Transcript",
+        primaryjoin="CasePerson.extracted_from_transcript_id == Transcript.id",
+        foreign_keys=[extracted_from_transcript_id]
+    )
+    confirmed_against_transcript = relationship(
+        "Transcript",
+        primaryjoin="CasePerson.confirmed_against_transcript_id == Transcript.id",
+        foreign_keys=[confirmed_against_transcript_id]
+    )
+
+    def __repr__(self):
+        return f"<CasePerson(id={self.id}, case_id={self.case_id}, origin={self.origin})>"
+
+
+@event.listens_for(CasePerson, "before_update")
+def _reject_person_provenance_update(_mapper, _connection, target):
+    """Application-level guard; the trigger below is the database-level one."""
+    state = sa_inspect(target)
+
+    def changed(key):
+        return state.attrs[key].history.has_changes()
+
+    # When origin is unchanged, its current value is the stored one.
+    if any(changed(key) for key in ("case_id", "origin", "extracted_from_transcript_id")) or (
+            changed("name") and target.origin == PersonOrigin.EXTRACTED.value):
+        raise ImmutablePersonProvenanceError(
+            "A case person's case, origin and extraction source (and an extracted "
+            "person's name) cannot be changed; add another person instead."
+        )
+
+
+# Database-level safeguard (SQLite). Migration 0005_case_people creates the
+# same trigger; a test keeps the definitions identical.
+CASE_PEOPLE_TRIGGER_IMMUTABLE_PROVENANCE = """\
+CREATE TRIGGER case_people_reject_provenance_update
+BEFORE UPDATE ON case_people
+WHEN NEW.case_id IS NOT OLD.case_id
+  OR NEW.origin IS NOT OLD.origin
+  OR NEW.extracted_from_transcript_id IS NOT OLD.extracted_from_transcript_id
+  OR (OLD.origin = 'EXTRACTED' AND NEW.name IS NOT OLD.name)
+BEGIN
+    SELECT RAISE(ABORT, 'case person origin and extraction source are immutable');
+END"""
+
+event.listen(
+    CasePerson.__table__,
+    "after_create",
+    DDL(CASE_PEOPLE_TRIGGER_IMMUTABLE_PROVENANCE).execute_if(dialect="sqlite"),
+)
+
+
+class CasePersonRole(Base):
+    """
+    One role an officer assigned to a case person. A person can hold several
+    roles, each at most once. A role says nothing about confirmation: an
+    assigned role does not mean the person is confirmed.
+    """
+    __tablename__ = "case_person_roles"
+    __table_args__ = (
+        UniqueConstraint("person_id", "role", name="uq_case_person_roles_person_id_role"),
+        CheckConstraint(
+            "role IN ('COMPLAINANT', 'VICTIM', 'ACCUSED', 'SUSPECT', 'WITNESS', 'OTHER')",
+            name="ck_case_person_roles_role_valid"),
+    )
+
+    id = Column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        index=True
+    )
+    person_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("case_people.id", ondelete="CASCADE"),
+        nullable=False
+    )
+    role = Column(
+        String(16),
+        nullable=False,
+        comment="COMPLAINANT, VICTIM, ACCUSED, SUSPECT, WITNESS or OTHER"
+    )
+    created_at = Column(
+        DateTime,
+        default=datetime.utcnow,
+        nullable=False
+    )
+
+    person = relationship("CasePerson", back_populates="roles")
+
+    def __repr__(self):
+        return f"<CasePersonRole(person_id={self.person_id}, role={self.role})>"

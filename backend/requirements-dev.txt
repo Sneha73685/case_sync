@@ -1,0 +1,4 @@
+# Test dependencies (not needed at runtime)
+-r requirements.txt
+pytest>=7.4.0
+httpx>=0.25.0

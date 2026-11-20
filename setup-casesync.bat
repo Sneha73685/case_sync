@@ -43,7 +43,7 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 node --version
-npm --version
+call npm --version
 echo ✅ Node.js is installed
 echo.
 
@@ -87,7 +87,7 @@ if exist node_modules (
 )
 
 echo Installing Node.js dependencies...
-npm install
+call npm install
 if %errorlevel% neq 0 (
     echo ❌ ERROR: Failed to install Node.js dependencies!
     pause
@@ -112,6 +112,28 @@ if not exist "backend\.env" (
 ) else (
     echo ✅ Environment file exists
 )
+
+REM Database: the server never creates tables; the migrations do.
+REM backend\setup_database.py creates a database only when the configured
+REM DATABASE_URL is the default local backend\casesync.db and that file does
+REM not exist yet. An existing database, an external database, or a
+REM configuration it cannot classify is never migrated by this script.
+REM The database URL is never printed.
+echo 🗄️ Checking the database...
+cd backend
+python setup_database.py
+set "DB_SETUP_RESULT=%errorlevel%"
+cd ..
+if "%DB_SETUP_RESULT%"=="0" goto db_done
+if "%DB_SETUP_RESULT%"=="3" goto db_done
+if "%DB_SETUP_RESULT%"=="4" goto db_manual
+if "%DB_SETUP_RESULT%"=="5" goto db_manual
+echo ❌ ERROR: Database setup failed. See backend\migrations\README.md
+pause
+exit /b 1
+:db_manual
+echo ⚠️  No database was migrated. Complete the database step by hand before starting.
+:db_done
 
 echo.
 echo ================================

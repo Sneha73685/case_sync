@@ -39,6 +39,23 @@ function LanguageBadge({ language }) {
   );
 }
 
+// How the case was created. registered_at is the authoritative distinction:
+// it is set only by registration, never for an audio-first upload.
+function SourceBadge({ registeredAt }) {
+  return registeredAt ? (
+    <span className="badge badge-registered">Registered</span>
+  ) : (
+    <span className="badge badge-legacy">Audio upload</span>
+  );
+}
+
+// How far the case has got, from what is stored for it
+function progressLabel(caseItem) {
+  if (caseItem.has_fir_draft) return "FIR draft ready";
+  if (caseItem.has_transcript) return "Transcribed";
+  return "Awaiting recording";
+}
+
 // Stats card component
 function StatCard({ title, value, icon, color }) {
   return (
@@ -217,9 +234,14 @@ function Dashboard() {
           <h1 className="text-3xl font-bold text-gray-900">Dashboard</h1>
           <p className="text-gray-600">Manage and review all FIR cases</p>
         </div>
-        <Link to="/" className="btn btn-primary">
-          + New Case
-        </Link>
+        <div className="flex items-center space-x-3">
+          <Link to="/upload" className="btn btn-secondary">
+            Audio-first upload
+          </Link>
+          <Link to="/cases/new" className="btn btn-primary">
+            + New Case
+          </Link>
+        </div>
       </div>
 
       {/* Stats Grid */}
@@ -414,11 +436,17 @@ function Dashboard() {
               No cases found
             </h3>
             <p className="text-gray-500 mb-4">
-              Get started by uploading an audio recording
+              Get started by registering a case, or by uploading an audio
+              recording
             </p>
-            <Link to="/" className="btn btn-primary">
-              Upload Audio
-            </Link>
+            <div className="flex items-center justify-center space-x-3">
+              <Link to="/cases/new" className="btn btn-primary">
+                Register a Case
+              </Link>
+              <Link to="/upload" className="btn btn-secondary">
+                Upload Audio
+              </Link>
+            </div>
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -429,10 +457,19 @@ function Dashboard() {
                     Case ID
                   </th>
                   <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+                    Source
+                  </th>
+                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+                    Complainant / Station
+                  </th>
+                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
                     Language
                   </th>
                   <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
                     Status
+                  </th>
+                  <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+                    Progress
                   </th>
                   <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
                     Created
@@ -456,12 +493,32 @@ function Dashboard() {
                       <span className="font-mono text-sm text-gray-900">
                         {caseItem.id.substring(0, 8).toUpperCase()}
                       </span>
+                      {caseItem.official_fir_number && (
+                        <span className="block text-xs text-gray-500">
+                          FIR No. {caseItem.official_fir_number}
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-6 py-4 whitespace-nowrap">
+                      <SourceBadge registeredAt={caseItem.registered_at} />
+                    </td>
+                    <td className="px-6 py-4 text-sm max-w-xs">
+                      {/* Only stored values: an audio-first case has none */}
+                      <span className="block text-gray-900 truncate">
+                        {caseItem.complainant_name || "—"}
+                      </span>
+                      <span className="block text-gray-500 truncate">
+                        {caseItem.police_station || "—"}
+                      </span>
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap">
                       <LanguageBadge language={caseItem.language} />
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap">
                       <StatusBadge status={caseItem.status} />
+                    </td>
+                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-600">
+                      {progressLabel(caseItem)}
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
                       {formatDate(caseItem.created_at)}

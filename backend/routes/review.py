@@ -8,18 +8,28 @@ from datetime import datetime
 from typing import List, Optional
 from fastapi import APIRouter, HTTPException, Depends, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import desc
+from sqlalchemy import desc, exists
 
 from database import get_db
 from models.models import Case, FIRDraft, CaseStatusEnum, Entity, Transcript
+from services.case_files import delete_case_and_files
+from services.case_status import ensure_not_approved, return_to_draft
+from services.entity_provenance import entity_response, fir_draft_response, is_stale_source
+from services.transcript_versions import current_transcript_response
 from schemas.schemas import (
-    ReviewStatusUpdate, ReviewResponse, CaseResponse, CaseListResponse,
-    CaseDetailResponse, FIRDraftResponse, EntityResponse, TranscriptResponse,
-    DashboardStats
+    ReviewStatusUpdate, ReviewResponse, CaseResponse, CaseListItem, CaseListResponse,
+    CaseDetailResponse, FIRDraftResponse, TranscriptResponse,
+    DashboardStats, FIREditRequest, CaseRegistrationCreate, CaseRegistrationUpdate
 )
 
 
 router = APIRouter()
+
+STALE_DRAFT_MESSAGE = (
+    "This FIR draft was not generated from the current transcript version (or its source "
+    "is unknown), so it cannot be reviewed or approved. Re-extract the information from the "
+    "current transcript and regenerate the draft, then review it again. Nothing was changed."
+)
 
 
 @router.put("/status/{case_id}", response_model=ReviewResponse)
@@ -30,13 +40,18 @@ async def update_case_status(
 ):
     """
     Update case and FIR status.
-    
+
     Status lifecycle: DRAFT → REVIEWED → APPROVED
-    
+
+    A draft can become REVIEWED or APPROVED only when it was generated from
+    the current transcript version. A draft with older or unknown (NULL)
+    provenance is refused with 409 and nothing changes: regenerate it from
+    entities extracted from the current transcript, then review it again.
+
     Args:
         case_id: UUID of the case
         status_update: New status and optional officer info
-        
+
     Returns:
         Status update confirmation
     """
@@ -44,12 +59,12 @@ async def update_case_status(
         case_uuid = UUID(case_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid case ID format")
-    
+
     # Get case
     case = db.query(Case).filter(Case.id == case_uuid).first()
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
-    
+
     # Get FIR draft
     fir_draft = db.query(FIRDraft).filter(FIRDraft.case_id == case_uuid).first()
     if not fir_draft:
@@ -57,11 +72,11 @@ async def update_case_status(
             status_code=404,
             detail="FIR draft not found. Please generate FIR first."
         )
-    
+
     # Store previous status
     previous_status = case.status
     new_status = status_update.status
-    
+
     # Validate status transitions
     valid_transitions = {
         CaseStatusEnum.DRAFT: [CaseStatusEnum.REVIEWED],
@@ -69,32 +84,76 @@ async def update_case_status(
         CaseStatusEnum.APPROVED: [],  # No transitions from APPROVED
         CaseStatusEnum.REJECTED: [CaseStatusEnum.DRAFT]  # Can return rejected to draft for corrections
     }
-    
+
     if new_status not in valid_transitions.get(previous_status, []):
         raise HTTPException(
             status_code=400,
             detail=f"Invalid status transition from {previous_status.value} to {new_status.value}"
         )
-    
+
+    # Approval is of the draft as it stands: the draft itself must be in
+    # REVIEWED, not only the case record.
+    if new_status == CaseStatusEnum.APPROVED and fir_draft.status != CaseStatusEnum.REVIEWED:
+        raise HTTPException(
+            status_code=400,
+            detail="The FIR draft must be reviewed before it can be approved"
+        )
+
+    # Review and approval are of a draft generated from the current
+    # transcript version, never of one whose source is older or unknown.
+    needs_current_source = new_status in (CaseStatusEnum.REVIEWED, CaseStatusEnum.APPROVED)
+    if needs_current_source and is_stale_source(db, case_uuid, fir_draft.source_transcript_id):
+        raise HTTPException(status_code=409, detail=STALE_DRAFT_MESSAGE)
+
     # Update case status
     case.status = new_status
-    
+
     # Update FIR draft status and officer info
     fir_draft.status = new_status
-    
+
+    # reviewed_by names the reviewer of a draft that is REVIEWED. A draft
+    # that goes back to DRAFT has no current review, so the name is cleared
+    # (as when its text is edited). It is kept on APPROVED (the review the
+    # approval rests on) and on REJECTED (the review that was rejected), and
+    # nothing else (notes, approver) is touched.
+    if new_status == CaseStatusEnum.DRAFT:
+        fir_draft.reviewed_by = None
+
+    # rejected_by names whoever this rejection names, independently of the
+    # reviewer, and is replaced on every rejection (None when it names
+    # nobody), so an earlier rejection is never attributed to this one. It
+    # is kept afterwards as history, and so is rejection_reason.
+    if new_status == CaseStatusEnum.REJECTED:
+        fir_draft.rejected_by = status_update.officer_name or None
+        # The notes sent with a rejection are its reason. They are stored in
+        # their own field, which nothing but a rejection writes, so a later
+        # note (an approval note, say) cannot replace them. Replaced on every
+        # rejection; None when this rejection gave no reason, so an earlier
+        # reason is never shown as this one's.
+        notes = status_update.notes
+        fir_draft.rejection_reason = notes if notes and notes.strip() else None
+
     if status_update.officer_name:
         if new_status == CaseStatusEnum.REVIEWED:
             fir_draft.reviewed_by = status_update.officer_name
         elif new_status == CaseStatusEnum.APPROVED:
             fir_draft.approved_by = status_update.officer_name
-    
+
     if status_update.notes:
         fir_draft.officer_notes = status_update.notes
-    
+
+    # Checked again inside the write transaction (the flush takes SQLite's
+    # write lock): a correction committed since the check above makes the
+    # draft stale, and nothing is stored.
+    db.flush()
+    if needs_current_source and is_stale_source(db, case_uuid, fir_draft.source_transcript_id):
+        db.rollback()
+        raise HTTPException(status_code=409, detail=STALE_DRAFT_MESSAGE)
+
     db.commit()
     db.refresh(case)
     db.refresh(fir_draft)
-    
+
     # Create response message
     status_messages = {
         CaseStatusEnum.REVIEWED: "FIR has been marked as reviewed",
@@ -102,7 +161,7 @@ async def update_case_status(
         CaseStatusEnum.REJECTED: "FIR has been rejected and requires corrections",
         CaseStatusEnum.DRAFT: "FIR has been returned to draft status"
     }
-    
+
     return ReviewResponse(
         success=True,
         case_id=case_uuid,
@@ -116,19 +175,22 @@ async def update_case_status(
 @router.put("/edit/{case_id}", response_model=FIRDraftResponse)
 async def edit_fir_content(
     case_id: str,
-    content: str,
-    officer_notes: Optional[str] = None,
+    edit: FIREditRequest,
     db: Session = Depends(get_db)
 ):
     """
     Edit FIR content directly.
-    Only allowed for DRAFT and REVIEWED status.
-    
+    Refused (400) once the case is approved. Changing the text returns a
+    reviewed or rejected draft to DRAFT: it must be reviewed again.
+
+    The FIR content and officer notes are accepted in the JSON request body
+    only. They must never be sent as URL query parameters, because request
+    URLs are written to server and proxy access logs.
+
     Args:
         case_id: UUID of the case
-        content: New FIR content
-        officer_notes: Optional notes about the edit
-        
+        edit: New FIR content and optional notes about the edit
+
     Returns:
         Updated FIR draft
     """
@@ -136,32 +198,32 @@ async def edit_fir_content(
         case_uuid = UUID(case_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid case ID format")
-    
+
     # Get FIR draft
     fir_draft = db.query(FIRDraft).filter(FIRDraft.case_id == case_uuid).first()
-    
+
     if not fir_draft:
         raise HTTPException(status_code=404, detail="FIR draft not found")
-    
-    # Check if editing is allowed
-    if fir_draft.status == CaseStatusEnum.APPROVED:
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot edit an approved FIR"
-        )
-    
-    # Update content
-    fir_draft.content = content
-    
+
+    ensure_not_approved(db, case_uuid)
+
+    content = edit.content
+    officer_notes = edit.officer_notes
+
+    # Changed text has not been reviewed: back to DRAFT
+    if content != fir_draft.content:
+        fir_draft.content = content
+        return_to_draft(db, fir_draft)
+
     if officer_notes:
         existing_notes = fir_draft.officer_notes or ""
         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M')
         fir_draft.officer_notes = f"{existing_notes}\n[{timestamp}] {officer_notes}".strip()
-    
+
     db.commit()
     db.refresh(fir_draft)
-    
-    return fir_draft
+
+    return fir_draft_response(db, fir_draft)
 
 
 @router.get("/cases", response_model=CaseListResponse)
@@ -174,40 +236,131 @@ async def list_cases(
 ):
     """
     List all cases with optional filtering.
-    
+
     Args:
         status: Filter by case status
         language: Filter by language (hi/en)
         skip: Pagination offset
         limit: Number of results
-        
+
     Returns:
         List of cases with total count
     """
     from models.models import LanguageEnum
-    
+
     query = db.query(Case)
-    
+
     # Apply filters
     if status:
         query = query.filter(Case.status == status)
-    
+
     if language:
         if language.lower() in ['hi', 'hindi']:
             query = query.filter(Case.language == LanguageEnum.HINDI)
         elif language.lower() in ['en', 'english']:
             query = query.filter(Case.language == LanguageEnum.ENGLISH)
-    
+
     # Get total count
     total = query.count()
-    
-    # Apply pagination and ordering
-    cases = query.order_by(desc(Case.created_at)).offset(skip).limit(limit).all()
-    
-    return CaseListResponse(
-        cases=[CaseResponse.model_validate(c) for c in cases],
-        total=total
+
+    # Apply pagination and ordering. Whether a transcript and a draft exist
+    # is read in the same statement (correlated EXISTS), not per case.
+    has_transcript = exists().where(Transcript.case_id == Case.id).label("has_transcript")
+    has_fir_draft = exists().where(FIRDraft.case_id == Case.id).label("has_fir_draft")
+    rows = (
+        query.add_columns(has_transcript, has_fir_draft)
+        .order_by(desc(Case.created_at)).offset(skip).limit(limit).all()
     )
+
+    items = []
+    for case, case_has_transcript, case_has_draft in rows:
+        item = CaseListItem.model_validate(case)
+        item.has_transcript = bool(case_has_transcript)
+        item.has_fir_draft = bool(case_has_draft)
+        items.append(item)
+
+    return CaseListResponse(cases=items, total=total)
+
+
+@router.post("/cases", response_model=CaseResponse, status_code=201)
+async def register_case(
+    registration: CaseRegistrationCreate,
+    db: Session = Depends(get_db)
+):
+    """
+    Register a case without audio.
+
+    Creates only the case record, in DRAFT, with the internal Case ID
+    (``id``) generated by the server. No transcript, entities or FIR draft
+    are created: a recording can be added later with
+    POST /api/upload/audio/{case_id}.
+
+    ``language`` is provisional: the language detected from the recording
+    replaces it. ``registered_at`` is set from the server clock. An
+    official FIR number is stored only as entered; none is ever generated.
+    """
+    from models.models import LanguageEnum
+
+    fields = registration.model_dump()
+    fields["language"] = LanguageEnum(registration.language.value)
+    now = datetime.utcnow()
+    case = Case(
+        **fields,
+        status=CaseStatusEnum.DRAFT,
+        created_at=now,
+        updated_at=now,
+        registered_at=now,
+    )
+    db.add(case)
+    db.commit()
+    db.refresh(case)
+    return case
+
+
+@router.patch("/case/{case_id}", response_model=CaseResponse)
+async def update_registration(
+    case_id: str,
+    update: CaseRegistrationUpdate,
+    db: Session = Depends(get_db)
+):
+    """
+    Change the registration fields of a case.
+
+    Only the fields present in the request are changed; an optional field
+    sent as null is cleared. Language, status, identifiers and timestamps
+    cannot be changed here.
+
+    Refused, changing nothing:
+    - 404 when the case does not exist;
+    - 400 when the case is approved;
+    - 409 once an FIR draft exists, because the draft was generated from
+      the registration as it was then and is never changed silently.
+    """
+    try:
+        case_uuid = UUID(case_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid case ID format")
+
+    case = db.query(Case).filter(Case.id == case_uuid).first()
+    if not case:
+        raise HTTPException(status_code=404, detail="Case not found")
+
+    ensure_not_approved(db, case_uuid)
+
+    has_draft = db.query(exists().where(FIRDraft.case_id == case_uuid)).scalar()
+    if has_draft:
+        raise HTTPException(
+            status_code=409,
+            detail="An FIR draft already exists for this case, so its registration "
+                   "can no longer be changed. Nothing was changed."
+        )
+
+    for field, value in update.model_dump(exclude_unset=True).items():
+        setattr(case, field, value)
+
+    db.commit()
+    db.refresh(case)
+    return case
 
 
 @router.get("/case/{case_id}", response_model=CaseDetailResponse)
@@ -217,10 +370,10 @@ async def get_case_detail(
 ):
     """
     Get complete case details including transcript, entities, and FIR draft.
-    
+
     Args:
         case_id: UUID of the case
-        
+
     Returns:
         Complete case information
     """
@@ -228,22 +381,22 @@ async def get_case_detail(
         case_uuid = UUID(case_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid case ID format")
-    
+
     # Get case
     case = db.query(Case).filter(Case.id == case_uuid).first()
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
-    
+
     # Get related data
-    transcript = db.query(Transcript).filter(Transcript.case_id == case_uuid).first()
+    transcript = current_transcript_response(db, case_uuid)  # highest version number
     entity = db.query(Entity).filter(Entity.case_id == case_uuid).first()
     fir_draft = db.query(FIRDraft).filter(FIRDraft.case_id == case_uuid).first()
-    
+
     return CaseDetailResponse(
         case=CaseResponse.model_validate(case),
-        transcript=TranscriptResponse.model_validate(transcript) if transcript else None,
-        entities=EntityResponse.model_validate(entity) if entity else None,
-        fir_draft=FIRDraftResponse.model_validate(fir_draft) if fir_draft else None
+        transcript=transcript,
+        entities=entity_response(db, entity) if entity else None,
+        fir_draft=fir_draft_response(db, fir_draft) if fir_draft else None
     )
 
 
@@ -253,12 +406,12 @@ async def get_dashboard_stats(
 ):
     """
     Get dashboard statistics.
-    
+
     Returns:
         Case counts by status and language
     """
     from models.models import LanguageEnum
-    
+
     total = db.query(Case).count()
     draft = db.query(Case).filter(Case.status == CaseStatusEnum.DRAFT).count()
     reviewed = db.query(Case).filter(Case.status == CaseStatusEnum.REVIEWED).count()
@@ -266,7 +419,7 @@ async def get_dashboard_stats(
     rejected = db.query(Case).filter(Case.status == CaseStatusEnum.REJECTED).count()
     hindi = db.query(Case).filter(Case.language == LanguageEnum.HINDI).count()
     english = db.query(Case).filter(Case.language == LanguageEnum.ENGLISH).count()
-    
+
     return DashboardStats(
         total_cases=total,
         draft_cases=draft,
@@ -286,10 +439,10 @@ async def delete_case(
     """
     Delete a case and all its related data.
     Only allowed for DRAFT status cases.
-    
+
     Args:
         case_id: UUID of the case to delete
-        
+
     Returns:
         Success confirmation
     """
@@ -297,24 +450,27 @@ async def delete_case(
         case_uuid = UUID(case_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid case ID format")
-    
+
     # Get case
     case = db.query(Case).filter(Case.id == case_uuid).first()
     if not case:
         raise HTTPException(status_code=404, detail="Case not found")
-    
+
+    ensure_not_approved(db, case_uuid)
+
     # Check if case can be deleted (only DRAFT cases)
     if case.status != CaseStatusEnum.DRAFT:
         raise HTTPException(
             status_code=400,
             detail=f"Cannot delete case with status {case.status.value}. Only DRAFT cases can be deleted."
         )
-    
-    # Delete the case (cascade will handle related data)
-    db.delete(case)
-    db.commit()
-    
+
+    # Delete the case (cascade handles related rows) together with the files
+    # that belong to this case only
+    result = delete_case_and_files(db, case)
+
     return {
         "success": True,
-        "message": f"Case {case_id[:8]} and all related data deleted successfully"
+        "message": f"Case {case_id[:8]} and all related data deleted successfully",
+        **result
     }
