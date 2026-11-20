@@ -20,7 +20,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from migration_support import (
-    BACKEND_DIR, HEAD, PEOPLE, REJECTION, config, connect, objects, revision, schema,
+    BACKEND_DIR, PEOPLE, REASON, REJECTION, config, connect, objects, revision, schema,
     without_version_table,
 )
 
@@ -124,13 +124,14 @@ def at_0005(tmp_path):
 
 # --- Revision ------------------------------------------------------------------------
 
-def test_revision_follows_0005_is_head_and_fits_the_version_table():
+def test_revision_follows_0005_and_fits_the_version_table():
     module = _migration_module()
     script = ScriptDirectory.from_config(Config(str(BACKEND_DIR / "alembic.ini")))
 
-    assert module.revision == REJECTION == HEAD == "0006_rejection_attribution"
+    assert module.revision == REJECTION == "0006_rejection_attribution"
     assert module.down_revision == script.get_revision(PEOPLE).revision
-    assert script.get_heads() == [REJECTION]
+    # 0007_rejection_reason follows it (test_rejection_reason_migration.py)
+    assert script.get_revision(REASON).down_revision == REJECTION
     assert len(module.revision) <= 32
 
 
@@ -273,6 +274,10 @@ def test_repeated_upgrade_to_head_changes_nothing(at_0005):
 
 
 def test_model_matches_the_migrated_fir_drafts_table(at_0005, tmp_path):
+    """
+    At 0006 the table is the model's table without the one column 0007 adds
+    (the complete match at head is in test_rejection_reason_migration.py).
+    """
     from database import Base
     from models import models  # noqa: F401
 
@@ -283,7 +288,9 @@ def test_model_matches_the_migrated_fir_drafts_table(at_0005, tmp_path):
     engine.dispose()
 
     migrated = without_version_table(schema(at_0005))["tables"]["fir_drafts"]
-    assert migrated == schema(reference)["tables"]["fir_drafts"]
+    modelled = schema(reference)["tables"]["fir_drafts"]
+    assert modelled["columns"][-1][0] == "rejection_reason"  # added by 0007
+    assert migrated == {**modelled, "columns": modelled["columns"][:-1]}
 
 
 # --- Downgrade ----------------------------------------------------------------------

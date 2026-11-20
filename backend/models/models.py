@@ -582,6 +582,18 @@ class FIRDraft(Base):
         comment="Name/ID of the officer who performed the latest rejection"
     )
 
+    # Added by 0007_rejection_reason (declared last: SQLite's ADD COLUMN
+    # appends it). The reason given with the most recent rejection; NULL if
+    # the draft was never rejected or that rejection gave no reason. Written
+    # only by a rejection, independently of officer_notes, and kept as history
+    # (like rejected_by) when the draft is edited, regenerated, reviewed
+    # again or approved.
+    rejection_reason = Column(
+        Text,
+        nullable=True,
+        comment="Reason given with the latest rejection"
+    )
+
     # Relationship back to case
     case = relationship("Case", back_populates="fir_draft")
 

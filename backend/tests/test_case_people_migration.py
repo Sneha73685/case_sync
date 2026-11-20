@@ -124,10 +124,10 @@ def test_revision_follows_0004_by_its_actual_identifier():
     # the revision identifier of 0004_case_registration.py, read from that revision
     assert module.down_revision == script.get_revision(REGISTRATION).revision
     # 0006_rejection_attribution follows it (test_rejection_attribution_migration.py)
-    assert script.get_revision(HEAD).down_revision == PEOPLE
+    assert script.get_revision("0006_rejection_attribution").down_revision == PEOPLE
     assert len(module.revision) <= 32  # alembic_version.version_num is VARCHAR(32)
     assert [r.revision for r in script.walk_revisions()] == [
-        "0006_rejection_attribution", "0005_case_people", "0004_case_registration", "0003_transcript_provenance",
+        "0007_rejection_reason", "0006_rejection_attribution", "0005_case_people", "0004_case_registration", "0003_transcript_provenance",
         "0002_transcript_versions", "0001_baseline"]
 
 
