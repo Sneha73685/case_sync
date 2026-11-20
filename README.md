@@ -121,8 +121,8 @@ Keep the `.env` file out of version control and do not enable `DEBUG` outside lo
 
 #### Database and migrations
 
-- **SQLite only.** The migrations after the baseline (`0002`–`0007`) are implemented for SQLite only; PostgreSQL cannot currently reach the required revision (see `DATABASE_SETUP.md`).
-- **The server never creates tables and never runs migrations.** At startup it checks, read-only, that the database is at the newest migration revision (currently `0007_rejection_reason`), and refuses to start otherwise: when the database file does not exist, has no Alembic version table, or is at an older or unknown revision. The message names the revision required and the command to run.
+- **SQLite only.** The migrations after the baseline (`0002`–`0008`) are implemented for SQLite only; PostgreSQL cannot currently reach the required revision (see `DATABASE_SETUP.md`).
+- **The server never creates tables and never runs migrations.** At startup it checks, read-only, that the database is at the newest migration revision (currently `0008_approval_time`), and refuses to start otherwise: when the database file does not exist, has no Alembic version table, or is at an older or unknown revision. The message names the revision required and the command to run.
 - **After an update that adds a migration**, back up `casesync.db` and run `alembic upgrade head` again from `backend/`.
 - **A database created by an earlier version without Alembic** is adopted with the procedure in [`backend/migrations/README.md`](backend/migrations/README.md), never by deleting it.
 
@@ -228,7 +228,7 @@ Registration is the default; the audio-first workflow remains available. **Uploa
 - **Out-of-date information is shown and blocked, never silently used.** Extracted information and the FIR draft each record the transcript version they were made from. After a transcript correction they are marked as not from the current version: the draft cannot be generated from such entities, and such a draft cannot be marked reviewed or approved, until the information is extracted again and the draft regenerated (see [Stale data and 409 responses](#stale-data-and-409-responses)).
 - "Edit FIR" opens the draft as text. "Save Changes" stores it. If saving fails, the text stays in the editor. While there are unsaved changes, the status buttons are disabled. Leaving the page with unsaved changes (to the draft or to the registration) asks for confirmation first.
 - Enter the officer name, then "Mark as Reviewed", and then "Approve FIR" or "Reject FIR".
-- "Download PDF" produces a PDF of the draft as currently stored (each download creates a new PDF file; see [PDF output and fonts](#pdf-output-and-fonts)).
+- "Download PDF" produces a PDF of the draft as currently stored (each download creates a new PDF file; see [PDF output and fonts](#pdf-output-and-fonts)). The PDF of an approved draft shows its approval status, approver and approval time instead of the template's draft notice; every other PDF is the draft document.
 
 ### People and roles
 
@@ -260,10 +260,10 @@ DRAFT ──review──▶ REVIEWED ──approve──▶ APPROVED (final)
 
 - A draft can be approved only from REVIEWED.
 - **Changing the draft text invalidates the review.** Saving different text, or regenerating the draft, returns a REVIEWED or REJECTED draft to DRAFT and clears the reviewer's name; it must be reviewed again. Saving unchanged text or only notes does not.
-- Returning a draft to DRAFT clears the reviewer's name. Approval keeps it and records the approver.
+- Returning a draft to DRAFT clears the reviewer's name. Approval keeps it and records the approver (`approved_by`, the officer name typed with the approval) and the server time of the approval (`approved_at`, UTC). Only the transition to APPROVED writes `approved_at`; drafts approved before it was recorded have none ("Not recorded"), and none is inferred from another time.
 - A rejection records the rejecting officer separately (`rejected_by`) and keeps the reviewer's name. The rejecting officer stays recorded after the draft is edited, reviewed again or approved; a later rejection replaces it. The case page shows a rejected draft's rejecting officer as "Rejected by" ("Not recorded" when the rejection named nobody, as for rejections made before this was recorded), and an earlier rejection of a draft that has since been edited, reviewed again or approved as "Previously rejected by". The reviewer and the rejecting officer are always shown separately; the reviewer is never shown as the rejecting officer.
 - The notes given with a rejection are stored as its rejection reason (`rejection_reason`), separately from the general officer notes, so a later note (for example an approval note) no longer replaces them. Only a rejection writes it: a later rejection replaces it, and one given without a reason leaves it empty. The case page shows it as "Rejection reason" while the draft is rejected ("Not recorded" when none was given) and as "Previous rejection reason" after the draft is edited, reviewed again or approved. Rejections made before this was stored have no recorded reason.
-- **An approved case is final.** No request can change its transcript, entities, people, draft or status, regenerate or delete its stored PDFs, or delete the case; such requests are refused with HTTP 400 and the message "This case is approved and can no longer be changed." Reading the case and downloading its PDF remain possible. Note that downloading the PDF of an approved case still renders and stores a **new** PDF file each time (from the unchanged approved draft text); existing PDF files are never overwritten.
+- **An approved case is final.** No request can change its transcript, entities, people, draft or status, regenerate or delete its stored PDFs, or delete the case; such requests are refused with HTTP 400 and the message "This case is approved and can no longer be changed." Reading the case and downloading its PDF remain possible; downloading a PDF never approves a draft or changes any stored value. Note that downloading the PDF of an approved case still renders and stores a **new** PDF file each time (from the unchanged approved draft text); existing PDF files are never overwritten.
 - Only DRAFT cases can be deleted.
 
 The officer name is typed text, not a verified identity (see limitations).
@@ -318,7 +318,7 @@ All routes are under `/api`. The complete, generated reference is at http://loca
 
 | Method | Route | Purpose |
 |---|---|---|
-| GET | `/api/pdf/generate/{case_id}` | Render the stored draft, store it as a **new** PDF file and download it. Allowed at any status, including APPROVED; earlier PDFs are kept, never overwritten |
+| GET | `/api/pdf/generate/{case_id}` | Render the stored draft, store it as a **new** PDF file and download it. Allowed at any status, including APPROVED; earlier PDFs are kept, never overwritten. An approved draft's PDF carries the approval block (see [PDF output and fonts](#pdf-output-and-fonts)). Changes nothing stored |
 | GET | `/api/pdf/preview/{case_id}` | Whether a PDF has been generated |
 | POST | `/api/pdf/regenerate/{case_id}` | Generate a new PDF, then delete the case's earlier PDFs. 400 if approved |
 | DELETE | `/api/pdf/{case_id}` | Delete the stored PDFs of a case. 400 if approved |
@@ -366,11 +366,11 @@ SQLite file `backend/casesync.db`. Main tables:
 | `cases` | One row per case: language, status, timestamps, and the registration fields (all NULL for a case created by audio upload; `registered_at` is set only by registration) |
 | `transcripts` | Transcript versions of a case. Version 1 is the speech-to-text output; every later version is a human correction that names the version it was made from. Rows are never updated |
 | `entities` | One row per case: person names, locations, dates/times, the incident statement, raw extraction output, and the transcript version it was extracted from (`source_transcript_id`, `extracted_at`) |
-| `fir_drafts` | One row per case: draft text (`content`), `status`, `officer_notes` (general notes: appended with a timestamp by `PUT /api/review/edit`, replaced by notes sent with `PUT /api/fir/draft` or with a status change), `reviewed_by`, `approved_by`, `rejected_by`, `rejection_reason` (the reason given with the most recent rejection; written only by a rejection), and the transcript version it was generated from (`source_transcript_id`) |
+| `fir_drafts` | One row per case: draft text (`content`), `status`, `officer_notes` (general notes: appended with a timestamp by `PUT /api/review/edit`, replaced by notes sent with `PUT /api/fir/draft` or with a status change), `reviewed_by`, `approved_by`, `rejected_by`, `rejection_reason` (the reason given with the most recent rejection; written only by a rejection), `approved_at` (server time of the approval, UTC; NULL when not approved or approved before it was recorded), and the transcript version it was generated from (`source_transcript_id`) |
 | `case_people` | People of a case: name, origin (`EXTRACTED` or `OFFICER_ADDED`), the transcript version an extracted person came from, and the officer confirmation (version, time, optional unverified label) |
 | `case_person_roles` | Roles assigned to a person by an officer (one row per role) |
 
-The provenance columns are filled in for extractions and drafts made since provenance was recorded; older rows keep NULL ("not recorded"). Schema changes are made only through Alembic migrations (`backend/migrations/README.md`). The current revision is `0007_rejection_reason`; the server starts only on a database at that revision.
+The provenance columns are filled in for extractions and drafts made since provenance was recorded; older rows keep NULL ("not recorded"). Schema changes are made only through Alembic migrations (`backend/migrations/README.md`). The current revision is `0008_approval_time`; the server starts only on a database at that revision.
 
 Uploaded audio is stored in `backend/uploads/` and generated PDFs in `backend/pdfs/`, named after the case ID.
 
@@ -380,10 +380,10 @@ One convention applies everywhere (`backend/core/timeutils.py`, `frontend/src/ut
 
 | Where | Convention |
 |---|---|
-| Database | Every `DateTime` column (`created_at`, `updated_at`, `registered_at`, `extracted_at`, `confirmed_at`) holds **naive UTC**. No column type was changed and no migration is involved |
+| Database | Every `DateTime` column (`created_at`, `updated_at`, `registered_at`, `extracted_at`, `confirmed_at`, and `approved_at`, added by migration `0008_approval_time`) holds **naive UTC**. The convention itself needed no column type change |
 | API | Every instant is ISO 8601 **UTC with a `Z` suffix**, e.g. `2026-11-20T04:30:00Z`. A stored naive value is returned as UTC, never shifted |
 | Interface | Times are shown in the **viewer's browser timezone** (in India, `2026-11-20T04:30:00Z` appears as "20 Nov 2026, 10:00 am"). A value without an offset, from an older response, is read as UTC |
-| Text the server writes | The draft's generation line, the PDF footer and the stamps added to officer notes by `PUT /api/review/edit` are UTC and say so, e.g. `2026-11-20 04:30:00 UTC` |
+| Text the server writes | The draft's generation line, the PDF footer, the approval time on an approved draft's PDF and the stamps added to officer notes by `PUT /api/review/edit` are UTC and say so, e.g. `2026-11-20 04:30:00 UTC` |
 | PDF file names | The timestamp in the file name is UTC |
 | Incident date and time | Officer-entered wall-clock values (`incident_date`, `incident_time`), not instants: stored and shown exactly as entered, never converted |
 
@@ -422,6 +422,21 @@ All document text is set in Mukta (Regular and Bold), which covers Devanagari an
 If a font file or the `uharfbuzz` package is missing, PDF download is refused with HTTP 503 and the server log says what to install. There is no fallback to a font that cannot render Hindi.
 
 **PDF files.** PDFs are stored in `PDF_OUTPUT_DIR`, each named with the full case ID, a timestamp and a random token. Every `GET /api/pdf/generate/{case_id}` (the "Download PDF" button) renders the stored draft and stores it as a **new** file; an existing PDF is never overwritten. Repeated downloads therefore accumulate files, also for approved cases. `POST /api/pdf/regenerate/{case_id}` and `DELETE /api/pdf/{case_id}` remove a case's earlier PDFs and are refused for approved cases. Deleting a DRAFT case removes its PDFs.
+
+**Approved drafts.** Whether a PDF is the approved document is decided by the FIR draft's own status, never by the case status. For a draft whose status is APPROVED, the PDF has an approval block right after the Case ID line:
+
+```
+Status: APPROVED
+Approved by: <approved_by as stored, or "Not recorded">
+Approved at: <YYYY-MM-DD HH:MM:SS UTC, or "Not recorded">
+```
+
+- The labels are English in both English and Hindi PDFs (like "Case ID:" and the footer); the approver is printed exactly as stored, in the same Mukta font, so a Devanagari name renders, and as text, never as markup. "Not recorded" is shown when a value is missing; no other field (reviewer, rejecting officer, notes, other times) is ever used in its place.
+- The approver is the officer name typed at approval: unverified free text, not an authenticated identity.
+- The template's draft notice ("DRAFT - SYSTEM-GENERATED FROM AUDIO TRANSCRIPT. REQUIRES OFFICER VERIFICATION." and its Hindi equivalent) is part of the stored draft text. On an approved draft's PDF a line that is **exactly** one of those two template lines is not printed; a notice an officer edited is printed as written. The stored draft text is never changed.
+- DRAFT, REVIEWED and REJECTED drafts give the draft document as before: notice included, no approval block.
+- Generating a PDF reads the draft and changes nothing: not the status, approver, approval time, `updated_at` or text.
+- PDF files generated before this change are not rewritten; those of approved cases still show the draft notice. What to do with stored PDF files is planned work (Phase 3, D8).
 
 ## Current limitations
 

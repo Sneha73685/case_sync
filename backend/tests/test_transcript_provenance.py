@@ -56,16 +56,18 @@ def _unquoted(ddl):
     return re.sub(r'^CREATE TABLE "(\w+)"', r"CREATE TABLE \1", ddl)
 
 
-# Added to fir_drafts by 0006_rejection_attribution and 0007_rejection_reason
-# with ALTER TABLE ... ADD COLUMN, which SQLite writes into the table's DDL
-# without create_all's line breaks.
-ADDED_COLUMN_DDL = ", rejected_by VARCHAR(255), rejection_reason TEXT, \n\tPRIMARY KEY (id)"
+# Added to fir_drafts by 0006_rejection_attribution, 0007_rejection_reason
+# and 0008_approval_time with ALTER TABLE ... ADD COLUMN, which SQLite writes
+# into the table's DDL without create_all's line breaks.
+ADDED_COLUMN_DDL = (", rejected_by VARCHAR(255), rejection_reason TEXT, approved_at DATETIME, "
+                    "\n\tPRIMARY KEY (id)")
 
 
 def _as_created(ddl):
-    """DDL with the columns 0006 and 0007 added spaced as create_all() writes them; nothing else changes."""
+    """DDL with the columns 0006-0008 added spaced as create_all() writes them; nothing else changes."""
     return ddl.replace(ADDED_COLUMN_DDL, ", \n\trejected_by VARCHAR(255), "
-                                         "\n\trejection_reason TEXT, \n\tPRIMARY KEY (id)")
+                                         "\n\trejection_reason TEXT, "
+                                         "\n\tapproved_at DATETIME, \n\tPRIMARY KEY (id)")
 
 
 def _rows(path, table):
@@ -267,7 +269,8 @@ def test_entities_table_has_the_approved_columns_and_constraints(head):
 def test_fir_drafts_table_has_the_approved_columns_and_constraints(at_0003):
     # Revision 0003's table. Later revisions add columns (0006: rejected_by,
     # tested in test_rejection_attribution_migration.py; 0007: rejection_reason,
-    # tested in test_rejection_reason_migration.py).
+    # tested in test_rejection_reason_migration.py; 0008: approved_at, tested in
+    # test_approval_time_migration.py).
     table = schema(at_0003)["tables"]["fir_drafts"]
 
     assert [(c[0], c[1], c[2]) for c in table["columns"]] == [
@@ -724,7 +727,7 @@ def test_model_schema_matches_the_migrated_schema(head, tmp_path):
     assert set(migrated["objects"]) == set(modelled["objects"])
     for key in (("table", "entities"), ("table", "fir_drafts"), ("index", "uq_transcripts_case_id_id")):
         # exact DDL, apart from the quotes SQLite puts round a renamed table
-        # and the spacing ALTER TABLE ... ADD COLUMN writes (0006, 0007)
+        # and the spacing ALTER TABLE ... ADD COLUMN writes (0006-0008)
         assert _as_created(_unquoted(migrated["objects"][key])) == modelled["objects"][key], key
 
 

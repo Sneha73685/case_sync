@@ -16,7 +16,7 @@ from sqlalchemy import create_engine, inspect, text
 
 from migration_support import (
     APP_TABLES, BACKEND_DIR, BASELINE, BASELINE_DDL, HEAD, PEOPLE, PROVENANCE, REGISTRATION,
-    REASON, REJECTION, TRANSCRIPT_VERSIONS,
+    APPROVAL_TIME, REASON, REJECTION, TRANSCRIPT_VERSIONS,
     build_legacy_database as _build_legacy_database,
     config as _config,
     revision as _revision,
@@ -56,7 +56,8 @@ def test_history_is_one_line_starting_at_the_baseline():
 
     assert script.get_bases() == [BASELINE]
     assert script.get_revision(BASELINE).down_revision is None
-    assert script.get_heads() == [REASON]
+    assert script.get_heads() == [APPROVAL_TIME]
+    assert script.get_revision(APPROVAL_TIME).down_revision == REASON
     assert script.get_revision(REASON).down_revision == REJECTION
     assert script.get_revision(REJECTION).down_revision == PEOPLE
     assert script.get_revision(PEOPLE).down_revision == REGISTRATION
@@ -64,7 +65,8 @@ def test_history_is_one_line_starting_at_the_baseline():
     assert script.get_revision(PROVENANCE).down_revision == TRANSCRIPT_VERSIONS
     assert script.get_revision(TRANSCRIPT_VERSIONS).down_revision == BASELINE
     assert [rev.revision for rev in script.walk_revisions()] == [
-        REASON, REJECTION, PEOPLE, REGISTRATION, PROVENANCE, TRANSCRIPT_VERSIONS, BASELINE]
+        APPROVAL_TIME, REASON, REJECTION, PEOPLE, REGISTRATION, PROVENANCE, TRANSCRIPT_VERSIONS,
+        BASELINE]
 
 
 def test_alembic_ini_holds_no_database_url():

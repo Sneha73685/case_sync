@@ -594,6 +594,17 @@ class FIRDraft(Base):
         comment="Reason given with the latest rejection"
     )
 
+    # Added by 0008_approval_time (declared last: SQLite's ADD COLUMN appends
+    # it). Server time (naive UTC, core/timeutils.utc_now) at which the draft
+    # moved to APPROVED. Written only by that transition; APPROVED is final,
+    # so it is never replaced. NULL for drafts approved before it was
+    # recorded, and for drafts that are not approved: never inferred.
+    approved_at = Column(
+        DateTime,
+        nullable=True,
+        comment="Server time (UTC) the draft was approved; NULL = not recorded"
+    )
+
     # Relationship back to case
     case = relationship("Case", back_populates="fir_draft")
 

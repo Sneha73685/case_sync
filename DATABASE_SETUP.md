@@ -8,7 +8,7 @@ This file is a short summary. The canonical instructions are:
 - [`README.md` → Setup → Database and migrations](README.md#database-and-migrations)
   for installation, Docker and the Windows helper scripts.
 - [`backend/migrations/README.md`](backend/migrations/README.md) for the
-  migration history (`0001_baseline` to `0007_rejection_reason`), adopting
+  migration history (`0001_baseline` to `0008_approval_time`), adopting
   an existing database, the startup schema check and the rules for new
   revisions.
 
@@ -25,7 +25,7 @@ uvicorn main:app --reload --port 8000
 ```
 
 - At startup the server checks, read-only, that the database is at the
-  newest revision (currently `0007_rejection_reason`) and refuses to start
+  newest revision (currently `0008_approval_time`) and refuses to start
   otherwise, naming the command to run.
 - Before running `alembic upgrade head` on a database that holds data, stop
   the application and make a verified backup stored outside the repository.
@@ -48,7 +48,7 @@ uvicorn main:app --reload --port 8000
 ## PostgreSQL: not supported
 
 PostgreSQL cannot currently be used. The migrations after the baseline
-(`0002`–`0007`) are implemented for SQLite only, so a PostgreSQL database
+(`0002`–`0008`) are implemented for SQLite only, so a PostgreSQL database
 cannot reach the revision the server requires, and the server refuses to
 start on it. Earlier versions of this file contained PostgreSQL installation
 steps; they were removed because following them cannot produce a working

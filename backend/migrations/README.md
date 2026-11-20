@@ -15,6 +15,7 @@ local `alembic/` folder would shadow the installed Alembic package.
 | `versions/0005_case_people.py` | Adds `case_people` and `case_person_roles`: extracted and officer-added people, officer-assigned roles and confirmation against a transcript version (Phase 2.3). SQLite only |
 | `versions/0006_rejection_attribution.py` | Adds nullable `fir_drafts.rejected_by`: the officer named in the most recent rejection, recorded separately from the reviewer. SQLite only |
 | `versions/0007_rejection_reason.py` | Adds nullable `fir_drafts.rejection_reason`: the reason given with the most recent rejection, stored separately from `officer_notes`. SQLite only |
+| `versions/0008_approval_time.py` | Adds nullable `fir_drafts.approved_at`: the server time (UTC) at which a draft was approved. SQLite only |
 
 Run every command from `backend/`. The database URL and the `.env` file are
 both resolved relative to the working directory, so a command run from
@@ -24,14 +25,22 @@ anywhere else would act on a different (new, empty) database.
 
 - Revisions `0001_baseline`, `0002_transcript_versions`,
   `0003_transcript_provenance`, `0004_case_registration`, `0005_case_people`,
-  `0006_rejection_attribution` and `0007_rejection_reason` exist and are tested
+  `0006_rejection_attribution`, `0007_rejection_reason` and
+  `0008_approval_time` exist and are tested
   (`tests/test_migrations.py`, `tests/test_transcript_versions.py`,
   `tests/test_transcript_provenance.py`,
   `tests/test_case_registration_migration.py`,
   `tests/test_case_people_migration.py`,
   `tests/test_rejection_attribution_migration.py`,
-  `tests/test_rejection_reason_migration.py`), on disposable databases only.
-- **`backend/casesync.db` is at `0007_rejection_reason` (head).** It was
+  `tests/test_rejection_reason_migration.py`,
+  `tests/test_approval_time_migration.py`), on disposable databases only.
+- **`backend/casesync.db` has not been upgraded to `0008_approval_time`.**
+  According to the record below it is at `0007_rejection_reason` (not
+  re-checked when `0008` was added; the database was not opened). Until it
+  is upgraded, after a fresh verified backup and a rehearsal on a copy, with
+  `adopt_database.py upgrade`, the application refuses to start on it (see
+  "Startup schema check").
+- **History of `backend/casesync.db`.** It was
   adopted (verified against the baseline, backed up and stamped at
   `0001_baseline`) and upgraded to `0002_transcript_versions` on 2026-11-15
   (`docs/architecture/m1_2_1_database_adoption_execution_report.md`), later
@@ -60,7 +69,7 @@ anywhere else would act on a different (new, empty) database.
   Each time its existing rows were preserved.
   No other installation (Docker volume, PostgreSQL) has been touched; each
   still needs its own adoption.
-- **The models describe the `0007` schema, and startup enforces it.** The
+- **The models describe the `0008` schema, and startup enforces it.** The
   application starts only on a database at the head revision (see "Startup
   schema check" below). A database at an earlier revision, or without
   `alembic_version`, is refused with a message naming what to do.
@@ -223,6 +232,23 @@ anywhere else would act on a different (new, empty) database.
 - Downgrade to `0006` drops the column with `ALTER TABLE ... DROP COLUMN`
   (SQLite 3.35 or later). It is refused, changing nothing, while any draft
   holds a rejection reason, and on an older SQLite.
+
+## Approval time (`0008_approval_time`)
+
+- `fir_drafts` gains one nullable column, `approved_at` (`DATETIME`, naive
+  UTC like every other time column), added with a plain `ALTER TABLE ... ADD
+  COLUMN` (no table rebuild). The application writes it only on the
+  transition of a draft to APPROVED (`routes/review.py`), with
+  `core.timeutils.utc_now()`; APPROVED is final, so it is never replaced.
+- Existing rows keep every value and get NULL, including drafts that are
+  already APPROVED: no approval time was ever stored, and `updated_at`,
+  `created_at` and `officer_notes` do not record one, so nothing is copied.
+  Such approvals show "Not recorded".
+- Foreign keys, row counts and the four triggers are checked before and
+  after.
+- Downgrade to `0007` drops the column with `ALTER TABLE ... DROP COLUMN`
+  (SQLite 3.35 or later). It is refused, changing nothing, while any draft
+  holds an approval time, and on an older SQLite.
 
 ## Fresh installations
 

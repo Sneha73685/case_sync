@@ -384,6 +384,9 @@ class FIRDraftResponse(FIRDraftBase):
                           "or approved. Never taken from officer_notes")
     created_at: UtcDatetime
     updated_at: UtcDatetime
+    approved_at: Optional[UtcDatetime] = Field(
+        None, description="Server time (UTC) the draft was approved; null when the draft is "
+                          "not approved or was approved before the time was recorded")
 
     source_transcript_id: Optional[UUID] = Field(
         None, description="Transcript version the draft was generated from; null = unknown")

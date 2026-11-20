@@ -62,13 +62,19 @@ async def generate_pdf(
     if entity and entity.person_names:
         complainant_name = entity.person_names[0]
 
-    # Generate PDF
+    # Generate PDF. The draft's own status decides whether this is the
+    # approved document (never the case status), and the approval values are
+    # passed exactly as stored. Nothing here writes to the database:
+    # generating a PDF never approves a draft or changes any record.
     try:
         pdf_path = pdf_service.generate_pdf(
             fir_content=fir_draft.content,
             case_id=str(case_uuid),
             language=case.language.value,
-            complainant_name=complainant_name
+            complainant_name=complainant_name,
+            status=fir_draft.status,
+            approved_by=fir_draft.approved_by,
+            approved_at=fir_draft.approved_at,
         )
     except PDFRenderingUnavailableError:
         # Fixed installation advice (no case data) goes to the server log

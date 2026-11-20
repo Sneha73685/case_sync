@@ -133,6 +133,12 @@ async def update_case_status(
         notes = status_update.notes
         fir_draft.rejection_reason = notes if notes and notes.strip() else None
 
+    # approved_at is the server time of this approval (naive UTC). It is
+    # written only here, on the transition to APPROVED; APPROVED is final, so
+    # it is never replaced afterwards.
+    if new_status == CaseStatusEnum.APPROVED:
+        fir_draft.approved_at = utc_now()
+
     if status_update.officer_name:
         if new_status == CaseStatusEnum.REVIEWED:
             fir_draft.reviewed_by = status_update.officer_name

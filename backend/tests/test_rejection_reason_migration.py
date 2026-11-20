@@ -21,7 +21,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from migration_support import (
-    BACKEND_DIR, HEAD, PEOPLE, REASON, REJECTION, config, connect, objects, revision, schema,
+    APPROVAL_TIME, BACKEND_DIR, HEAD, PEOPLE, REASON, REJECTION, config, connect, objects, revision, schema,
     without_version_table,
 )
 
@@ -134,13 +134,14 @@ def at_0006(tmp_path):
 
 # --- Revision ------------------------------------------------------------------------
 
-def test_revision_follows_0006_is_head_and_fits_the_version_table():
+def test_revision_follows_0006_and_fits_the_version_table():
     module = _migration_module()
     script = ScriptDirectory.from_config(Config(str(BACKEND_DIR / "alembic.ini")))
 
-    assert module.revision == REASON == HEAD == "0007_rejection_reason"
+    assert module.revision == REASON == "0007_rejection_reason"
     assert module.down_revision == script.get_revision(REJECTION).revision
-    assert script.get_heads() == [REASON]
+    # 0008_approval_time follows it (test_approval_time_migration.py)
+    assert script.get_revision(APPROVAL_TIME).down_revision == REASON
     assert len(module.revision) <= 32
 
 
@@ -322,11 +323,15 @@ def test_repeated_upgrade_to_head_changes_nothing(at_0006):
 
     command.upgrade(config(at_0006), "head")
 
-    assert revision(at_0006) == [REASON]
+    assert revision(at_0006) == [HEAD]
     assert (schema(at_0006), _all_rows(at_0006)) == before
 
 
 def test_model_matches_the_migrated_fir_drafts_table(at_0006, tmp_path):
+    """
+    At 0007 the table is the model's table without the one column 0008 adds
+    (the complete match at head is in test_approval_time_migration.py).
+    """
     from database import Base
     from models import models  # noqa: F401
 
@@ -337,7 +342,9 @@ def test_model_matches_the_migrated_fir_drafts_table(at_0006, tmp_path):
     engine.dispose()
 
     migrated = without_version_table(schema(at_0006))["tables"]["fir_drafts"]
-    assert migrated == schema(reference)["tables"]["fir_drafts"]
+    modelled = schema(reference)["tables"]["fir_drafts"]
+    assert modelled["columns"][-1][0] == "approved_at"  # added by 0008
+    assert migrated == {**modelled, "columns": modelled["columns"][:-1]}
 
 
 def test_a_fresh_database_reaches_head_through_the_whole_chain(tmp_path):
@@ -345,7 +352,7 @@ def test_a_fresh_database_reaches_head_through_the_whole_chain(tmp_path):
 
     command.upgrade(config(path), "head")
 
-    assert revision(path) == [REASON]
+    assert revision(path) == [HEAD]
     assert "rejection_reason" in [c[0] for c in schema(path)["tables"]["fir_drafts"]["columns"]]
     assert {name for _kind, name in _triggers(path)} == TRIGGERS
 

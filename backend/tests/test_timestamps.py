@@ -211,10 +211,10 @@ def test_json_schema_keeps_the_date_time_format(mode):
     """The "Z" serializer must not turn response instants into plain strings in the JSON Schema."""
     schemas = module("schemas.schemas")
     fields = _datetime_response_fields()
-    # every response instant, found by type, not by a hand-kept list: 13 declared
+    # every response instant, found by type, not by a hand-kept list: 14 declared
     # fields, plus the 3 that CaseListItem inherits from CaseResponse
-    assert len(_datetime_response_fields(own_only=True)) == 13
-    assert len(fields) == 16
+    assert len(_datetime_response_fields(own_only=True)) == 14
+    assert len(fields) == 17
     plain = [f"{name}.{field}" for name, field in fields
              if not _is_date_time_string(getattr(schemas, name).model_json_schema(mode=mode)["properties"][field])]
     assert plain == []

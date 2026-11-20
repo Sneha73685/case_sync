@@ -20,6 +20,7 @@ import logging
 import os
 import tempfile
 import uuid
+from datetime import datetime
 from typing import Optional
 from core.timeutils import format_utc_display, utc_filename_stamp, utc_now
 from pathlib import Path
@@ -61,6 +62,19 @@ SECTION_HEADINGS = frozenset({
     "घोषणा",
     "केवल पुलिस उपयोग हेतु",
 })
+
+# The draft notice line of the FIR templates (services/fir_service.py),
+# exactly as printed there. A test keeps the two in step. On an approved
+# draft's PDF only, a line of the draft text equal to one of these, character
+# for character, is not printed (the approval block replaces it). Any other
+# line, including an edited notice, is printed. The stored text is unchanged.
+DRAFT_NOTICE_LINES = frozenset({
+    "DRAFT - SYSTEM-GENERATED FROM AUDIO TRANSCRIPT. REQUIRES OFFICER VERIFICATION.",
+    "प्रारूप - ऑडियो प्रतिलेख से प्रणाली द्वारा निर्मित। अधिकारी द्वारा सत्यापन आवश्यक।",
+})
+
+APPROVED_STATUS = "APPROVED"
+NOT_RECORDED = "Not recorded"
 
 
 # OpenType features used when text is shaped. Kerning and standard ligatures
@@ -220,7 +234,11 @@ class PDFService:
         fir_content: str,
         case_id: str,
         language: str,
-        complainant_name: Optional[str] = None
+        complainant_name: Optional[str] = None,
+        *,
+        status: Optional[str] = None,
+        approved_by: Optional[str] = None,
+        approved_at: Optional[datetime] = None,
     ) -> str:
         """
         Generate PDF from FIR content.
@@ -230,6 +248,13 @@ class PDFService:
             case_id: Case identifier
             language: Language code ('hi' or 'en')
             complainant_name: Optional complainant name for filename
+            status: The FIR draft's own status. Only "APPROVED" changes the
+                document (approval block, template draft notice omitted);
+                any other value, or None, gives the draft document.
+            approved_by: The draft's stored approver text, printed as stored
+            approved_at: The draft's stored approval time (naive UTC)
+
+        The service only reads these values; it never touches the database.
 
         Returns:
             str: Path to generated PDF file
@@ -262,7 +287,10 @@ class PDFService:
             )
 
             # Build content elements
-            elements = self._build_pdf_elements(fir_content, case_id, language)
+            elements = self._build_pdf_elements(
+                fir_content, case_id, language,
+                status=status, approved_by=approved_by, approved_at=approved_at,
+            )
 
             # Generate PDF
             doc.build(elements, onFirstPage=self._add_header_footer, onLaterPages=self._add_header_footer)
@@ -327,11 +355,49 @@ class PDFService:
             return filepath
         raise RuntimeError("Could not allocate a unique PDF filename")
 
-    def _build_pdf_elements(self, fir_content: str, case_id: str, language: str) -> list:
+    @staticmethod
+    def _is_approved(status) -> bool:
+        """True only for the APPROVED status (a CaseStatusEnum or its value)."""
+        return getattr(status, "value", status) == APPROVED_STATUS
+
+    def _approval_block(self, approved_by: Optional[str], approved_at: Optional[datetime]) -> str:
+        """
+        Markup of the approval block of an approved draft's PDF.
+
+        The approver is printed exactly as stored, escaped so that it is
+        never interpreted as markup. A missing value is "Not recorded":
+        nothing is taken from any other field, and a missing time is never
+        replaced by the current time.
+        """
+        approver = approved_by if approved_by and approved_by.strip() else None
+        approver_text = self._escape_html(approver) if approver is not None else NOT_RECORDED
+        time_text = format_utc_display(approved_at) if approved_at is not None else NOT_RECORDED
+        return (
+            f"<b>Status:</b> {APPROVED_STATUS}<br/>"
+            f"<b>Approved by:</b> {approver_text}<br/>"
+            f"<b>Approved at:</b> {time_text}"
+        )
+
+    def _build_pdf_elements(
+        self,
+        fir_content: str,
+        case_id: str,
+        language: str,
+        *,
+        status: Optional[str] = None,
+        approved_by: Optional[str] = None,
+        approved_at: Optional[datetime] = None,
+    ) -> list:
         """
         Build PDF elements from FIR content.
         Parses the text-based FIR into structured PDF elements.
+
+        For an approved draft only (``status`` APPROVED), an approval block
+        follows the Case ID line and a line equal to a template draft notice
+        (DRAFT_NOTICE_LINES) is not printed. Any other status gives exactly
+        the draft document.
         """
+        approved = self._is_approved(status)
         elements = []
 
         # One body style for both languages (see _setup_styles)
@@ -345,6 +411,14 @@ class PDFService:
         # Add case ID box
         case_info = f"<b>Case ID:</b> {str(case_id)[:8].upper()}"
         elements.append(Paragraph(case_info, self.styles['FIRBody']))
+
+        # Approval block (approved drafts only), in the shaped body font so
+        # that a Devanagari approver name renders correctly
+        if approved:
+            elements.append(Paragraph(
+                self._approval_block(approved_by, approved_at), self.styles['FIRBody']
+            ))
+
         elements.append(Spacer(1, 0.2*inch))
 
         # Add horizontal line
@@ -352,7 +426,11 @@ class PDFService:
         elements.append(Spacer(1, 0.2*inch))
 
         # Parse and add FIR content sections
-        lines = [line.strip() for line in fir_content.split('\n')]
+        raw_lines = fir_content.split('\n')
+        if approved:
+            # Exact, whole-line comparison only (see DRAFT_NOTICE_LINES)
+            raw_lines = [line for line in raw_lines if line not in DRAFT_NOTICE_LINES]
+        lines = [line.strip() for line in raw_lines]
         lines = [line for line in lines if line]
         current_section = []
 
