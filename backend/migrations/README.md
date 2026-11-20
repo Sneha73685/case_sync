@@ -34,13 +34,7 @@ anywhere else would act on a different (new, empty) database.
   `tests/test_rejection_attribution_migration.py`,
   `tests/test_rejection_reason_migration.py`,
   `tests/test_approval_time_migration.py`), on disposable databases only.
-- **`backend/casesync.db` has not been upgraded to `0008_approval_time`.**
-  According to the record below it is at `0007_rejection_reason` (not
-  re-checked when `0008` was added; the database was not opened). Until it
-  is upgraded, after a fresh verified backup and a rehearsal on a copy, with
-  `adopt_database.py upgrade`, the application refuses to start on it (see
-  "Startup schema check").
-- **History of `backend/casesync.db`.** It was
+- **`backend/casesync.db` is at `0008_approval_time` (head).** It was
   adopted (verified against the baseline, backed up and stamped at
   `0001_baseline`) and upgraded to `0002_transcript_versions` on 2026-11-15
   (`docs/architecture/m1_2_1_database_adoption_execution_report.md`), later
@@ -66,6 +60,20 @@ anywhere else would act on a different (new, empty) database.
   (fingerprints) unchanged, and `rejection_reason` a nullable `TEXT` column,
   NULL for all three existing drafts. No earlier rejection reason was
   recovered or inferred.
+  On 2026-11-20 it was upgraded from `0007_rejection_reason` to
+  `0008_approval_time` with `adopt_database.py upgrade`, after a fresh
+  backup made with SQLite's backup API through a read-only connection,
+  verified (integrity, foreign keys, revision, schema, row counts and row
+  data identical to the source) and stored outside the repository, where
+  it remains, and after the upgrade rehearsal and the downgrade checks
+  (downgrade with only NULL times; refusal while a time is held) had passed
+  on disposable copies. The migration and its post-migration verification
+  succeeded: `integrity_check` ok, `foreign_key_check` with no violations,
+  the four triggers and every index unchanged, `fir_drafts` the only
+  changed table, application row counts and existing row data
+  (fingerprints) unchanged, and `approved_at` a nullable `DATETIME`
+  column, NULL for all three existing drafts. No approval time was
+  inferred.
   Each time its existing rows were preserved.
   No other installation (Docker volume, PostgreSQL) has been touched; each
   still needs its own adoption.
