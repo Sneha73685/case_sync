@@ -212,7 +212,10 @@ def test_extracted_at_is_set_by_the_server_in_utc(client, db, case):
     assert response.status_code == 200
     stored = _entity_rows(db, case.id)[0][7]
     assert stored is not None and before <= stored <= after
-    assert datetime.fromisoformat(response.json()["entities"]["extracted_at"]) == stored
+    # Stored naive UTC; returned as the same instant in ISO 8601 UTC with "Z"
+    returned = response.json()["entities"]["extracted_at"]
+    assert returned.endswith("Z")
+    assert datetime.fromisoformat(returned.replace("Z", "+00:00")) == stored.replace(tzinfo=timezone.utc)
 
 
 def test_re_extraction_updates_the_provenance_of_the_single_row(client, db, case):

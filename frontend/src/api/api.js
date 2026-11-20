@@ -1,6 +1,13 @@
 /**
  * CaseSync API Client
  * Handles all API communication with the FastAPI backend
+ *
+ * Timestamps: every instant the API returns (created_at, updated_at,
+ * registered_at, extracted_at, confirmed_at, ...) is ISO 8601 UTC text with a
+ * "Z" suffix, e.g. "2026-11-20T04:30:00Z". Display them only through
+ * utils/timestamps.js, which shows them in the viewer's timezone. Officer-
+ * entered incident_date ("YYYY-MM-DD") and incident_time ("HH:MM:SS") are
+ * wall-clock values without a zone and are never converted.
  */
 
 import axios from "axios";
@@ -515,7 +522,7 @@ export const getPDFPreview = async (caseId) => {
  * @property {PersonRole[]} roles - In the fixed order of PERSON_ROLES. Independent of confirmation
  * @property {(string|null)} confirmed_against_transcript_id - Version an officer confirmed
  *   the person against; null when unconfirmed. Kept (not erased) when the transcript changes
- * @property {(string|null)} confirmed_at - Server time of the confirmation (UTC, ISO text without offset)
+ * @property {(string|null)} confirmed_at - Server time of the confirmation (ISO 8601 UTC with "Z")
  * @property {(string|null)} confirmed_by_label - Free text typed at confirmation; not an identity
  * @property {("UNAUTHENTICATED"|null)} confirmed_by_identity_assurance - "UNAUTHENTICATED"
  *   whenever a confirmation exists (nobody is authenticated); null when unconfirmed
@@ -524,8 +531,8 @@ export const getPDFPreview = async (caseId) => {
  * @property {boolean} is_stale - Extraction provenance only, not confirmation: true for an
  *   EXTRACTED person whose source is not the current transcript version; always false for
  *   OFFICER_ADDED people
- * @property {string} created_at
- * @property {string} updated_at
+ * @property {string} created_at - ISO 8601 UTC with "Z"
+ * @property {string} updated_at - ISO 8601 UTC with "Z"
  */
 
 /**

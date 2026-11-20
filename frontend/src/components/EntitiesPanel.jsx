@@ -27,6 +27,7 @@ import {
   incidentComparison,
   valueProvenance,
 } from "../utils/entityProvenance";
+import { displayTimestamp } from "../utils/timestamps";
 
 export const EDITABLE_CATEGORIES = [
   { key: "person_names", title: "Person Names" },
@@ -163,7 +164,7 @@ function EntitiesPanel({
   onSaved,
   onRefresh,
   onEditingChange = () => {},
-  formatDate = (value) => value || "Not available",
+  formatDate = displayTimestamp,
   staleAction = null,
 }) {
   const textClass = language === "hi" ? "font-hindi" : "";

@@ -45,7 +45,7 @@ case_sync/
 │   ├── alembic.ini, migrations/ # Schema migrations (see migrations/README.md)
 │   ├── adopt_database.py        # Brings an existing database under Alembic
 │   ├── setup_database.py        # Creates a fresh local database (called by setup-casesync.bat)
-│   ├── core/                    # Settings and error handling
+│   ├── core/                    # Settings, error handling, UTC time helpers (timeutils.py)
 │   ├── models/models.py         # The six tables
 │   ├── schemas/schemas.py       # Request and response schemas
 │   ├── routes/                  # upload, ner, fir, review, pdf, people
@@ -73,6 +73,7 @@ case_sync/
 │       │                        #   AttachRecording, unsaved-changes guard
 │       ├── utils/registration.js # Registration validation and request bodies (mirrors the backend)
 │       ├── utils/entityProvenance.js # Display of extraction provenance and staleness
+│       ├── utils/timestamps.js  # Parsing and display of server timestamps (see Timestamps)
 │       ├── store/useStore.js    # Client state
 │       └── test/                # Test setup and helpers (Vitest)
 ├── docs/
@@ -187,7 +188,10 @@ cd frontend
 npm test            # run once
 npm run test:watch  # re-run on changes
 npm run build       # check the production build
+npm run test:timezones  # the whole suite under TZ=UTC, Asia/Kolkata and America/New_York
 ```
+
+Timestamps are shown in the viewer's timezone, so the frontend tests are written to pass in any timezone; `test:timezones` checks that by setting `TZ` when each test process starts.
 
 Two further sets of scripts are **not** part of the standard commands above:
 
@@ -370,6 +374,21 @@ The provenance columns are filled in for extractions and drafts made since prove
 
 Uploaded audio is stored in `backend/uploads/` and generated PDFs in `backend/pdfs/`, named after the case ID.
 
+## Timestamps
+
+One convention applies everywhere (`backend/core/timeutils.py`, `frontend/src/utils/timestamps.js`):
+
+| Where | Convention |
+|---|---|
+| Database | Every `DateTime` column (`created_at`, `updated_at`, `registered_at`, `extracted_at`, `confirmed_at`) holds **naive UTC**. No column type was changed and no migration is involved |
+| API | Every instant is ISO 8601 **UTC with a `Z` suffix**, e.g. `2026-11-20T04:30:00Z`. A stored naive value is returned as UTC, never shifted |
+| Interface | Times are shown in the **viewer's browser timezone** (in India, `2026-11-20T04:30:00Z` appears as "20 Nov 2026, 10:00 am"). A value without an offset, from an older response, is read as UTC |
+| Text the server writes | The draft's generation line, the PDF footer and the stamps added to officer notes by `PUT /api/review/edit` are UTC and say so, e.g. `2026-11-20 04:30:00 UTC` |
+| PDF file names | The timestamp in the file name is UTC |
+| Incident date and time | Officer-entered wall-clock values (`incident_date`, `incident_time`), not instants: stored and shown exactly as entered, never converted |
+
+None of this depends on the server's own timezone. Draft texts, officer notes and PDFs produced before this convention keep their original, unlabelled server-local times; they are not rewritten.
+
 ## Configuration
 
 Settings are read from environment variables or from a `.env` file in the folder the server is started from, normally `backend/.env` (`backend/core/config.py`). Every setting has a default; only `DEEPGRAM_API_KEY` must be set for transcription to work. Unknown keys in `.env` are ignored.
@@ -412,7 +431,7 @@ If a font file or the `uharfbuzz` package is missing, PDF download is refused wi
 - **People and roles are not used in the draft.** Officers can record people, roles and confirmations in the People panel, but draft generation does not read them. The draft lists accused, witness and property details as unresolved and shows extracted names as complainant candidates (unless a registered complainant name is used, see below).
 - **Registration reaches the draft only partly.** Generating a draft for a registered case uses its complainant name, complainant address and police station, the only values the generate endpoint accepts. District, incident date, time, place and description, phone, official FIR number and registering officer are not yet used: the draft still shows extraction candidates or "unavailable" for them, and the incident statement comes from the transcript, not from the officer's description. This is planned work, recorded in `docs/architecture/registration_to_fir_mapping.md`.
 - **Registration is not a verified record.** The registering officer is free text, and nobody is authenticated. Registration cannot be changed once an FIR draft exists.
-- **Times on screen.** The server stores times in UTC without a timezone marker, and the interface shows them as if they were local time.
+- **Older generated text keeps its old times.** Draft texts, officer notes and PDFs produced before the UTC convention (see [Timestamps](#timestamps)) contain server-local times without a timezone label. They are left unchanged.
 - **Hindi PDFs.** Hindi rendering was checked by eye on generated pages of synthetic FIRs (vowel signs, conjuncts, punctuation, mixed Hindi-English text, numbers, wrapping). It has not been reviewed by an independent Hindi reader or tried with real statements.
 - **PDF status.** A PDF can be downloaded at any status and does not show the status, the reviewer or the approver; the template's "DRAFT" notice is part of the draft text. Each download creates a new PDF file, and nothing records which file was produced at which status.
 - **Errors from the speech-to-text provider are not distinguished.** A rejected key, a rate limit, a network failure or a provider timeout all reach the browser as the same HTTP 500 "Audio processing failed due to an internal error." The server log records only the error type and code location, not the provider's response, so the log does not say which of these happened either.

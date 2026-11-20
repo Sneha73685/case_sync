@@ -22,7 +22,7 @@ Supports:
 """
 
 from typing import Dict, Any, Optional
-from datetime import datetime
+from core.timeutils import format_utc_display, utc_now
 import re
 
 import logging
@@ -274,7 +274,7 @@ Date: ______________________
         template = self.hindi_template if language == 'hi' else self.english_template
 
         additional_info = additional_info or {}
-        now = datetime.now()
+        now = utc_now()
 
         # Values extracted from the complaint. They are source-grounded, but
         # their role (who is the complainant, which place is the place of
@@ -324,7 +324,7 @@ Date: ______________________
             'witness_details': undetermined,
             'registering_officer': unavailable,
             'officer_rank': unavailable,
-            'generation_timestamp': now.strftime('%Y-%m-%d %H:%M:%S')
+            'generation_timestamp': format_utc_display(now)
         }
 
         # Fill template

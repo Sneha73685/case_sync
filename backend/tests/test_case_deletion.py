@@ -610,16 +610,12 @@ def assert_isolation_active():
 
 @pytest.fixture()
 def frozen_clock(monkeypatch):
-    """Every PDF generated in the test gets the same timestamp."""
+    """Every PDF generated in the test gets the same (UTC) timestamp."""
     import datetime as datetime_module
     pdf_module = sys.modules["services.pdf_service"]   # the module, not the service instance
 
-    class FrozenDatetime(datetime_module.datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls(2026, 1, 1, 12, 0, 0)
-
-    monkeypatch.setattr(pdf_module, "datetime", FrozenDatetime)
+    # The PDF service takes the time only from its UTC clock (naive UTC).
+    monkeypatch.setattr(pdf_module, "utc_now", lambda: datetime_module.datetime(2026, 1, 1, 12, 0, 0))
 
 
 def test_generations_with_the_same_timestamp_get_different_filenames(frozen_clock):

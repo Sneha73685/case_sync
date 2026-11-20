@@ -19,6 +19,7 @@ import {
   uploadAudioToCase,
 } from "../api/api";
 import { renderRoute } from "../test/renderRoute";
+import { localDisplay } from "../test/timezone";
 
 vi.mock("../api/api", () => ({
   getCaseDetail: vi.fn(),
@@ -37,7 +38,7 @@ vi.mock("../api/api", () => ({
 }));
 
 const CASE_ID = "11111111-2222-3333-4444-555555555555";
-const STAMP = "2026-11-17T10:00:00";
+const STAMP = "2026-11-17T10:00:00Z"; // API contract: ISO 8601 UTC with "Z"
 
 const registeredCase = (overrides = {}) => ({
   id: CASE_ID,
@@ -198,6 +199,30 @@ describe("Attach Recording panel", () => {
     expect(await screen.findByText("Recorded statement")).toBeTruthy();
     expect(useStore.getState().error).toBeNull();
     expect(useStore.getState().successMessage).toMatch(/was stored and transcribed/);
+  });
+});
+
+describe("timestamps on the case page", () => {
+  it("shows created, registered and extraction times in the viewer's timezone", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(detail(
+      registeredCase({ created_at: "2026-11-17T09:10:00Z", registered_at: "2026-11-17T09:12:00Z" }),
+      {
+        transcript,
+        entities: {
+          ...entities,
+          source_transcript_id: "t1", source_version_number: 1, is_stale: false,
+          extracted_at: "2026-11-17T20:15:00", // legacy value without an offset: UTC
+        },
+      },
+    ));
+    openReview();
+    expect(await screen.findByText(`Created: ${localDisplay(2026, 11, 17, 9, 10)}`)).toBeTruthy();
+    expect(screen.getByText(`Registered: ${localDisplay(2026, 11, 17, 9, 12)}`)).toBeTruthy();
+    expect(screen.getByTestId("entity-provenance").textContent)
+      .toContain(`on ${localDisplay(2026, 11, 17, 20, 15)} — the current version`);
+    // Officer-entered incident date and time are shown as entered, never converted
+    expect(screen.getByText("2026-03-25")).toBeTruthy();
+    expect(screen.getByText("21:30")).toBeTruthy();
   });
 });
 
@@ -1223,7 +1248,7 @@ describe("draft reminder after editing the extracted information", () => {
 
   it("is shown prominently beside the status actions after a save, until the draft is regenerated", async () => {
     vi.mocked(getCaseDetail).mockResolvedValue(withDraft());
-    vi.mocked(updateEntities).mockResolvedValue(currentWithProvenance({ locations: ["Lakeview Gate"], updated_at: "2026-11-18T10:00:00" }));
+    vi.mocked(updateEntities).mockResolvedValue(currentWithProvenance({ locations: ["Lakeview Gate"], updated_at: "2026-11-18T10:00:00Z" }));
     vi.mocked(regenerateFIR).mockResolvedValue({});
     const { user } = openReview();
 

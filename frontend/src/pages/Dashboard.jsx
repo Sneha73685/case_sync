@@ -12,6 +12,7 @@ import {
   getCaseDetail,
   deleteCase,
 } from "../api/api";
+import { displayTimestamp } from "../utils/timestamps";
 
 // Status badge component
 function StatusBadge({ status }) {
@@ -196,25 +197,8 @@ function Dashboard() {
     }
   };
 
-  // Format date
-  const formatDate = (dateStr) => {
-    if (!dateStr) return "Not available";
-
-    try {
-      const date = new Date(dateStr);
-      if (isNaN(date.getTime())) return "Invalid date";
-
-      return date.toLocaleDateString("en-IN", {
-        day: "2-digit",
-        month: "short",
-        year: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-      });
-    } catch (error) {
-      return "Invalid date";
-    }
-  };
+  // Server timestamps (UTC) shown in the viewer's timezone
+  const formatDate = displayTimestamp;
 
   if (initialLoading) {
     return (

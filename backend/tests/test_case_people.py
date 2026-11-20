@@ -657,8 +657,12 @@ def test_confirmation_is_against_the_current_version_with_server_time(client, db
     assert body["confirmed_by_identity_assurance"] == "UNAUTHENTICATED"
     assert body["is_confirmation_current"] is True
     assert body["roles"] == []  # confirmation assigns no role
-    confirmed_at = datetime.fromisoformat(body["confirmed_at"])
-    assert start - timedelta(seconds=1) <= confirmed_at <= end + timedelta(seconds=1)
+    # API contract: an instant is ISO 8601 UTC with a "Z" suffix
+    assert body["confirmed_at"].endswith("Z")
+    confirmed_at = datetime.fromisoformat(body["confirmed_at"].replace("Z", "+00:00"))
+    assert confirmed_at.utcoffset() == timedelta(0)
+    start_utc, end_utc = start.replace(tzinfo=timezone.utc), end.replace(tzinfo=timezone.utc)
+    assert start_utc - timedelta(seconds=1) <= confirmed_at <= end_utc + timedelta(seconds=1)
 
 
 def test_confirmation_without_a_label_records_none(client, imported):

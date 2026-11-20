@@ -19,7 +19,7 @@ vi.mock("./api/api", () => ({
 }));
 
 const LEGACY_ID = "cccccccc-0000-0000-0000-000000000003";
-const STAMP = "2026-11-17T10:00:00";
+const STAMP = "2026-11-17T10:00:00Z"; // API contract: ISO 8601 UTC with "Z"
 // An audio-first case: no registration, a transcript, nothing extracted yet
 const legacyCase = {
   id: LEGACY_ID, language: "en", status: "DRAFT", created_at: STAMP, updated_at: STAMP,

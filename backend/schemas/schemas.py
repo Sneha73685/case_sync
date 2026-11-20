@@ -4,11 +4,28 @@ Request and response schemas for API validation and serialization.
 """
 
 import re
-from pydantic import BaseModel, Field, ConfigDict, field_validator
-from typing import List, Optional, Any
+from pydantic import BaseModel, Field, ConfigDict, PlainSerializer, WithJsonSchema, field_validator
+from typing import Annotated, List, Optional, Any
 from datetime import date, datetime, time
 from uuid import UUID
 from enum import Enum
+
+from core.timeutils import isoformat_utc
+
+
+# An instant in an API response. Stored values are naive UTC; in JSON every
+# instant is ISO 8601 UTC with a "Z" suffix (e.g. "2026-11-20T04:30:00Z"),
+# so a client never has to guess the zone. A naive value is read as UTC and
+# an aware one is converted to UTC (core/timeutils.py). Officer-entered
+# incident dates and times are `date`/`time`, not instants, and do not use it.
+# The serializer's return type (str) would otherwise drop the date-time format
+# from the response JSON Schema (and so from /docs); WithJsonSchema restores
+# it for the serialization schema only. The validation schema is unchanged.
+UtcDatetime = Annotated[
+    datetime,
+    PlainSerializer(isoformat_utc, return_type=str, when_used="json"),
+    WithJsonSchema({"type": "string", "format": "date-time"}, mode="serialization"),
+]
 
 
 # ============== Enums ==============
@@ -48,8 +65,8 @@ class CaseResponse(CaseBase):
 
     id: UUID
     status: CaseStatusEnum
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     official_fir_number: Optional[str] = None
     police_station: Optional[str] = None
@@ -62,7 +79,7 @@ class CaseResponse(CaseBase):
     incident_location: Optional[str] = None
     incident_description: Optional[str] = None
     registering_officer_label: Optional[str] = None
-    registered_at: Optional[datetime] = None
+    registered_at: Optional[UtcDatetime] = None
 
 
 class CaseListItem(CaseResponse):
@@ -249,7 +266,7 @@ class TranscriptResponse(TranscriptBase):
     case_id: UUID
     audio_filename: Optional[str] = None
     duration_seconds: Optional[str] = None
-    created_at: datetime
+    created_at: UtcDatetime
 
     version_number: Optional[int] = Field(None, description="1, 2, 3 ... within the case")
     origin: Optional[str] = Field(
@@ -310,14 +327,14 @@ class EntityResponse(EntityBase):
     id: UUID
     case_id: UUID
     raw_entities: Optional[Any] = None
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     source_transcript_id: Optional[UUID] = Field(
         None, description="Transcript version the stored extraction read; null = unknown")
     source_version_number: Optional[int] = Field(
         None, description="Version number of source_transcript_id; null = unknown")
-    extracted_at: Optional[datetime] = Field(
+    extracted_at: Optional[UtcDatetime] = Field(
         None, description="UTC time the extraction finished; null = unknown")
     is_stale: bool = Field(
         True, description="False only when the extraction was made from the current "
@@ -365,8 +382,8 @@ class FIRDraftResponse(FIRDraftBase):
         None, description="Reason given with the most recent rejection (null when it gave "
                           "none); kept as history after the draft is edited, reviewed again "
                           "or approved. Never taken from officer_notes")
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     source_transcript_id: Optional[UUID] = Field(
         None, description="Transcript version the draft was generated from; null = unknown")
@@ -456,7 +473,7 @@ class ReviewResponse(BaseModel):
     case_id: UUID
     previous_status: CaseStatusEnum
     new_status: CaseStatusEnum
-    updated_at: datetime
+    updated_at: UtcDatetime
     message: str
 
 
@@ -629,13 +646,13 @@ class PersonResponse(BaseModel):
     extracted_from_transcript_id: Optional[UUID] = None
     roles: List[PersonRoleEnum] = Field(default_factory=list)
     confirmed_against_transcript_id: Optional[UUID] = None
-    confirmed_at: Optional[datetime] = None
+    confirmed_at: Optional[UtcDatetime] = None
     confirmed_by_label: Optional[str] = None
     confirmed_by_identity_assurance: Optional[str] = None
     is_confirmation_current: bool = False
     is_stale: bool
-    created_at: datetime
-    updated_at: datetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
 
 class PeopleListResponse(BaseModel):

@@ -4,7 +4,7 @@ Handles entity extraction from transcripts using multilingual BERT.
 """
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime
 from uuid import UUID
 from fastapi import APIRouter, HTTPException, Depends
 from sqlalchemy.exc import IntegrityError
@@ -20,6 +20,7 @@ from services.entity_provenance import entity_response
 from services.transcript_versions import get_current_transcript
 from services.case_status import ensure_not_approved
 from core.errors import internal_error
+from core.timeutils import utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +113,7 @@ async def extract_entities(
 
     # When the extraction finished and its result was prepared (server
     # clock, UTC, stored naive like every other timestamp column)
-    extracted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    extracted_at = utc_now()
 
     entity = _store_extraction(db, case_uuid, source_id, extracted, extracted_at)
 

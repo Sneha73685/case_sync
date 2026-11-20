@@ -19,7 +19,7 @@ version, are checked again inside that transaction before the commit.
 """
 
 import logging
-from datetime import datetime, timezone
+from core.timeutils import utc_now
 from typing import Callable, Optional
 from uuid import UUID
 
@@ -384,7 +384,7 @@ async def confirm_person(case_id: str, person_id: str,
         raise HTTPException(status_code=404, detail="Transcript not found for this case")
 
     person.confirmed_against_transcript_id = current_id
-    person.confirmed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    person.confirmed_at = utc_now()
     person.confirmed_by_label = request.confirmed_by_label if request else None
     person_uuid = person.id
     _commit_checked(db, case_uuid, "Confirming a person", expected_transcript_id=current_id)

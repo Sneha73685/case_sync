@@ -274,7 +274,7 @@ const PERSON_RESPONSE = {
   extracted_from_transcript_id: null, roles: ["WITNESS"],
   confirmed_against_transcript_id: null, confirmed_at: null, confirmed_by_label: null,
   confirmed_by_identity_assurance: null, is_confirmation_current: false, is_stale: false,
-  created_at: "2026-11-18T10:00:00", updated_at: "2026-11-18T10:00:00",
+  created_at: "2026-11-18T10:00:00Z", updated_at: "2026-11-18T10:00:00Z",
 };
 
 describe("transcript requests", () => {

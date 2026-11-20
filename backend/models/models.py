@@ -16,7 +16,7 @@ Tables:
 """
 
 import uuid
-from datetime import datetime
+from core.timeutils import utc_now
 from sqlalchemy import (
     CheckConstraint, Column, DDL, Date, DateTime, Enum, ForeignKey,
     ForeignKeyConstraint, Index, Integer, JSON, String, Text, Time,
@@ -80,13 +80,13 @@ class Case(Base):
     )
     created_at = Column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False
     )
     updated_at = Column(
         DateTime,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=utc_now,
+        onupdate=utc_now,
         nullable=False
     )
 
@@ -305,7 +305,7 @@ class Transcript(Base):
     )
     created_at = Column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False
     )
 
@@ -453,13 +453,13 @@ class Entity(Base):
     )
     created_at = Column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False
     )
     updated_at = Column(
         DateTime,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=utc_now,
+        onupdate=utc_now,
         nullable=False
     )
     
@@ -554,13 +554,13 @@ class FIRDraft(Base):
     )
     created_at = Column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False
     )
     updated_at = Column(
         DateTime,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=utc_now,
+        onupdate=utc_now,
         nullable=False
     )
     
@@ -743,13 +743,13 @@ class CasePerson(Base):
     )
     created_at = Column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False
     )
     updated_at = Column(
         DateTime,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=utc_now,
+        onupdate=utc_now,
         nullable=False
     )
 
@@ -846,7 +846,7 @@ class CasePersonRole(Base):
     )
     created_at = Column(
         DateTime,
-        default=datetime.utcnow,
+        default=utc_now,
         nullable=False
     )
 

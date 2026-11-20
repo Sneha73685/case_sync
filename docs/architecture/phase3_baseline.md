@@ -6,13 +6,13 @@
 | Baseline commit | `26df47c` (merge of PR #1, `release/v1` into `main`; its tree is identical to `release/v1` at `2f837e0`) |
 | Branch | `phase-3`, created from `origin/main` at `26df47c` |
 | Schema head | `0007_rejection_reason` |
-| Status | Baseline for Phase 3. Describes the code as merged; no Phase 3 change is included |
+| Status | Baseline for Phase 3. Describes the code as merged at `26df47c`. Phase 3 fixes made since are recorded in section 8 (D1) |
 
 ## 1. Purpose and scope
 
 This document fixes the starting point for Phase 3: what CaseSync does after the Phase 1 and Phase 2 work was merged, which defects are resolved, which are open, and the agreed Phase 3 defect sequence (D1–D8). It separates that sequence from broader architectural work that is **not** part of Phase 3.
 
-Everything here was established by reading the source code at the baseline commit. No test suite was run to produce it, and nothing in it is a test result. Statements that could not be established by reading are marked **UNVERIFIED**.
+Everything here was established by reading the source code at the baseline commit. No test suite was run to produce the baseline, and nothing in it is a test result, except the record of a Phase 3 fix in section 8, which states the test runs that validated it. Statements that could not be established by reading are marked **UNVERIFIED**.
 
 It supersedes, as a description of the current code, the 2026-11-14 snapshot in [`implementation_gap_audit.md`](implementation_gap_audit.md), which is kept as a historical record. User-facing behaviour is documented in the [README](../../README.md); the migration history in [`backend/migrations/README.md`](../../backend/migrations/README.md).
 
@@ -133,6 +133,17 @@ Grouping follows the commit history: Phase 1 ends with `28a3a86` ("complete phas
 |---|---|---|
 | **D2** | **Rejection reason preservation**: the reason given with a rejection was kept only in `officer_notes` and was lost when a later status change (e.g. approval) supplied notes | **RESOLVED.** Migration `0007_rejection_reason` adds `fir_drafts.rejection_reason`, written only by a rejection; the case page shows it. Implemented, tested and merged in PR #1 (`c28234f`, `ad44719`, `9fb4c3e`, `2f837e0`). Not a Phase 3 task |
 | — | Rejecting officer recorded as the reviewer | Resolved by `0006_rejection_attribution` (`rejected_by`) |
+| **D1** | **Timestamp correctness** (Phase 3): times shown 5 h 30 min early in India, because naive UTC from the API was read by the browser as local time; server-written times used the server's local clock without a label | **RESOLVED** on `phase-3` (2026-11-20). See *D1 resolution* below |
+
+**D1 resolution.** One timestamp convention, with no database migration and no column type change:
+
+- **Storage** stays naive UTC. `backend/core/timeutils.py` provides `utc_now()` (replacing the deprecated `datetime.utcnow()` with an identical value), used by the model defaults and the registration, extraction and confirmation routes, and `to_naive_utc()` for normalising an aware value to naive UTC (not currently needed by any writer; every writer uses `utc_now()`).
+- **API:** every response instant is typed `schemas.UtcDatetime` and serialised as ISO 8601 UTC with `Z` (`2026-11-20T04:30:00Z`). A naive value is read as UTC, an aware value is converted to UTC; the instant is preserved. All 13 response `datetime` fields use it; `incident_date`/`incident_time` (`date`/`time`) do not.
+- **Server-written text:** the draft generation line (English and Hindi templates), the PDF footer and the officer-note stamps of `PUT /api/review/edit` are UTC and end in `UTC`; PDF file names use a UTC stamp (`YYYYMMDD_HHMMSS`, same pattern as before). None depends on the server's timezone.
+- **Frontend:** `frontend/src/utils/timestamps.js` parses `Z`, offset and legacy offset-less values (as UTC) and shows them in the viewer's browser timezone. It is used by the Dashboard (created/updated), the case page (Created), `RegistrationCard` (Registered), `TranscriptPanel` (Saved), `EntitiesPanel` (extraction time) and `PeoplePanel` (confirmation time, which no longer has a separate UTC-only display).
+- **Not rewritten:** existing draft texts, officer notes and PDFs keep their original, unlabelled server-local times. Existing stored timestamps were always naive UTC (every writer since the initial commit used UTC), so they are read correctly without change.
+- **Regression tests:** `backend/tests/test_timestamps.py` (40 tests: helpers; a check that every schema `datetime` field serialises as UTC; naive and aware serialisation; registration, case list and detail, transcript and versions, entities, FIR draft, review status and people endpoints; legacy rows; draft generation line, PDF footer, PDF file name and officer-note stamp with a fixed clock, each under process timezones UTC, Asia/Kolkata and America/New_York). Updated: `test_case_people.py` and `test_entity_provenance.py` (compare aware UTC instants and require `Z`), `test_case_deletion.py` (its frozen PDF clock now patches `utc_now`). Frontend: `src/utils/timestamps.test.js` and component assertions in the Dashboard, Review, TranscriptPanel, EntitiesPanel and PeoplePanel tests; fixtures follow the `Z` contract, with some legacy values kept on purpose. `npm run test:timezones` runs the suite with `TZ` set at process start to UTC, Asia/Kolkata and America/New_York.
+- **Validation (2026-11-20, isolated test databases only):** backend 1029 passed, 0 failed, 0 skipped (989 before); frontend 550 passed, 0 failed under each of UTC, Asia/Kolkata, America/New_York and with no `TZ` set (512 before); production build succeeded. Mutation checks confirmed the tests detect the defect: reading offset-less values as local time fails 10 frontend tests, showing UTC instead of the viewer's zone fails 16, and dropping the `Z` from the API fails 14 backend tests.
 
 Status of the risks listed in the 2026-11-14 gap audit, established by reading the code (not by running it):
 
@@ -150,18 +161,19 @@ Status of the risks listed in the 2026-11-14 gap audit, established by reading t
 | R-16 ASR metadata discarded | Partly addressed (allowlisted metadata stored); language still reduced to hi/en |
 | R-18 Misleading "Whisper"/"BERT" naming | Partly addressed (upload page and `/docs` description corrected); `whisper_service.py` file name, the `main.py` module docstring and the UI tagline remain |
 | R-23 README inaccuracies | Addressed by the documentation synchronisation on `phase-3` |
-| R-10, R-21 | Open, carried into D8/D3 and D1 |
+| R-21 Mixed clocks | Resolved by D1 (section 8) |
+| R-10 | Open, carried into D8/D3 |
 | R-02, R-03, R-05, R-07, R-08, R-09, R-11, R-17, R-19 | Open; see sections 9 and 12 |
 
 ## 9. Outstanding defects: the Phase 3 sequence
 
-Phase 3 addresses these defects. D2 is resolved (section 8) and is listed here only to keep the numbering.
+Phase 3 addresses these defects. D2 is resolved (section 8) and is listed here only to keep the numbering. D1 has been resolved during Phase 3 (section 8); its original finding is kept below.
 
 These IDs (D1–D8) are the Phase 3 defect sequence only. They are unrelated to the source-discrepancy IDs `D1`, `D2`, … in [`iif_i_field_specification.md`](iif_i_field_specification.md), to the deferred-item IDs `D-1`, `D-2`, … in [`implementation_gap_audit.md`](implementation_gap_audit.md), and to the owner-decision IDs `D-1` to `D-8` in [`m1_transcript_versioning_plan.md`](m1_transcript_versioning_plan.md).
 
 | ID | Defect | Current behaviour (verified in code unless marked) |
 |---|---|---|
-| **D1** | **Timestamp correctness** | Model timestamps are naive UTC (`datetime.utcnow`), serialised without a timezone marker; the frontend parses them with `new Date(...)`, which treats them as local time, so times are shown with the wrong offset outside UTC. Other timestamps use the server's local clock: the draft's generation timestamp (`fir_service.py`), the PDF footer and file-name timestamp (`pdf_service.py`), and the note timestamps appended by `PUT /api/review/edit` (`review.py`). The two clocks are mixed |
+| D1 | Timestamp correctness | **RESOLVED** (section 8). Finding at the baseline, kept for the record: Model timestamps are naive UTC (`datetime.utcnow`), serialised without a timezone marker; the frontend parses them with `new Date(...)`, which treats them as local time, so times are shown with the wrong offset outside UTC. Other timestamps use the server's local clock: the draft's generation timestamp (`fir_service.py`), the PDF footer and file-name timestamp (`pdf_service.py`), and the note timestamps appended by `PUT /api/review/edit` (`review.py`). The two clocks are mixed |
 | D2 | Rejection reason preservation | **RESOLVED** (section 8) |
 | **D3** | **Approved PDF status and approval attribution** | `pdf_service.generate_pdf` receives the draft text, the case ID, the language and an optional `complainant_name` argument that is currently unused. No status, reviewer, approver or other officer information is passed to the PDF generator. A PDF of an approved case shows no status, reviewer or approver, and still carries the template's notice "DRAFT - SYSTEM-GENERATED FROM AUDIO TRANSCRIPT. REQUIRES OFFICER VERIFICATION." (Hindi equivalent), because that notice is part of the draft text |
 | **D4** | **Hindi PDF text extraction and rendering correctness** | Tests check that fonts are embedded, that shaping is bound, and that specific glyph orderings and conjuncts are produced. No test extracts text from a generated Hindi PDF. Whether copied or extracted Hindi text is correct, and whether rendering is correct for real statements, is **UNVERIFIED** (README: checked by eye on synthetic FIRs only) |
@@ -172,13 +184,13 @@ These IDs (D1–D8) are the Phase 3 defect sequence only. They are unrelated to 
 
 ## 10. Phase 3 objectives and execution order
 
-**Objective:** resolve D1 and D3–D8 without widening Phase 3 into the deferred work of section 12.
+**Objective:** resolve D1 and D3–D8 without widening Phase 3 into the deferred work of section 12. D1 is resolved (section 8); D3–D8 remain.
 
 **Order:** the agreed sequence is D1, D3, D4, D5, D6, D7, D8. Observed dependencies that may be relevant when planning (they are observations, not a change to the agreed order; any reordering is an owner decision):
 
 - D3 and D8 both change what a PDF is and when it is produced; decisions in D3 (status/attribution on the PDF) affect D8 (which files are kept).
 - D4 and D5 both concern PDF fonts and shaping; the dependency and fallback policy (D5) determines what D4 can verify.
-- D1 affects timestamps shown in the PDF footer and draft (D3, D8).
+- D1 (resolved) made the PDF footer, draft generation line and PDF file names UTC and labelled; D3 and D8 should keep that convention (`core/timeutils.py`).
 - D6 and D7 both concern the transcription request: timeout values and the error categories reported to the officer.
 
 Each defect should be handled as its own reviewable change, with the README and this document updated in the same change when behaviour changes.
@@ -215,4 +227,4 @@ Also open and not part of Phase 3: transcript-derived statement used as the draf
 - Audio is sent to Deepgram (an external provider), with the model-improvement opt-out set.
 - Entity extraction is English-model plus regex; Hindi relies on patterns only.
 - Not a legally validated FIR format.
-- **Caveats of this document:** it was produced by reading code at `26df47c`; no tests were run for it, and test counts are deliberately not stated. Docker images were not built, the Windows scripts were not executed, and no PDF was rendered or inspected. The aiohttp default timeout referred to in D6 is a library default, not a value set in this repository. `docs/asr-evaluation/fir_scenario_design_audit.md`, cited by older architecture documents, is not tracked in the repository.
+- **Caveats of this document:** the baseline was produced by reading code at `26df47c`; no tests were run for it, and test counts are not stated for it (the D1 record in section 8 states the runs that validated that fix). Docker images were not built, the Windows scripts were not executed, and no PDF was rendered or inspected. The aiohttp default timeout referred to in D6 is a library default, not a value set in this repository. `docs/asr-evaluation/fir_scenario_design_audit.md`, cited by older architecture documents, is not tracked in the repository.

@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import EntitiesPanel, { EDITING_NOTE, fromLines } from "./EntitiesPanel";
 import { updateEntities } from "../api/api";
+import { localDisplay } from "../test/timezone";
 
 vi.mock("../api/api", () => ({ updateEntities: vi.fn() }));
 
@@ -31,10 +32,10 @@ const stored = (overrides = {}) => ({
   ],
   source_transcript_id: "t1",
   source_version_number: 1,
-  extracted_at: "2026-11-18T10:00:00",
+  extracted_at: "2026-11-18T10:00:00Z",
   is_stale: false,
-  created_at: "2026-11-18T10:00:00",
-  updated_at: "2026-11-18T10:00:01",
+  created_at: "2026-11-18T10:00:00Z",
+  updated_at: "2026-11-18T10:00:01Z",
   ...overrides,
 });
 
@@ -90,7 +91,8 @@ describe("record provenance", () => {
   it("names the source version and time, and says it is not officer verification", () => {
     renderPanel();
     const line = screen.getByTestId("entity-provenance").textContent;
-    expect(line).toMatch(/Automatically extracted from transcript version 1 on 2026-11-18T10:00:00 — the current version/);
+    // The extraction time is shown in the viewer's timezone, read as UTC
+    expect(line).toContain(`Automatically extracted from transcript version 1 on ${localDisplay(2026, 11, 18, 10, 0)} — the current version`);
     expect(line).toMatch(/Automatic extraction is not verification by an officer/);
   });
 
@@ -182,7 +184,7 @@ describe("editing", () => {
     const answer = stored({
       locations: ["12 Park Road, Delhi", "Lakeview Market"],
       person_names: ["Asha Verma", "Ravi Kumar", "Asha Verma"],
-      updated_at: "2026-11-18T11:00:00",
+      updated_at: "2026-11-18T11:00:00Z",
     });
     vi.mocked(updateEntities).mockResolvedValue(answer);
     const { user } = renderPanel();

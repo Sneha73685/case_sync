@@ -17,6 +17,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { getTranscriptVersions, updateTranscript } from "../api/api";
+import { displayTimestamp } from "../utils/timestamps";
 
 // Backend limits (backend/services/transcript_versions.py)
 export const AUTHOR_LABEL_MAX_LENGTH = 255;
@@ -123,7 +124,7 @@ function TranscriptPanel({
   blockedReason = null,
   onRefresh,
   onEditingChange = () => {},
-  formatDate = (value) => value || "Not available",
+  formatDate = displayTimestamp,
 }) {
   const textClass = language === "hi" ? "font-hindi" : "";
 

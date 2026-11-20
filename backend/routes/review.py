@@ -4,7 +4,7 @@ Handles FIR review workflow: Edit, Review, Approve.
 """
 
 from uuid import UUID
-from datetime import datetime
+from core.timeutils import format_utc_display, utc_now
 from typing import List, Optional
 from fastapi import APIRouter, HTTPException, Depends, Query
 from sqlalchemy.orm import Session
@@ -217,7 +217,7 @@ async def edit_fir_content(
 
     if officer_notes:
         existing_notes = fir_draft.officer_notes or ""
-        timestamp = datetime.now().strftime('%Y-%m-%d %H:%M')
+        timestamp = format_utc_display(utc_now(), seconds=False)
         fir_draft.officer_notes = f"{existing_notes}\n[{timestamp}] {officer_notes}".strip()
 
     db.commit()
@@ -303,7 +303,7 @@ async def register_case(
 
     fields = registration.model_dump()
     fields["language"] = LanguageEnum(registration.language.value)
-    now = datetime.utcnow()
+    now = utc_now()
     case = Case(
         **fields,
         status=CaseStatusEnum.DRAFT,
