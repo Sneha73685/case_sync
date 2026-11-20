@@ -1,5 +1,12 @@
 # M1.2.1 — Application Compatibility Check (read-only)
 
+> **Historical report, superseded.** Note added 2026-11-20. This records a
+> check made on 2026-11-15 against revision `0002_transcript_versions`. Its
+> findings are kept as written. Since then startup no longer calls
+> `init_db()`/`create_all()` (it verifies the schema revision instead) and the
+> schema is at `0007_rejection_reason`. Current state:
+> [`phase3_baseline.md`](phase3_baseline.md).
+
 | | |
 |---|---|
 | Date | 2026-11-15 |

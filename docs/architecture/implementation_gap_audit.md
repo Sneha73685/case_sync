@@ -1,5 +1,17 @@
 # CaseSync Implementation Gap Audit
 
+> **Status note (2026-11-20): historical snapshot.** This audit describes the
+> repository as of 2026-11-14. It predates most of the Phase 1 and all of
+> the Phase 2 work, which was later merged (PR #1, merge commit `26df47c`). It is kept unchanged
+> as the record of that baseline. Several risks it lists have since been
+> resolved and others remain open; the current status of each, the agreed
+> Phase 3 defect sequence (D1–D8) and the deferred architectural work are in
+> [`phase3_baseline.md`](phase3_baseline.md). Where the two differ about the
+> current code, `phase3_baseline.md` applies.
+>
+> This audit cites `docs/asr-evaluation/fir_scenario_design_audit.md` as a
+> supporting reference. That file is not tracked in the repository.
+
 Audit date: 2026-11-14
 Branch examined: `release/v1` (working tree as found; no Git command was run)
 Architecture reference: `docs/architecture/iif_i_field_specification.md`,

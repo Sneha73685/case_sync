@@ -1,5 +1,11 @@
 # M1.3 — Versioned Transcript APIs: Implementation Report
 
+> **Historical report.** Note added 2026-11-20. This records the M1.3
+> implementation of 2026-11-15; its file list and test results (including the
+> suite size) describe that point in time and are kept as written. The code
+> and the test suite have grown since. Current state:
+> [`phase3_baseline.md`](phase3_baseline.md).
+
 | | |
 |---|---|
 | Date | 2026-11-15 |

@@ -1,5 +1,11 @@
 # M1.2.1 — Existing Database Adoption, Checkpoint B (Execution)
 
+> **Historical report.** Note added 2026-11-20. This records the adoption
+> carried out on 2026-11-15 and is kept as written. The local database has
+> since been upgraded further, to `0007_rejection_reason`; that history is in
+> [`backend/migrations/README.md`](../../backend/migrations/README.md). Current
+> state: [`phase3_baseline.md`](phase3_baseline.md).
+
 | | |
 |---|---|
 | Date | 2026-11-15 |

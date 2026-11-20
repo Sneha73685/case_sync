@@ -41,16 +41,15 @@ anywhere else would act on a different (new, empty) database.
   on a copy. On 2026-11-19 it was upgraded from `0005_case_people` to
   `0006_rejection_attribution` with `adopt_database.py upgrade`, after a
   fresh backup made with SQLite's backup API and verified (integrity,
-  foreign keys, revision, schema and row counts identical to the source):
-  `/Users/sneha/CaseSync-Backups/casesync-pre-0006-20261119-194931.db`.
+  foreign keys, revision, schema and row counts identical to the source),
+  stored outside the repository.
   The migration and its post-migration verification succeeded: integrity
   and foreign keys sound, the four triggers present, row counts and every
   existing row unchanged, and `rejected_by` NULL for every existing draft.
   On 2026-11-20 it was upgraded from `0006_rejection_attribution` to
   `0007_rejection_reason` with `adopt_database.py upgrade`, after a fresh
-  backup made through a read-only SQLite connection and independently
-  verified against the source:
-  `/Users/sneha/CaseSync-Backups/casesync-pre-0007-20261119-222351.db`,
+  backup made through a read-only SQLite connection, independently
+  verified against the source and stored outside the repository,
   and after the upgrade rehearsal and the downgrade-refusal check had passed
   on disposable copies. The migration and its post-migration verification
   succeeded: `integrity_check` ok, `foreign_key_check` with no violations,

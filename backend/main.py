@@ -69,20 +69,27 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title=settings.APP_NAME,
     description="""
-    ## CaseSync - AI-Powered FIR Generation System
+    ## CaseSync - FIR draft preparation (academic prototype)
 
-    A production-ready application for Indian law enforcement that automates
-    First Information Report (FIR) generation from audio recordings.
+    Prepares a First Information Report (FIR) *draft* from a recorded
+    complaint for an officer to check, edit, review and approve. It is an
+    undergraduate prototype: there is no authentication, the output is not a
+    legally validated FIR, and it must not be used with real complaint data.
 
     ### Features:
-    - **Multilingual Support**: Hindi and English audio processing
-    - **Speech-to-Text**: Whisper-based audio transcription
-    - **Entity Extraction**: BERT-based Named Entity Recognition
-    - **Template-Based FIR**: Deterministic FIR generation (no hallucination)
-    - **Officer Review**: Edit, review, and approve workflow
-    - **PDF Export**: Professional FIR document generation
+    - **Case registration**: register a case from a form, then attach its recording
+    - **Speech-to-text**: Deepgram API (model `nova-2`, external service), with
+      automatic Hindi/English detection
+    - **Transcript versions**: the original transcript is kept; corrections are new versions
+    - **Entity suggestions**: English model `dslim/bert-base-NER` plus regular-expression
+      patterns; Hindi text uses the patterns only. Results are suggestions for the officer
+    - **People of a case**: officer-assigned roles and confirmations (not used in the draft)
+    - **Template-based draft**: fixed English/Hindi template; missing or unconfirmed
+      values are shown as explicit markers, never filled in
+    - **Officer review**: DRAFT, REVIEWED, APPROVED, REJECTED; an approved case is final
+    - **PDF download** of the stored draft
 
-    ### Supported Languages:
+    ### Languages:
     - English (en)
     - Hindi (hi)
     """,
