@@ -607,7 +607,7 @@ def test_draft_response_keeps_its_existing_fields(client, drafted):
             "created_at", "updated_at"} <= set(body)
     assert set(body) - {"id", "case_id", "content", "status", "officer_notes", "reviewed_by",
                         "approved_by", "created_at", "updated_at"} == {"source_transcript_id", "is_stale",
-                                                                       "rejected_by"}
+                                                                       "rejected_by", "rejection_reason"}
 
 
 def test_draft_with_unknown_provenance_is_reported_stale(client, db, case):

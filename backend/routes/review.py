@@ -122,9 +122,16 @@ async def update_case_status(
     # rejected_by names whoever this rejection names, independently of the
     # reviewer, and is replaced on every rejection (None when it names
     # nobody), so an earlier rejection is never attributed to this one. It
-    # is kept afterwards as history.
+    # is kept afterwards as history, and so is rejection_reason.
     if new_status == CaseStatusEnum.REJECTED:
         fir_draft.rejected_by = status_update.officer_name or None
+        # The notes sent with a rejection are its reason. They are stored in
+        # their own field, which nothing but a rejection writes, so a later
+        # note (an approval note, say) cannot replace them. Replaced on every
+        # rejection; None when this rejection gave no reason, so an earlier
+        # reason is never shown as this one's.
+        notes = status_update.notes
+        fir_draft.rejection_reason = notes if notes and notes.strip() else None
 
     if status_update.officer_name:
         if new_status == CaseStatusEnum.REVIEWED:
