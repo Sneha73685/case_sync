@@ -14,6 +14,7 @@ local `alembic/` folder would shadow the installed Alembic package.
 | `versions/0004_case_registration.py` | Adds nullable registration columns to `cases`, so a case can be registered without audio (Phase 2.1). SQLite only |
 | `versions/0005_case_people.py` | Adds `case_people` and `case_person_roles`: extracted and officer-added people, officer-assigned roles and confirmation against a transcript version (Phase 2.3). SQLite only |
 | `versions/0006_rejection_attribution.py` | Adds nullable `fir_drafts.rejected_by`: the officer named in the most recent rejection, recorded separately from the reviewer. SQLite only |
+| `versions/0007_rejection_reason.py` | Adds nullable `fir_drafts.rejection_reason`: the reason given with the most recent rejection, stored separately from `officer_notes`. SQLite only |
 
 Run every command from `backend/`. The database URL and the `.env` file are
 both resolved relative to the working directory, so a command run from
@@ -22,15 +23,15 @@ anywhere else would act on a different (new, empty) database.
 ## Current status
 
 - Revisions `0001_baseline`, `0002_transcript_versions`,
-  `0003_transcript_provenance`, `0004_case_registration`, `0005_case_people`
-  and `0006_rejection_attribution` exist and are tested
+  `0003_transcript_provenance`, `0004_case_registration`, `0005_case_people`,
+  `0006_rejection_attribution` and `0007_rejection_reason` exist and are tested
   (`tests/test_migrations.py`, `tests/test_transcript_versions.py`,
   `tests/test_transcript_provenance.py`,
   `tests/test_case_registration_migration.py`,
   `tests/test_case_people_migration.py`,
-  `tests/test_rejection_attribution_migration.py`), on disposable databases
-  only.
-- **`backend/casesync.db` is at `0006_rejection_attribution` (head).** It was
+  `tests/test_rejection_attribution_migration.py`,
+  `tests/test_rejection_reason_migration.py`), on disposable databases only.
+- **`backend/casesync.db` is at `0007_rejection_reason` (head).** It was
   adopted (verified against the baseline, backed up and stamped at
   `0001_baseline`) and upgraded to `0002_transcript_versions` on 2026-11-15
   (`docs/architecture/m1_2_1_database_adoption_execution_report.md`), later
@@ -45,10 +46,22 @@ anywhere else would act on a different (new, empty) database.
   The migration and its post-migration verification succeeded: integrity
   and foreign keys sound, the four triggers present, row counts and every
   existing row unchanged, and `rejected_by` NULL for every existing draft.
+  On 2026-11-20 it was upgraded from `0006_rejection_attribution` to
+  `0007_rejection_reason` with `adopt_database.py upgrade`, after a fresh
+  backup made through a read-only SQLite connection and independently
+  verified against the source:
+  `/Users/sneha/CaseSync-Backups/casesync-pre-0007-20261119-222351.db`,
+  and after the upgrade rehearsal and the downgrade-refusal check had passed
+  on disposable copies. The migration and its post-migration verification
+  succeeded: `integrity_check` ok, `foreign_key_check` with no violations,
+  the four triggers present, application row counts and existing row data
+  (fingerprints) unchanged, and `rejection_reason` a nullable `TEXT` column,
+  NULL for all three existing drafts. No earlier rejection reason was
+  recovered or inferred.
   Each time its existing rows were preserved.
   No other installation (Docker volume, PostgreSQL) has been touched; each
   still needs its own adoption.
-- **The models describe the `0006` schema, and startup enforces it.** The
+- **The models describe the `0007` schema, and startup enforces it.** The
   application starts only on a database at the head revision (see "Startup
   schema check" below). A database at an earlier revision, or without
   `alembic_version`, is refused with a message naming what to do.
@@ -196,6 +209,21 @@ anywhere else would act on a different (new, empty) database.
   (SQLite 3.35 or later). It is refused, changing nothing, while any draft
   names a rejecting officer, and on an older SQLite. Otherwise restore from
   a backup.
+
+## Rejection reason (`0007_rejection_reason`)
+
+- `fir_drafts` gains one nullable column, `rejection_reason` (`TEXT`), added
+  with a plain `ALTER TABLE ... ADD COLUMN` (no table rebuild). It holds the
+  reason given with the most recent rejection. Before, the reason was kept
+  only in `officer_notes`, which a later status change with notes replaced.
+- Existing rows keep every value and get NULL: `officer_notes` is not
+  copied, because whether existing notes were a rejection reason cannot be
+  told.
+- Foreign keys, row counts and the four triggers are checked before and
+  after.
+- Downgrade to `0006` drops the column with `ALTER TABLE ... DROP COLUMN`
+  (SQLite 3.35 or later). It is refused, changing nothing, while any draft
+  holds a rejection reason, and on an older SQLite.
 
 ## Fresh installations
 
