@@ -1356,3 +1356,121 @@ describe("officer attribution on the FIR draft", () => {
     expect(screen.queryByText(/^Rejected by:/)).toBeNull();
   });
 });
+
+// ============== Rejection reason (rejection_reason) ==============
+
+describe("rejection reason on the FIR draft", () => {
+  const R1 = "Rejected: the place of the incident is incomplete.";
+  const R2 = "Rejected: the time of the incident was not checked.";
+
+  // A current draft in the given status, with the given draft fields
+  const withDraft = (status, fields = {}) =>
+    detail(registeredCase({ status }), {
+      transcript: versioned(1),
+      entities: currentEntities,
+      fir_draft: { ...currentDraft, status, rejected_by: null, rejection_reason: null, ...fields },
+    });
+
+  it("shows the reason of the current rejection", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      withDraft("REJECTED", { reviewed_by: "Officer A", rejected_by: "Officer B", rejection_reason: R1 }),
+    );
+    openReview();
+    expect(await screen.findByText(`Rejection reason: ${R1}`)).toBeTruthy();
+    expect(screen.getByText("Rejected by: Officer B")).toBeTruthy();
+    expect(screen.getByText("Reviewed by: Officer A")).toBeTruthy();
+    expect(screen.queryByText(/Previous rejection reason/)).toBeNull();
+  });
+
+  it("says not recorded when the current rejection gave no reason", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      withDraft("REJECTED", { reviewed_by: "Officer A", rejected_by: "Officer B" }),
+    );
+    openReview();
+    expect(await screen.findByText("Rejection reason: Not recorded")).toBeTruthy();
+    expect(screen.getByText("Rejected by: Officer B")).toBeTruthy();
+  });
+
+  it("shows an earlier rejection reason, as earlier, on a draft back in DRAFT", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      withDraft("DRAFT", { rejected_by: "Officer B", rejection_reason: R1 }),
+    );
+    openReview();
+    expect(await screen.findByText(`Previous rejection reason: ${R1}`)).toBeTruthy();
+    expect(screen.getByText("Previously rejected by: Officer B")).toBeTruthy();
+    expect(screen.queryByText(/^Rejection reason:/)).toBeNull();
+    expect(screen.queryByText(/^Rejected by:/)).toBeNull();
+  });
+
+  it("shows an earlier rejection reason on a draft reviewed again", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      withDraft("REVIEWED", { reviewed_by: "Officer C", rejected_by: "Officer B", rejection_reason: R1 }),
+    );
+    openReview();
+    expect(await screen.findByText(`Previous rejection reason: ${R1}`)).toBeTruthy();
+    expect(screen.getByText("Reviewed by: Officer C")).toBeTruthy();
+    expect(screen.getByText("Previously rejected by: Officer B")).toBeTruthy();
+    expect(screen.queryByText(/^Rejection reason:/)).toBeNull();
+  });
+
+  it("shows an earlier rejection reason on an approved draft, not the approval note", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      withDraft("APPROVED", {
+        reviewed_by: "Officer C", approved_by: "Officer D", rejected_by: "Officer B",
+        rejection_reason: R1, officer_notes: "Approved after the place was completed.",
+      }),
+    );
+    openReview();
+    expect(await screen.findByText(`Previous rejection reason: ${R1}`)).toBeTruthy();
+    expect(screen.getByText("Reviewed by: Officer C")).toBeTruthy();
+    expect(screen.getByText("Approved by: Officer D")).toBeTruthy();
+    expect(screen.getByText("Previously rejected by: Officer B")).toBeTruthy();
+    expect(screen.queryByText(/rejection reason: Approved after/i)).toBeNull();
+  });
+
+  it("never shows the general officer notes as a rejection reason", async () => {
+    // A rejection without a reason, whose draft has general notes
+    vi.mocked(getCaseDetail).mockResolvedValueOnce(
+      withDraft("REJECTED", { rejected_by: "Officer B", officer_notes: "General note, not a reason." }),
+    );
+    // A draft never rejected, with general notes
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      withDraft("APPROVED", {
+        reviewed_by: "Officer C", approved_by: "Officer D", officer_notes: "General note, not a reason.",
+      }),
+    );
+    const first = openReview();
+    expect(await screen.findByText("Rejection reason: Not recorded")).toBeTruthy();
+    expect(screen.queryByText(/reason: General note/)).toBeNull();
+    first.unmount();
+
+    openReview();
+    expect(await screen.findByText("Approved by: Officer D")).toBeTruthy();
+    expect(screen.queryByText(/rejection reason/i)).toBeNull();
+    expect(screen.queryByText(/rejected by/i)).toBeNull();
+  });
+
+  it("shows the latest reason after a second rejection, never the earlier one", async () => {
+    // Reviewed again after an earlier rejection (R1 by Officer B) ...
+    vi.mocked(getCaseDetail).mockResolvedValueOnce(
+      withDraft("REVIEWED", { reviewed_by: "Officer C", rejected_by: "Officer B", rejection_reason: R1 }),
+    );
+    // ... then rejected again, with R2, by Officer E
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      withDraft("REJECTED", { reviewed_by: "Officer C", rejected_by: "Officer E", rejection_reason: R2 }),
+    );
+    vi.mocked(updateCaseStatus).mockResolvedValue({});
+    const { user } = openReview();
+    expect(await screen.findByText(`Previous rejection reason: ${R1}`)).toBeTruthy();
+
+    await user.type(screen.getByPlaceholderText("Enter your name"), "Officer E");
+    await user.type(screen.getByPlaceholderText("Add any notes..."), R2);
+    await user.click(screen.getByRole("button", { name: "Reject FIR" }));
+
+    expect(await screen.findByText(`Rejection reason: ${R2}`)).toBeTruthy();
+    expect(screen.getByText("Rejected by: Officer E")).toBeTruthy();
+    expect(screen.queryByText(new RegExp(R1.replace(/[.]/g, "\\.")))).toBeNull();
+    expect(screen.queryByText(/Previous rejection reason/)).toBeNull();
+    expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REJECTED", "Officer E", R2);
+  });
+});
