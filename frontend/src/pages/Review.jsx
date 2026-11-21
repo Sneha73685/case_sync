@@ -20,6 +20,7 @@ import RegistrationCard from "../components/RegistrationCard";
 import TranscriptPanel from "../components/TranscriptPanel";
 import EntitiesPanel from "../components/EntitiesPanel";
 import PeoplePanel from "../components/PeoplePanel";
+import ExtractionWarnings from "../components/ExtractionWarnings";
 import {
   useUnsavedChangesGuard,
   UnsavedChangesDialog,
@@ -690,7 +691,11 @@ function Review() {
         </div>
 
         {/* Right Column - FIR Draft */}
-        <div className="lg:col-span-2">
+        <div className="lg:col-span-2 space-y-6">
+          {/* Review warnings from the extraction: shown apart from the FIR
+              fields, never applied to the draft. Absent when there are none. */}
+          <ExtractionWarnings entities={entities} />
+
           <div className="card">
             <div className="flex items-center justify-between mb-4">
               <h3 className="text-lg font-semibold text-gray-900">FIR Draft</h3>

@@ -1499,3 +1499,82 @@ describe("rejection reason on the FIR draft", () => {
     expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REJECTED", "Officer E", R2);
   });
 });
+
+// ============== Extraction review warnings ==============
+
+describe("Extraction review warnings on the review page", () => {
+  const WORDING = "पहले 5000 और फिर 3000 रुपए debit हुए, total 9000";
+  const warning = {
+    entity_group: "REVIEW_WARNING", word: WORDING, start: 0, end: WORDING.length, score: null,
+    source: "rule", warning: "amount_total_mismatch", status: "mismatch", transaction: "outflow",
+    components: [
+      { word: "5000", start: 5, end: 9, normalized: 5000, approximate: false },
+      { word: "3000", start: 18, end: 22, normalized: 3000, approximate: false },
+    ],
+    calculated_sum: 8000,
+    stated_total: { word: "9000", start: 44, end: 48, normalized: 9000, approximate: false },
+    discrepancy: 1000, approximate: false, currency: "INR", review: "officer_review_required",
+  };
+  const unverifiable = {
+    ...warning, warning: "amount_total_unverifiable", status: "unverifiable",
+    components: [{ word: "दो तीन हज़ार", start: 0, end: 11, normalized: null, approximate: false }, warning.components[1]],
+    calculated_sum: null, discrepancy: null,
+  };
+  const withWarnings = (raw, status = "DRAFT") =>
+    detail(registeredCase({ status }), {
+      transcript: versioned(1),
+      entities: { ...currentEntities, raw_entities: raw },
+      fir_draft: { ...draft(status), is_stale: false },
+    });
+
+  it("shows a mismatch apart from the FIR draft, leaving the draft text as it is", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withWarnings([warning]));
+    openReview();
+    const section = await screen.findByRole("region", { name: "Extraction review warnings" });
+    expect(within(section).getByText("Officer verification required")).toBeTruthy();
+    expect(within(section).getByText("Stated total does not match the amounts")).toBeTruthy();
+    expect(within(section).getByText("₹8,000")).toBeTruthy();
+    expect(within(section).getByText(/\+₹1,000/)).toBeTruthy();
+    // Not inside the FIR draft card, and the draft text is unchanged
+    const draftCard = screen.getByRole("heading", { name: "FIR Draft" }).closest(".card");
+    expect(draftCard.contains(section)).toBe(false);
+    expect(within(draftCard).getByText("FIR text")).toBeTruthy();
+    expect(within(draftCard).queryByText(/Stated total/)).toBeNull();
+  });
+
+  it("shows an unverifiable total", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withWarnings([unverifiable]));
+    openReview();
+    const section = await screen.findByRole("region", { name: "Extraction review warnings" });
+    expect(within(section).getByText("Stated total could not be checked")).toBeTruthy();
+    expect(within(section).getByText(/दो तीन हज़ार/)).toBeTruthy();
+    expect(within(section).getAllByText("not available").length).toBe(2);
+  });
+
+  it("shows no warning section when there are no warnings", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withWarnings([]));
+    openReview();
+    await screen.findByRole("heading", { name: "FIR Draft" });
+    await screen.findByRole("button", { name: "Mark as Reviewed" });
+    expect(screen.queryByText("Extraction review warnings")).toBeNull();
+    expect(screen.queryByText("Officer verification required")).toBeNull();
+  });
+
+  it("keeps the review and approval workflow unchanged", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withWarnings([warning], "REVIEWED"));
+    vi.mocked(updateCaseStatus).mockResolvedValue({});
+    const { user } = openReview();
+    await screen.findByRole("region", { name: "Extraction review warnings" });
+    for (const name of ["Return to Draft", "Reject FIR", "Approve FIR"]) {
+      expect(screen.getByRole("button", { name }).disabled).toBe(false);
+    }
+    await user.type(screen.getByPlaceholderText("Enter your name"), "Officer Synthetic");
+    await user.click(screen.getByRole("button", { name: "Approve FIR" }));
+    await waitFor(() =>
+      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "APPROVED", "Officer Synthetic", ""),
+    );
+    // Nothing else is sent: no entity, transcript or draft update
+    expect(updateEntities).not.toHaveBeenCalled();
+    expect(updateTranscript).not.toHaveBeenCalled();
+  });
+});
