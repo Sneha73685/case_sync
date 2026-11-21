@@ -20,6 +20,9 @@ from typing import Dict, Any, List, Optional
 from datetime import datetime
 
 from core.config import settings
+from services.complaint_values import (
+    check_amount_totals, find_amounts, find_temporal_spans, fold, location_role,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +59,57 @@ def _unique(items: List[str]) -> List[str]:
     return list(dict.fromkeys(items))
 
 
+# Capitalized words that follow a preposition but are not places
+_NOT_A_PLACE = (
+    r"(?:I|January|February|March|April|May|June|July|August|September|October|November|December"
+    r"|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
+)
+
+# Generic place words: never a location on their own, only with a name or number
+_GENERIC_PLACE_WORDS = {
+    "sector", "market", "road", "street", "colony", "nagar", "bank", "station", "block",
+    "phase", "house", "सेक्टर", "मार्केट", "मार्किट", "बाजार", "बाज़ार", "बैंक", "कॉलोनी",
+}
+
+# Hindi function words that cannot start or be part of a place name
+_HI_STOPWORDS = (
+    "के|की|का|में|से|पर|को|एक|उस|इस|वह|यह|वो|ये|और|मैं|मेरे|मेरी|मेरा|हम|पास|किसी|जब|तब|"
+    "फिर|तभी|था|थी|थे|है|हैं|हूं|हूँ|ने|भी|तो|कुछ|अपने|अपनी|अपना|उसके|उनके|वाले|वाली|लिए|बाद"
+)
+_HI_WORD = (
+    rf"(?<![\wऀ-ॿ])(?!(?:{_HI_STOPWORDS})(?![\wऀ-ॿ]))[ऀ-ॿ]+"
+)
+_HI_TOKEN = rf"(?:{_HI_WORD}|[A-Za-z]+|\d+)"
+_HI_PLACE_SUFFIX = "खंड|खण्ड|नगर|विहार|कॉलोनी|मार्ग|चौक|एन्क्लेव"
+_HI_MARKET = "मार्केट|मार्किट|बाजार|बाज़ार|market|Market"
+
+
+def _is_bare_generic(value: str) -> bool:
+    """True for a value made only of generic place words ("Sector", "Market Road")."""
+    words = value.split()
+    return bool(words) and all(fold(w) in _GENERIC_FOLDED for w in words)
+
+
+_GENERIC_FOLDED = {fold(w) for w in _GENERIC_PLACE_WORDS}
+
+
+def _drop_overlapping(spans: List[Dict[str, Any]], contained_only: bool) -> List[Dict[str, Any]]:
+    """
+    Keep the most informative of overlapping spans: the longest (earliest on
+    a tie). With contained_only, only spans lying inside a kept span are
+    dropped and partly overlapping spans are all kept.
+    """
+    kept: List[Dict[str, Any]] = []
+    for span in sorted(spans, key=lambda s: (-(s['end'] - s['start']), s['start'])):
+        def clashes(k):
+            if contained_only:
+                return k['start'] <= span['start'] and span['end'] <= k['end']
+            return span['start'] < k['end'] and k['start'] < span['end']
+        if not any(clashes(k) for k in kept):
+            kept.append(span)
+    return sorted(kept, key=lambda s: (s['start'], s['end']))
+
+
 class NERService:
     """
     Named Entity Recognition service.
@@ -68,6 +122,15 @@ class NERService:
       input text, its source ('model' or 'regex') and, for the model, its
       confidence score, so it can be traced back to the transcript.
     - Low-confidence model output is recorded but not promoted.
+    - Dates, times and amounts (Hindi number words, Latin or Devanagari
+      month names, digits) are read by services/complaint_values.py. Their
+      raw_entities entries add 'normalized' and 'review' (why a value was
+      not converted); amounts appear only in raw_entities. A stated total
+      that its established parts do not add up to is reported as a
+      'REVIEW_WARNING' entry (check_amount_totals); nothing is corrected.
+    - Overlapping place matches become one value (the longest); the others
+      are kept in raw_entities with 'superseded_by'. Each place span records
+      its 'role' (residence, incident or None) from the words around it.
 
     Known limitation (pre-existing, unchanged): person_names, locations and
     dates are de-duplicated by exact string. Two distinct people with the
@@ -154,9 +217,71 @@ class NERService:
         else:
             entities = self._extract_english_entities(text)
 
+        self._collect_temporal(entities, text)
+        self._collect_amounts(entities, text)
+        entities['dates'] = _unique(entities['dates'])
+
         entities['incident'] = self._extract_incident_summary(text, language)
 
         return entities
+
+    @staticmethod
+    def _collect_temporal(entities: Dict[str, Any], text: str) -> None:
+        """
+        Record every date, time and relative-date expression (Hindi, English
+        or mixed) as a span of the text with its normalized reading. The
+        span keeps the original wording; 'normalized' is None and 'review'
+        says why whenever the reading is not certain (relative date,
+        day/month order, missing year, morning/evening not stated, ...).
+        """
+        for span in find_temporal_spans(text):
+            entities['dates'].append(span['text'])
+            entities['raw_entities'].append({
+                'entity_group': 'DATE',
+                'word': span['text'],
+                'start': span['start'],
+                'end': span['end'],
+                'score': None,
+                'source': 'regex',
+                'kind': span['kind'],
+                'normalized': span['normalized'],
+                'review': span['review'],
+            })
+
+    @staticmethod
+    def _collect_amounts(entities: Dict[str, Any], text: str) -> None:
+        """
+        Record money amounts stated with a currency word or sign. They are
+        recorded in raw_entities only (for the officer and for evaluation):
+        the FIR draft does not derive property details from them.
+        """
+        for span in find_amounts(text):
+            entities['raw_entities'].append({
+                'entity_group': 'AMOUNT',
+                'word': span['text'],
+                'start': span['start'],
+                'end': span['end'],
+                'score': None,
+                'source': 'regex',
+                'normalized': span['normalized'],
+                'currency': span['currency'],
+                'approximate': span['approximate'],
+                'review': span['review'],
+            })
+
+        # A stated total that the amounts it is made of do not add up to
+        # (or that cannot be checked) is reported for the officer. The
+        # amounts and the transcript are left exactly as stated.
+        for check in check_amount_totals(text):
+            warning = {key: value for key, value in check.items() if key != 'text'}
+            entities['raw_entities'].append({
+                'entity_group': 'REVIEW_WARNING',
+                'word': check['text'],
+                'score': None,
+                'source': 'rule',
+                **warning,
+                'review': 'officer_review_required',
+            })
 
     def _collect(self, entities: Dict[str, Any], key: str, group: str,
                  patterns: List[str], text: str) -> None:
@@ -198,24 +323,21 @@ class NERService:
         ]
         self._collect(entities, 'person_names', 'PER', name_patterns, text)
 
-        # Locations: preposition (any case) + Capitalized place name
+        # Locations: preposition (any case) + Capitalized place name. A
+        # number after the name belongs to it ("in Sector 15"), and a
+        # capitalized month, weekday or "I" after a preposition is no place.
         location_patterns = [
-            r"\b(?i:near|at|in|from|towards?)\s+(?i:the\s+)?([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*(?:\s+(?:Market|Nagar|Colony|Sector|Road|Street|Bank|Station))?)",
-            r"(?i)Sector\s+\d+(?:,?\s+[A-Z][a-z]+)?",
+            rf"\b(?i:near|at|in|from|towards?)\s+(?i:the\s+)?(?!{_NOT_A_PLACE}\b)([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*(?:\s+(?:Market|Nagar|Colony|Sector|Road|Street|Bank|Station))?(?:\s+\d+[A-Z]?\b)?)",
+            # Only "sector" is case-insensitive: the optional place name after
+            # the number must really be capitalized ("Sector 15, Noida", not
+            # "Sector 15 and")
+            rf"(?i:Sector)\s+\d+[A-Z]?\b(?:,?\s+(?!{_NOT_A_PLACE}\b)[A-Z][a-z]+)?",
             r"(?i)\b(?:Gurugram|Delhi|Mumbai|Bangalore|Chennai|Kolkata|Hyderabad|Noida|Ghaziabad)\b",
             r"(?i)House\s+No\.?\s*\d+",
         ]
         self._collect(entities, 'locations', 'LOC', location_patterns, text)
 
-        # Dates and times
-        date_patterns = [
-            r"(?i)\b(\d{1,2}(?:st|nd|rd|th)?\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)(?:\s*,?\s*\d{4})?)\b",
-            r"(?i)\b((?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:st|nd|rd|th)?(?:\s*,?\s*\d{4})?)\b",
-            r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\b",
-            r"(?i)\b(\d{1,2}:\d{2}(?:\s*(?:AM|PM))?)",
-            r"(?i)\b(\d{1,2}\s*(?:AM|PM))\b",
-        ]
-        self._collect(entities, 'dates', 'DATE', date_patterns, text)
+        # Dates and times are read by _collect_temporal (both languages)
 
         # Deduplicate, keeping the order in which values were found
         entities['person_names'] = _unique(entities['person_names'])
@@ -241,24 +363,23 @@ class NERService:
         ]
         self._collect(entities, 'person_names', 'PER', name_patterns, text)
 
-        # Hindi location patterns
+        # Hindi location patterns. A generic word ("बाजार", "market", "Bank")
+        # is a place only together with its name ("अभय खंड market").
         location_patterns = [
-            r"(?:सेक्टर|Sector)\s*\d+",
+            r"(?:सेक्टर|(?i:sector))\s*\d+",
             r"(?:गांधी नगर|Gandhi Nagar)",
-            r"(?:गुरुग्राम|दिल्ली|मुंबई|नोएडा|गाजियाबाद)",
-            r"(?:मार्केट|मार्किट|बाजार)",
-            r"(?:बैंक शाखा|Bank)",
+            r"(?:गुरुग्राम|दिल्ली|मुंबई|नोएडा|गाजियाबाद|ग़ाज़ियाबाद)",
+            rf"{_HI_WORD}(?:\s+{_HI_WORD})?\s+(?:{_HI_PLACE_SUFFIX})(?:\s+(?:{_HI_MARKET}))?(?![\wऀ-ॿ])",
+            rf"{_HI_WORD}(?:\s+{_HI_WORD})?\s+(?:{_HI_MARKET})(?![\wऀ-ॿ])",
+            r"(?<![\wऀ-ॿ])[ऀ-ॿ]{2,}(?:नगर|पुरम|विहार|गंज)(?![\wऀ-ॿ])",
+            r"बैंक शाखा",
             r"मकान नंबर\s*\d+",
+            # The place a narrator says they live in: "मैं X में रहती हूं"
+            rf"(?:मैं|हम)\s+({_HI_TOKEN}(?:\s+(?:के\s+)?{_HI_TOKEN}){{0,3}})\s+में\s+(?:रहता|रहती|रहते)(?![\wऀ-ॿ])",
         ]
         self._collect(entities, 'locations', 'LOC', location_patterns, text)
 
-        # Hindi date patterns
-        date_patterns = [
-            r"(\d{1,2}\s+(?:जनवरी|फरवरी|मार्च|अप्रैल|मई|जून|जुलाई|अगस्त|सितंबर|अक्टूबर|नवंबर|दिसंबर)(?:\s*\d{4})?)",
-            r"\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\b",
-            r"(?:शाम|सुबह|दोपहर|रात)\s*(?:लगभग\s*)?(\d{1,2}(?::\d{2})?\s*बजे)",
-        ]
-        self._collect(entities, 'dates', 'DATE', date_patterns, text)
+        # Dates and times are read by _collect_temporal (both languages)
 
         # Add English entities found in Hindi text (common in Indian documents)
         english_entities = self._extract_english_entities(text)
@@ -281,6 +402,39 @@ class NERService:
         the complainant's own words are what goes into the FIR draft.
         """
         return (text or '').strip()
+
+    @staticmethod
+    def _merged_values(text: str, raw_entities: List[Dict[str, Any]], category: str,
+                       category_by_type: Dict[str, str], contained_only: bool) -> List[str]:
+        """
+        The values of one category, from its usable spans: regex matches and
+        promoted model entities. A bare generic place word ("Sector") is not
+        a place. Spans that lose to an overlapping, more informative span are
+        marked 'superseded_by' in raw_entities (kept for traceability). Each
+        place span records its 'role' from the context around it.
+        """
+        spans = []
+        for entry in raw_entities:
+            entity_type = entry.get('entity_group', entry.get('entity', ''))
+            if category_by_type.get(entity_type) != category:
+                continue
+            if entry.get('source') == 'model' and not entry.get('promoted'):
+                continue
+            if category == 'locations' and _is_bare_generic(entry['word']):
+                entry['rejected'] = 'generic place word without a name or number'
+                continue
+            spans.append(entry)
+
+        kept = _drop_overlapping(spans, contained_only)
+        kept_ids = {id(k) for k in kept}
+        for entry in spans:
+            if id(entry) not in kept_ids:
+                winner = next(k for k in kept if k['start'] < entry['end'] and entry['start'] < k['end'])
+                entry['superseded_by'] = winner['word']
+        if category == 'locations':
+            for entry in kept:
+                entry['role'] = location_role(text, entry['start'], entry['end'])
+        return _unique([entry['word'] for entry in kept])
 
     @staticmethod
     def _source_span(text: str, start: Any, end: Any) -> Optional[tuple]:
@@ -379,12 +533,21 @@ class NERService:
         # Supplement with regex extraction for missed entities
         regex_entities = self._mock_extract(text, language)
 
-        for key in ('person_names', 'locations', 'dates'):
-            for value in regex_entities.get(key, []):
-                if value not in entities[key]:
-                    entities[key].append(value)
+        for value in regex_entities.get('person_names', []):
+            if value not in entities['person_names']:
+                entities['person_names'].append(value)
 
         entities['raw_entities'].extend(regex_entities.get('raw_entities', []))
+
+        # Locations and dates are built from their spans (model and regex
+        # alike), so that overlapping matches of one mention become one
+        # value: for places the most informative (longest) match wins
+        # ("Sector 15, Noida" over "Sector 15" and "Noida"); for dates only
+        # matches inside a longer one are dropped.
+        entities['locations'] = self._merged_values(
+            text, entities['raw_entities'], 'locations', category_by_type, contained_only=False)
+        entities['dates'] = self._merged_values(
+            text, entities['raw_entities'], 'dates', category_by_type, contained_only=True)
 
         # Incident statement (verbatim)
         entities['incident'] = regex_entities['incident']

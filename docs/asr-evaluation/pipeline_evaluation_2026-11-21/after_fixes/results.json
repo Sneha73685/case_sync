@@ -1,0 +1,673 @@
+{
+  "CS-HI-003.m4a": {
+    "audio": {
+      "sha256": "2467eba51b314690ae1368a118a26d428ee6dc4ec700c66d6def961e91f09d5d",
+      "size_bytes": 676932,
+      "duration_s": 78.274467,
+      "codec": "aac",
+      "sample_rate": "44100",
+      "channels": 1,
+      "bit_rate": "69185"
+    },
+    "timings_s": {
+      "upload_asr": 2.62,
+      "extraction": 2.55,
+      "fir_generation": 0.0
+    },
+    "errors": [],
+    "upload_status": 200,
+    "upload": {
+      "success": true,
+      "message": "Audio uploaded and transcribed successfully",
+      "case_id": "b124f413-06e2-4485-99d5-8ce137a784b1",
+      "transcript": "मेरा नाम नेहा वर्मा है. मैं नोएडा sector 62 में रहती हूं. मैं अठारह November दो हज़ार छब्बीस को online एक product order करने की कोशिश कर रही थी लेकिन payment के time website पर कुछ problem आ रही थी. उसके बाद मैंने internet पर customer care का number search किया. मुझे एक number मिला जहां मैंने call किया, call receive करने वाले person ने खुद को company का customer support executive बताया. उसने कहा कि मेरी payment issue resolve करने के लिए मुझे एक link भेजा जाएगा. उसने मुझे WhatsApp पर एक link भेजा और बोला कि मैं उस पर click करके अपनी payment verify कर दूं. मैंने वह link open किया और instruction follow किए उसके उसके कुछ minute बाद मेरे account से पहले चौबीस हज़ार उन्नीस सौ निन्यानवे और फिर पंद्रह हज़ार रुपए debit हो गए. मैंने कोई payment authorize नहीं की थी जब मैंने उस number पर दोबारा call किया तो phone switch off आ रहा था. मेरे पास उस व्हाट्सएप number का WhatsApp number का स्क्रीनशॉट call history payment मैसेजेस और bank ट्रांजैक्शन अलर्ट है total 3900 rupees मेरा account से चले गए मैंने अपने bank को inform किया है मुझे लगता है कि उस person ने customer support का नाम पर मेरे साथ fraud किया है. मैंने मैं चाहती हूं कि मेरी complaint register की जाए और इस transaction की investigation हो.",
+      "detected_language": "hi",
+      "audio_filename": "CS-HI-003.m4a",
+      "transcript_id": "2cd3ae33-ab4e-4d24-a6f5-896e35c733c8",
+      "transcript_version": 1
+    },
+    "transcript_detail": {
+      "text": "मेरा नाम नेहा वर्मा है. मैं नोएडा sector 62 में रहती हूं. मैं अठारह November दो हज़ार छब्बीस को online एक product order करने की कोशिश कर रही थी लेकिन payment के time website पर कुछ problem आ रही थी. उसके बाद मैंने internet पर customer care का number search किया. मुझे एक number मिला जहां मैंने call किया, call receive करने वाले person ने खुद को company का customer support executive बताया. उसने कहा कि मेरी payment issue resolve करने के लिए मुझे एक link भेजा जाएगा. उसने मुझे WhatsApp पर एक link भेजा और बोला कि मैं उस पर click करके अपनी payment verify कर दूं. मैंने वह link open किया और instruction follow किए उसके उसके कुछ minute बाद मेरे account से पहले चौबीस हज़ार उन्नीस सौ निन्यानवे और फिर पंद्रह हज़ार रुपए debit हो गए. मैंने कोई payment authorize नहीं की थी जब मैंने उस number पर दोबारा call किया तो phone switch off आ रहा था. मेरे पास उस व्हाट्सएप number का WhatsApp number का स्क्रीनशॉट call history payment मैसेजेस और bank ट्रांजैक्शन अलर्ट है total 3900 rupees मेरा account से चले गए मैंने अपने bank को inform किया है मुझे लगता है कि उस person ने customer support का नाम पर मेरे साथ fraud किया है. मैंने मैं चाहती हूं कि मेरी complaint register की जाए और इस transaction की investigation हो.",
+      "id": "2cd3ae33-ab4e-4d24-a6f5-896e35c733c8",
+      "case_id": "b124f413-06e2-4485-99d5-8ce137a784b1",
+      "audio_filename": "CS-HI-003.m4a",
+      "duration_seconds": "78.27444",
+      "created_at": "2026-11-21T13:47:32.155251Z",
+      "version_number": 1,
+      "origin": "ASR_ORIGINAL",
+      "parent_version_id": null,
+      "is_current": true,
+      "author_label": null,
+      "identity_assurance": null,
+      "correction_reason": null,
+      "asr_metadata": {
+        "engine": "deepgram",
+        "model": "nova-2",
+        "confidence": 0.9970703,
+        "duration_seconds": 78.27444,
+        "word_count": 228,
+        "requested_language": null,
+        "request_options": {
+          "smart_format": "true",
+          "punctuate": "true",
+          "diarize": "false",
+          "utterances": "true",
+          "detect_language": "true",
+          "mip_opt_out": "true"
+        }
+      },
+      "version_created": null
+    },
+    "extract_status": 200,
+    "entities": {
+      "success": true,
+      "case_id": "b124f413-06e2-4485-99d5-8ce137a784b1",
+      "entities": {
+        "person_names": [
+          "नेहा वर्मा"
+        ],
+        "locations": [
+          "नोएडा sector 62"
+        ],
+        "dates": [
+          "अठारह November दो हज़ार छब्बीस"
+        ],
+        "incident": "मेरा नाम नेहा वर्मा है. मैं नोएडा sector 62 में रहती हूं. मैं अठारह November दो हज़ार छब्बीस को online एक product order करने की कोशिश कर रही थी लेकिन payment के time website पर कुछ problem आ रही थी. उसके बाद मैंने internet पर customer care का number search किया. मुझे एक number मिला जहां मैंने call किया, call receive करने वाले person ने खुद को company का customer support executive बताया. उसने कहा कि मेरी payment issue resolve करने के लिए मुझे एक link भेजा जाएगा. उसने मुझे WhatsApp पर एक link भेजा और बोला कि मैं उस पर click करके अपनी payment verify कर दूं. मैंने वह link open किया और instruction follow किए उसके उसके कुछ minute बाद मेरे account से पहले चौबीस हज़ार उन्नीस सौ निन्यानवे और फिर पंद्रह हज़ार रुपए debit हो गए. मैंने कोई payment authorize नहीं की थी जब मैंने उस number पर दोबारा call किया तो phone switch off आ रहा था. मेरे पास उस व्हाट्सएप number का WhatsApp number का स्क्रीनशॉट call history payment मैसेजेस और bank ट्रांजैक्शन अलर्ट है total 3900 rupees मेरा account से चले गए मैंने अपने bank को inform किया है मुझे लगता है कि उस person ने customer support का नाम पर मेरे साथ fraud किया है. मैंने मैं चाहती हूं कि मेरी complaint register की जाए और इस transaction की investigation हो.",
+        "id": "7ff00a43-9871-41fc-a6f0-ce007bc8c449",
+        "case_id": "b124f413-06e2-4485-99d5-8ce137a784b1",
+        "raw_entities": [
+          {
+            "entity_group": "PER",
+            "word": "नेहा वर्मा",
+            "start": 9,
+            "end": 19,
+            "score": null,
+            "source": "regex"
+          },
+          {
+            "entity_group": "LOC",
+            "word": "sector 62",
+            "start": 34,
+            "end": 43,
+            "score": null,
+            "source": "regex",
+            "superseded_by": "नोएडा sector 62"
+          },
+          {
+            "entity_group": "LOC",
+            "word": "नोएडा",
+            "start": 28,
+            "end": 33,
+            "score": null,
+            "source": "regex",
+            "superseded_by": "नोएडा sector 62"
+          },
+          {
+            "entity_group": "LOC",
+            "word": "नोएडा sector 62",
+            "start": 28,
+            "end": 43,
+            "score": null,
+            "source": "regex",
+            "role": "residence"
+          },
+          {
+            "entity_group": "LOC",
+            "word": "sector 62",
+            "start": 34,
+            "end": 43,
+            "score": null,
+            "source": "regex",
+            "superseded_by": "नोएडा sector 62"
+          },
+          {
+            "entity_group": "DATE",
+            "word": "अठारह November दो हज़ार छब्बीस",
+            "start": 62,
+            "end": 92,
+            "score": null,
+            "source": "regex",
+            "kind": "date",
+            "normalized": "2026-11-18",
+            "review": null
+          },
+          {
+            "entity_group": "AMOUNT",
+            "word": "चौबीस हज़ार उन्नीस सौ निन्यानवे",
+            "start": 657,
+            "end": 688,
+            "score": null,
+            "source": "regex",
+            "normalized": 25999,
+            "currency": "INR",
+            "approximate": false,
+            "review": null
+          },
+          {
+            "entity_group": "AMOUNT",
+            "word": "पंद्रह हज़ार",
+            "start": 696,
+            "end": 708,
+            "score": null,
+            "source": "regex",
+            "normalized": 15000,
+            "currency": "INR",
+            "approximate": false,
+            "review": null
+          },
+          {
+            "entity_group": "AMOUNT",
+            "word": "3900",
+            "start": 961,
+            "end": 965,
+            "score": null,
+            "source": "regex",
+            "normalized": 3900,
+            "currency": "INR",
+            "approximate": false,
+            "review": null
+          }
+        ],
+        "created_at": "2026-11-21T13:47:34.708755Z",
+        "updated_at": "2026-11-21T13:47:34.708758Z",
+        "source_transcript_id": "2cd3ae33-ab4e-4d24-a6f5-896e35c733c8",
+        "source_version_number": 1,
+        "extracted_at": "2026-11-21T13:47:34.705455Z",
+        "is_stale": false
+      }
+    },
+    "fir_status": 200,
+    "fir": {
+      "success": true,
+      "case_id": "b124f413-06e2-4485-99d5-8ce137a784b1",
+      "fir_content": "\n================================================================================\n                        प्रथम सूचना रिपोर्ट\n                    [विधिक प्रावधान - अधिकारी द्वारा पुष्टि की जानी है]\n================================================================================\n\nप्रारूप - ऑडियो प्रतिलेख से प्रणाली द्वारा निर्मित। अधिकारी द्वारा सत्यापन आवश्यक।\n[कोष्ठक] में दी गई प्रविष्टियां प्रमाणित तथ्य नहीं हैं।\n\nकेस आईडी: B124F413\nएफ.आई.आर. संख्या: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\n--------------------------------------------------------------------------------\n1. जिला: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]                    थाना: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n--------------------------------------------------------------------------------\n\n2. घटना की तिथि एवं समय:\n   (क) तिथि: [अपुष्ट - अधिकारी द्वारा पुष्टि आवश्यक] बयान में उल्लिखित: अठारह November दो हज़ार छब्बीस [पढ़ा गया: 18 नवंबर 2026]\n   (ख) समय: [शिकायत में नहीं मिला]\n\n3. रिपोर्ट की तिथि एवं समय:\n   तिथि: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n   समय: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\n4. सूचना का प्रकार: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\n--------------------------------------------------------------------------------\n                            शिकायतकर्ता का विवरण\n--------------------------------------------------------------------------------\n\n5. शिकायतकर्ता का नाम: [अपुष्ट - अधिकारी द्वारा पुष्टि आवश्यक] बयान में उल्लिखित: नेहा वर्मा\n\n6. पता: [अपुष्ट - अधिकारी द्वारा पुष्टि आवश्यक] बयान में उल्लिखित: नोएडा sector 62\n\n7. संपर्क नंबर: [शिकायत में नहीं मिला]\n\n--------------------------------------------------------------------------------\n                            घटना का विवरण\n--------------------------------------------------------------------------------\n\n8. घटना स्थल:\n   (क) थाने से दिशा एवं दूरी: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n   (ख) पता: [अपुष्ट - बयान में स्थान उल्लिखित हैं, पर इस प्रविष्टि के लिए कोई पहचाना नहीं गया; अधिकारी पुष्टि करें]\n   (ग) बीट नंबर: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\n9. ज्ञात/संदिग्ध/अज्ञात अभियुक्त का विवरण:\n   [अपुष्ट - स्वतः निर्धारित नहीं; अधिकारी बयान से दर्ज करें]\n\n10. अपराध का संक्षिप्त विवरण:\n\nमेरा नाम नेहा वर्मा है. मैं नोएडा sector 62 में रहती हूं. मैं अठारह November दो हज़ार छब्बीस को online एक product order करने की कोशिश कर रही थी लेकिन payment के time website पर कुछ problem आ रही थी. उसके बाद मैंने internet पर customer care का number search किया. मुझे एक number मिला जहां मैंने call किया, call receive करने वाले person ने खुद को company का customer support executive बताया. उसने कहा कि मेरी payment issue resolve करने के लिए मुझे एक link भेजा जाएगा. उसने मुझे WhatsApp पर एक link भेजा और बोला कि मैं उस पर click करके अपनी payment verify कर दूं. मैंने वह link open किया और instruction follow किए उसके उसके कुछ minute बाद मेरे account से पहले चौबीस हज़ार उन्नीस सौ निन्यानवे और फिर पंद्रह हज़ार रुपए debit हो गए. मैंने कोई payment authorize नहीं की थी जब मैंने उस number पर दोबारा call किया तो phone switch off आ रहा था. मेरे पास उस व्हाट्सएप number का WhatsApp number का स्क्रीनशॉट call history payment मैसेजेस और bank ट्रांजैक्शन अलर्ट है total 3900 rupees मेरा account से चले गए मैंने अपने bank को inform किया है मुझे लगता है कि उस person ने customer support का नाम पर मेरे साथ fraud किया है. मैंने मैं चाहती हूं कि मेरी complaint register की जाए और इस transaction की investigation हो.\n\n--------------------------------------------------------------------------------\n                    चोरी/संबंधित संपत्ति का विवरण\n--------------------------------------------------------------------------------\n\n11. संपत्ति का विवरण (यदि लागू हो):\n[अपुष्ट - स्वतः निर्धारित नहीं; अधिकारी बयान से दर्ज करें]\n\n--------------------------------------------------------------------------------\n                            गवाहों का विवरण\n--------------------------------------------------------------------------------\n\n12. गवाह (यदि कोई हो):\n[अपुष्ट - स्वतः निर्धारित नहीं; अधिकारी बयान से दर्ज करें]\n\n--------------------------------------------------------------------------------\n                              घोषणा\n--------------------------------------------------------------------------------\n\nमैं घोषणा करता/करती हूं कि उपरोक्त जानकारी मेरी जानकारी और विश्वास के\nअनुसार सत्य और सही है।\n\nशिकायतकर्ता के हस्ताक्षर: ______________________\n\nतिथि: ______________________\n\n--------------------------------------------------------------------------------\n                        केवल पुलिस उपयोग हेतु\n--------------------------------------------------------------------------------\n\nएफ.आई.आर. पंजीकरणकर्ता: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\nपद: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\nथाना: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\nजांच अधिकारी: ______________________\n\nकी गई कार्रवाई: ______________________\n(पंजीकरण अधिकारी द्वारा दर्ज की जाए)\n\nअधिकारी के हस्ताक्षर: ______________________\nतिथि: ______________________\n\n================================================================================\n                    केससिंक द्वारा निर्मित - एआई एफआईआर प्रणाली\n                         2026-11-21 13:47:34 UTC\n================================================================================\n",
+      "language": "hi",
+      "status": "DRAFT"
+    },
+    "fir_draft_get": {
+      "content": "\n================================================================================\n                        प्रथम सूचना रिपोर्ट\n                    [विधिक प्रावधान - अधिकारी द्वारा पुष्टि की जानी है]\n================================================================================\n\nप्रारूप - ऑडियो प्रतिलेख से प्रणाली द्वारा निर्मित। अधिकारी द्वारा सत्यापन आवश्यक।\n[कोष्ठक] में दी गई प्रविष्टियां प्रमाणित तथ्य नहीं हैं।\n\nकेस आईडी: B124F413\nएफ.आई.आर. संख्या: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\n--------------------------------------------------------------------------------\n1. जिला: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]                    थाना: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n--------------------------------------------------------------------------------\n\n2. घटना की तिथि एवं समय:\n   (क) तिथि: [अपुष्ट - अधिकारी द्वारा पुष्टि आवश्यक] बयान में उल्लिखित: अठारह November दो हज़ार छब्बीस [पढ़ा गया: 18 नवंबर 2026]\n   (ख) समय: [शिकायत में नहीं मिला]\n\n3. रिपोर्ट की तिथि एवं समय:\n   तिथि: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n   समय: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\n4. सूचना का प्रकार: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\n--------------------------------------------------------------------------------\n                            शिकायतकर्ता का विवरण\n--------------------------------------------------------------------------------\n\n5. शिकायतकर्ता का नाम: [अपुष्ट - अधिकारी द्वारा पुष्टि आवश्यक] बयान में उल्लिखित: नेहा वर्मा\n\n6. पता: [अपुष्ट - अधिकारी द्वारा पुष्टि आवश्यक] बयान में उल्लिखित: नोएडा sector 62\n\n7. संपर्क नंबर: [शिकायत में नहीं मिला]\n\n--------------------------------------------------------------------------------\n                            घटना का विवरण\n--------------------------------------------------------------------------------\n\n8. घटना स्थल:\n   (क) थाने से दिशा एवं दूरी: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n   (ख) पता: [अपुष्ट - बयान में स्थान उल्लिखित हैं, पर इस प्रविष्टि के लिए कोई पहचाना नहीं गया; अधिकारी पुष्टि करें]\n   (ग) बीट नंबर: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\n9. ज्ञात/संदिग्ध/अज्ञात अभियुक्त का विवरण:\n   [अपुष्ट - स्वतः निर्धारित नहीं; अधिकारी बयान से दर्ज करें]\n\n10. अपराध का संक्षिप्त विवरण:\n\nमेरा नाम नेहा वर्मा है. मैं नोएडा sector 62 में रहती हूं. मैं अठारह November दो हज़ार छब्बीस को online एक product order करने की कोशिश कर रही थी लेकिन payment के time website पर कुछ problem आ रही थी. उसके बाद मैंने internet पर customer care का number search किया. मुझे एक number मिला जहां मैंने call किया, call receive करने वाले person ने खुद को company का customer support executive बताया. उसने कहा कि मेरी payment issue resolve करने के लिए मुझे एक link भेजा जाएगा. उसने मुझे WhatsApp पर एक link भेजा और बोला कि मैं उस पर click करके अपनी payment verify कर दूं. मैंने वह link open किया और instruction follow किए उसके उसके कुछ minute बाद मेरे account से पहले चौबीस हज़ार उन्नीस सौ निन्यानवे और फिर पंद्रह हज़ार रुपए debit हो गए. मैंने कोई payment authorize नहीं की थी जब मैंने उस number पर दोबारा call किया तो phone switch off आ रहा था. मेरे पास उस व्हाट्सएप number का WhatsApp number का स्क्रीनशॉट call history payment मैसेजेस और bank ट्रांजैक्शन अलर्ट है total 3900 rupees मेरा account से चले गए मैंने अपने bank को inform किया है मुझे लगता है कि उस person ने customer support का नाम पर मेरे साथ fraud किया है. मैंने मैं चाहती हूं कि मेरी complaint register की जाए और इस transaction की investigation हो.\n\n--------------------------------------------------------------------------------\n                    चोरी/संबंधित संपत्ति का विवरण\n--------------------------------------------------------------------------------\n\n11. संपत्ति का विवरण (यदि लागू हो):\n[अपुष्ट - स्वतः निर्धारित नहीं; अधिकारी बयान से दर्ज करें]\n\n--------------------------------------------------------------------------------\n                            गवाहों का विवरण\n--------------------------------------------------------------------------------\n\n12. गवाह (यदि कोई हो):\n[अपुष्ट - स्वतः निर्धारित नहीं; अधिकारी बयान से दर्ज करें]\n\n--------------------------------------------------------------------------------\n                              घोषणा\n--------------------------------------------------------------------------------\n\nमैं घोषणा करता/करती हूं कि उपरोक्त जानकारी मेरी जानकारी और विश्वास के\nअनुसार सत्य और सही है।\n\nशिकायतकर्ता के हस्ताक्षर: ______________________\n\nतिथि: ______________________\n\n--------------------------------------------------------------------------------\n                        केवल पुलिस उपयोग हेतु\n--------------------------------------------------------------------------------\n\nएफ.आई.आर. पंजीकरणकर्ता: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\nपद: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\nथाना: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\nजांच अधिकारी: ______________________\n\nकी गई कार्रवाई: ______________________\n(पंजीकरण अधिकारी द्वारा दर्ज की जाए)\n\nअधिकारी के हस्ताक्षर: ______________________\nतिथि: ______________________\n\n================================================================================\n                    केससिंक द्वारा निर्मित - एआई एफआईआर प्रणाली\n                         2026-11-21 13:47:34 UTC\n================================================================================\n",
+      "id": "53c5f9b6-6b88-4daa-9b38-9b577c46fe75",
+      "case_id": "b124f413-06e2-4485-99d5-8ce137a784b1",
+      "status": "DRAFT",
+      "officer_notes": null,
+      "reviewed_by": null,
+      "approved_by": null,
+      "rejected_by": null,
+      "rejection_reason": null,
+      "created_at": "2026-11-21T13:47:34.715818Z",
+      "updated_at": "2026-11-21T13:47:34.715820Z",
+      "approved_at": null,
+      "source_transcript_id": "2cd3ae33-ab4e-4d24-a6f5-896e35c733c8",
+      "is_stale": false
+    },
+    "approve_without_review": {
+      "status": 400,
+      "detail": "Invalid status transition from DRAFT to APPROVED"
+    },
+    "original_unchanged": true
+  },
+  "CS-HI-004.m4a": {
+    "audio": {
+      "sha256": "641fdeaa312ced39c512f9f37681f57d3b63c0cc4eb290009c96b647f5d7dd9b",
+      "size_bytes": 597901,
+      "duration_s": 68.522086,
+      "codec": "aac",
+      "sample_rate": "44100",
+      "channels": 1,
+      "bit_rate": "69805"
+    },
+    "timings_s": {
+      "upload_asr": 3.15,
+      "extraction": 0.17,
+      "fir_generation": 0.0
+    },
+    "errors": [],
+    "upload_status": 200,
+    "upload": {
+      "success": true,
+      "message": "Audio uploaded and transcribed successfully",
+      "case_id": "df5250f5-b835-406d-ada8-0237bb952bf8",
+      "transcript": "My name is Arjun Mehta. I live in Sector 15, Noida. I want to report an incident that happened to... On the evening of 11/19/2026 at approximately 08:15PM. I was returning home from a nearby grocery store when I had an argument with a man near the entrance of my residential society. The argument started because he had parked his vehicle in front of the society gate and was was blocking the entrance. I requested him to move it, but he became aggressive and started shouting at me. During the argument, he pushed me and then hit me on my face with his hand. I lost my balance and fell to the ground. I sustained an injury near my left eyebrow and experienced pain in my right wrist. A security guard from the society came towards us about... After hearing the noise, but the man left before I could speak to him properly. I do not know the man's full name. However, I have seen him around this neighborhood before. He was approximately 30 years old wearing a gray shirt and a dark trousers. I believe the society entrance has CCTV cameras that may have recorded the incident. I also visited nearby clinic for initial medical attention. I would like to report this incident and request that the matter be investigated. I can provide the medical documents and help identify the person if required.",
+      "detected_language": "en",
+      "audio_filename": "CS-HI-004.m4a",
+      "transcript_id": "921e133a-f656-4f22-a4c8-bdabe213a44f",
+      "transcript_version": 1
+    },
+    "transcript_detail": {
+      "text": "My name is Arjun Mehta. I live in Sector 15, Noida. I want to report an incident that happened to... On the evening of 11/19/2026 at approximately 08:15PM. I was returning home from a nearby grocery store when I had an argument with a man near the entrance of my residential society. The argument started because he had parked his vehicle in front of the society gate and was was blocking the entrance. I requested him to move it, but he became aggressive and started shouting at me. During the argument, he pushed me and then hit me on my face with his hand. I lost my balance and fell to the ground. I sustained an injury near my left eyebrow and experienced pain in my right wrist. A security guard from the society came towards us about... After hearing the noise, but the man left before I could speak to him properly. I do not know the man's full name. However, I have seen him around this neighborhood before. He was approximately 30 years old wearing a gray shirt and a dark trousers. I believe the society entrance has CCTV cameras that may have recorded the incident. I also visited nearby clinic for initial medical attention. I would like to report this incident and request that the matter be investigated. I can provide the medical documents and help identify the person if required.",
+      "id": "921e133a-f656-4f22-a4c8-bdabe213a44f",
+      "case_id": "df5250f5-b835-406d-ada8-0237bb952bf8",
+      "audio_filename": "CS-HI-004.m4a",
+      "duration_seconds": "68.522064",
+      "created_at": "2026-11-21T13:47:37.865055Z",
+      "version_number": 1,
+      "origin": "ASR_ORIGINAL",
+      "parent_version_id": null,
+      "is_current": true,
+      "author_label": null,
+      "identity_assurance": null,
+      "correction_reason": null,
+      "asr_metadata": {
+        "engine": "deepgram",
+        "model": "nova-2",
+        "confidence": 1.0,
+        "duration_seconds": 68.522064,
+        "word_count": 234,
+        "requested_language": null,
+        "request_options": {
+          "smart_format": "true",
+          "punctuate": "true",
+          "diarize": "false",
+          "utterances": "true",
+          "detect_language": "true",
+          "mip_opt_out": "true"
+        }
+      },
+      "version_created": null
+    },
+    "extract_status": 200,
+    "entities": {
+      "success": true,
+      "case_id": "df5250f5-b835-406d-ada8-0237bb952bf8",
+      "entities": {
+        "person_names": [
+          "Arjun Mehta"
+        ],
+        "locations": [
+          "Sector 15, Noida"
+        ],
+        "dates": [
+          "11/19/2026",
+          "08:15PM"
+        ],
+        "incident": "My name is Arjun Mehta. I live in Sector 15, Noida. I want to report an incident that happened to... On the evening of 11/19/2026 at approximately 08:15PM. I was returning home from a nearby grocery store when I had an argument with a man near the entrance of my residential society. The argument started because he had parked his vehicle in front of the society gate and was was blocking the entrance. I requested him to move it, but he became aggressive and started shouting at me. During the argument, he pushed me and then hit me on my face with his hand. I lost my balance and fell to the ground. I sustained an injury near my left eyebrow and experienced pain in my right wrist. A security guard from the society came towards us about... After hearing the noise, but the man left before I could speak to him properly. I do not know the man's full name. However, I have seen him around this neighborhood before. He was approximately 30 years old wearing a gray shirt and a dark trousers. I believe the society entrance has CCTV cameras that may have recorded the incident. I also visited nearby clinic for initial medical attention. I would like to report this incident and request that the matter be investigated. I can provide the medical documents and help identify the person if required.",
+        "id": "0f4b7ba1-702d-4491-a64d-0fe7a69bed3c",
+        "case_id": "df5250f5-b835-406d-ada8-0237bb952bf8",
+        "raw_entities": [
+          {
+            "entity_group": "PER",
+            "score": 0.999666690826416,
+            "word": "A",
+            "start": 11,
+            "end": 12,
+            "source": "model",
+            "promoted": false
+          },
+          {
+            "entity_group": "PER",
+            "score": 0.9843831062316895,
+            "word": "rjun Mehta",
+            "start": 12,
+            "end": 22,
+            "source": "model",
+            "promoted": false
+          },
+          {
+            "entity_group": "LOC",
+            "score": 0.6684418320655823,
+            "word": "Sector 15",
+            "start": 34,
+            "end": 43,
+            "source": "model",
+            "promoted": true,
+            "superseded_by": "Sector 15, Noida"
+          },
+          {
+            "entity_group": "LOC",
+            "score": 0.9979228377342224,
+            "word": "No",
+            "start": 45,
+            "end": 47,
+            "source": "model",
+            "promoted": false
+          },
+          {
+            "entity_group": "LOC",
+            "score": 0.9595316052436829,
+            "word": "ida",
+            "start": 47,
+            "end": 50,
+            "source": "model",
+            "promoted": false
+          },
+          {
+            "entity_group": "PER",
+            "word": "Arjun Mehta",
+            "start": 11,
+            "end": 22,
+            "score": null,
+            "source": "regex"
+          },
+          {
+            "entity_group": "LOC",
+            "word": "Sector 15",
+            "start": 34,
+            "end": 43,
+            "score": null,
+            "source": "regex",
+            "superseded_by": "Sector 15, Noida"
+          },
+          {
+            "entity_group": "LOC",
+            "word": "Sector 15, Noida",
+            "start": 34,
+            "end": 50,
+            "score": null,
+            "source": "regex",
+            "role": "residence"
+          },
+          {
+            "entity_group": "LOC",
+            "word": "Noida",
+            "start": 45,
+            "end": 50,
+            "score": null,
+            "source": "regex",
+            "superseded_by": "Sector 15, Noida"
+          },
+          {
+            "entity_group": "DATE",
+            "word": "11/19/2026",
+            "start": 119,
+            "end": 129,
+            "score": null,
+            "source": "regex",
+            "kind": "date",
+            "normalized": "2026-11-19",
+            "review": null
+          },
+          {
+            "entity_group": "DATE",
+            "word": "08:15PM",
+            "start": 147,
+            "end": 154,
+            "score": null,
+            "source": "regex",
+            "kind": "time",
+            "normalized": "20:15",
+            "review": null
+          }
+        ],
+        "created_at": "2026-11-21T13:47:38.037348Z",
+        "updated_at": "2026-11-21T13:47:38.037350Z",
+        "source_transcript_id": "921e133a-f656-4f22-a4c8-bdabe213a44f",
+        "source_version_number": 1,
+        "extracted_at": "2026-11-21T13:47:38.036873Z",
+        "is_stale": false
+      }
+    },
+    "fir_status": 200,
+    "fir": {
+      "success": true,
+      "case_id": "df5250f5-b835-406d-ada8-0237bb952bf8",
+      "fir_content": "\n================================================================================\n                        FIRST INFORMATION REPORT\n                    [Legal provision - to be confirmed by officer]\n================================================================================\n\nDRAFT - SYSTEM-GENERATED FROM AUDIO TRANSCRIPT. REQUIRES OFFICER VERIFICATION.\nEntries in [square brackets] are not established facts.\n\nCASE ID: DF5250F5\nFIR NO: [Not available - to be entered by officer]\n\n--------------------------------------------------------------------------------\n1. DISTRICT: [Not available - to be entered by officer]                    P.S.: [Not available - to be entered by officer]\n--------------------------------------------------------------------------------\n\n2. DATE & TIME OF OCCURRENCE:\n   (a) Date: [Unresolved - officer to confirm] Mentioned in statement: 11/19/2026 [read as 19 November 2026]\n   (b) Time: [Unresolved - officer to confirm] Mentioned in statement: 08:15PM\n\n3. DATE & TIME OF REPORT:\n   Date: [Not available - to be entered by officer]\n   Time: [Not available - to be entered by officer]\n\n4. TYPE OF INFORMATION: [Not available - to be entered by officer]\n\n--------------------------------------------------------------------------------\n                            COMPLAINANT DETAILS\n--------------------------------------------------------------------------------\n\n5. NAME OF COMPLAINANT: [Unresolved - officer to confirm] Mentioned in statement: Arjun Mehta\n\n6. ADDRESS: [Unresolved - officer to confirm] Mentioned in statement: Sector 15, Noida\n\n7. CONTACT NUMBER: [Not found in complaint]\n\n--------------------------------------------------------------------------------\n                           INCIDENT DETAILS\n--------------------------------------------------------------------------------\n\n8. PLACE OF OCCURRENCE:\n   (a) Direction & Distance from P.S.: [Not available - to be entered by officer]\n   (b) Address: [Unresolved - places are mentioned in the statement, but none was identified for this field; officer to confirm]\n   (c) Beat No.: [Not available - to be entered by officer]\n\n9. DETAILS OF KNOWN/SUSPECTED/UNKNOWN ACCUSED:\n   [Unresolved - not determined automatically; officer to record from statement]\n\n10. BRIEF FACTS/DESCRIPTION OF OFFENCE:\n\nMy name is Arjun Mehta. I live in Sector 15, Noida. I want to report an incident that happened to... On the evening of 11/19/2026 at approximately 08:15PM. I was returning home from a nearby grocery store when I had an argument with a man near the entrance of my residential society. The argument started because he had parked his vehicle in front of the society gate and was was blocking the entrance. I requested him to move it, but he became aggressive and started shouting at me. During the argument, he pushed me and then hit me on my face with his hand. I lost my balance and fell to the ground. I sustained an injury near my left eyebrow and experienced pain in my right wrist. A security guard from the society came towards us about... After hearing the noise, but the man left before I could speak to him properly. I do not know the man's full name. However, I have seen him around this neighborhood before. He was approximately 30 years old wearing a gray shirt and a dark trousers. I believe the society entrance has CCTV cameras that may have recorded the incident. I also visited nearby clinic for initial medical attention. I would like to report this incident and request that the matter be investigated. I can provide the medical documents and help identify the person if required.\n\n--------------------------------------------------------------------------------\n                        PROPERTY STOLEN/INVOLVED\n--------------------------------------------------------------------------------\n\n11. PROPERTY DETAILS (if applicable):\n[Unresolved - not determined automatically; officer to record from statement]\n\n--------------------------------------------------------------------------------\n                            WITNESS DETAILS\n--------------------------------------------------------------------------------\n\n12. WITNESSES (if any):\n[Unresolved - not determined automatically; officer to record from statement]\n\n--------------------------------------------------------------------------------\n                              DECLARATION\n--------------------------------------------------------------------------------\n\nI hereby declare that the above information is true and correct to the best\nof my knowledge and belief.\n\nSignature of Complainant: ______________________\n\nDate: ______________________\n\n--------------------------------------------------------------------------------\n                        FOR POLICE USE ONLY\n--------------------------------------------------------------------------------\n\nFIR REGISTERED BY: [Not available - to be entered by officer]\nRANK: [Not available - to be entered by officer]\nSTATION: [Not available - to be entered by officer]\n\nINVESTIGATION OFFICER: ______________________\n\nACTION TAKEN: ______________________\n(to be recorded by the registering officer)\n\nSignature of Officer: ______________________\nDate: ______________________\n\n================================================================================\n                    GENERATED BY CASESYNC - AI FIR SYSTEM\n                         2026-11-21 13:47:38 UTC\n================================================================================\n",
+      "language": "en",
+      "status": "DRAFT"
+    },
+    "fir_draft_get": {
+      "content": "\n================================================================================\n                        FIRST INFORMATION REPORT\n                    [Legal provision - to be confirmed by officer]\n================================================================================\n\nDRAFT - SYSTEM-GENERATED FROM AUDIO TRANSCRIPT. REQUIRES OFFICER VERIFICATION.\nEntries in [square brackets] are not established facts.\n\nCASE ID: DF5250F5\nFIR NO: [Not available - to be entered by officer]\n\n--------------------------------------------------------------------------------\n1. DISTRICT: [Not available - to be entered by officer]                    P.S.: [Not available - to be entered by officer]\n--------------------------------------------------------------------------------\n\n2. DATE & TIME OF OCCURRENCE:\n   (a) Date: [Unresolved - officer to confirm] Mentioned in statement: 11/19/2026 [read as 19 November 2026]\n   (b) Time: [Unresolved - officer to confirm] Mentioned in statement: 08:15PM\n\n3. DATE & TIME OF REPORT:\n   Date: [Not available - to be entered by officer]\n   Time: [Not available - to be entered by officer]\n\n4. TYPE OF INFORMATION: [Not available - to be entered by officer]\n\n--------------------------------------------------------------------------------\n                            COMPLAINANT DETAILS\n--------------------------------------------------------------------------------\n\n5. NAME OF COMPLAINANT: [Unresolved - officer to confirm] Mentioned in statement: Arjun Mehta\n\n6. ADDRESS: [Unresolved - officer to confirm] Mentioned in statement: Sector 15, Noida\n\n7. CONTACT NUMBER: [Not found in complaint]\n\n--------------------------------------------------------------------------------\n                           INCIDENT DETAILS\n--------------------------------------------------------------------------------\n\n8. PLACE OF OCCURRENCE:\n   (a) Direction & Distance from P.S.: [Not available - to be entered by officer]\n   (b) Address: [Unresolved - places are mentioned in the statement, but none was identified for this field; officer to confirm]\n   (c) Beat No.: [Not available - to be entered by officer]\n\n9. DETAILS OF KNOWN/SUSPECTED/UNKNOWN ACCUSED:\n   [Unresolved - not determined automatically; officer to record from statement]\n\n10. BRIEF FACTS/DESCRIPTION OF OFFENCE:\n\nMy name is Arjun Mehta. I live in Sector 15, Noida. I want to report an incident that happened to... On the evening of 11/19/2026 at approximately 08:15PM. I was returning home from a nearby grocery store when I had an argument with a man near the entrance of my residential society. The argument started because he had parked his vehicle in front of the society gate and was was blocking the entrance. I requested him to move it, but he became aggressive and started shouting at me. During the argument, he pushed me and then hit me on my face with his hand. I lost my balance and fell to the ground. I sustained an injury near my left eyebrow and experienced pain in my right wrist. A security guard from the society came towards us about... After hearing the noise, but the man left before I could speak to him properly. I do not know the man's full name. However, I have seen him around this neighborhood before. He was approximately 30 years old wearing a gray shirt and a dark trousers. I believe the society entrance has CCTV cameras that may have recorded the incident. I also visited nearby clinic for initial medical attention. I would like to report this incident and request that the matter be investigated. I can provide the medical documents and help identify the person if required.\n\n--------------------------------------------------------------------------------\n                        PROPERTY STOLEN/INVOLVED\n--------------------------------------------------------------------------------\n\n11. PROPERTY DETAILS (if applicable):\n[Unresolved - not determined automatically; officer to record from statement]\n\n--------------------------------------------------------------------------------\n                            WITNESS DETAILS\n--------------------------------------------------------------------------------\n\n12. WITNESSES (if any):\n[Unresolved - not determined automatically; officer to record from statement]\n\n--------------------------------------------------------------------------------\n                              DECLARATION\n--------------------------------------------------------------------------------\n\nI hereby declare that the above information is true and correct to the best\nof my knowledge and belief.\n\nSignature of Complainant: ______________________\n\nDate: ______________________\n\n--------------------------------------------------------------------------------\n                        FOR POLICE USE ONLY\n--------------------------------------------------------------------------------\n\nFIR REGISTERED BY: [Not available - to be entered by officer]\nRANK: [Not available - to be entered by officer]\nSTATION: [Not available - to be entered by officer]\n\nINVESTIGATION OFFICER: ______________________\n\nACTION TAKEN: ______________________\n(to be recorded by the registering officer)\n\nSignature of Officer: ______________________\nDate: ______________________\n\n================================================================================\n                    GENERATED BY CASESYNC - AI FIR SYSTEM\n                         2026-11-21 13:47:38 UTC\n================================================================================\n",
+      "id": "49190c0e-5157-4907-b8ac-6718cccef990",
+      "case_id": "df5250f5-b835-406d-ada8-0237bb952bf8",
+      "status": "DRAFT",
+      "officer_notes": null,
+      "reviewed_by": null,
+      "approved_by": null,
+      "rejected_by": null,
+      "rejection_reason": null,
+      "created_at": "2026-11-21T13:47:38.040454Z",
+      "updated_at": "2026-11-21T13:47:38.040455Z",
+      "approved_at": null,
+      "source_transcript_id": "921e133a-f656-4f22-a4c8-bdabe213a44f",
+      "is_stale": false
+    },
+    "approve_without_review": {
+      "status": 400,
+      "detail": "Invalid status transition from DRAFT to APPROVED"
+    },
+    "original_unchanged": true
+  },
+  "CS-HI-005.m4a": {
+    "audio": {
+      "sha256": "fc41c1604e09b604346d66c3c358cd7d08b6c025d6d896f105c8bfe9bc78c4e0",
+      "size_bytes": 932371,
+      "duration_s": 111.362902,
+      "codec": "aac",
+      "sample_rate": "44100",
+      "channels": 1,
+      "bit_rate": "66978"
+    },
+    "timings_s": {
+      "upload_asr": 3.54,
+      "extraction": 0.12,
+      "fir_generation": 0.0
+    },
+    "errors": [],
+    "upload_status": 200,
+    "upload": {
+      "success": true,
+      "message": "Audio uploaded and transcribed successfully",
+      "case_id": "b221ccd7-13aa-45b5-a4d2-a36c2ac78c07",
+      "transcript": "मेरा नाम रोहित शर्मा है. मैं गाजियाबाद के इंदिरापुरम में रहता हूं. मैं कल यानी बीस November दो हज़ार छब्बीस को शाम करीब साढ़े सात बजे अपने office के office से घर लौट रहा था जब मैं अभय खंड market अभय खंड market के पास सड़क पर पैदल जा रहा था तभी एक bike पर दो लड़के आए bike चला रहे लड़के ने हेलमेट पहन रखा था और पीछे बैठे लड़के ने अचानक मेरे हाथ से मेरा mobile phone छीन लिया मेरे phone मेरा phone Samsung Galaxy S4 था जिसका रंग काला है उसकी कीमत लगभग 60 हज़ार रुपए थी phone छीनने के बाद दोनों लड़के अपने bike के bike से करनावनी की तरफ भाग गए. मैं उनका number plate ठीक से नहीं देख पाया लेकिन bike काले रंग की थी. पीछे बैठे लड़के ने नीला jacket, नीले jacket पहन रखी थी. वहां पास में कुछ दुकानदार और राहगीर मौजूद थे. एक दुकान के बाहर CCTV camera भी लगा हुआ था. मैंने आसपास के लोगों से मदद मांगी लेकिन वह दोनों तब तक भाग चुके थे मेरे phone में मेरा निजी data और banking आप भी है इसीलिए मुझे phone के गलत इस्तेमाल किया आशंका है. मैं इस घटना की शिकायत दर्ज करवाना चाहता हूं और police से अनुरोध करता हूं कि वह phone बरामद करने और आरोपियों की पहचान करने में मेरी मदद की जाए.",
+      "detected_language": "hi",
+      "audio_filename": "CS-HI-005.m4a",
+      "transcript_id": "a5d1c23d-6247-41aa-89ae-5b9317b1f85e",
+      "transcript_version": 1
+    },
+    "transcript_detail": {
+      "text": "मेरा नाम रोहित शर्मा है. मैं गाजियाबाद के इंदिरापुरम में रहता हूं. मैं कल यानी बीस November दो हज़ार छब्बीस को शाम करीब साढ़े सात बजे अपने office के office से घर लौट रहा था जब मैं अभय खंड market अभय खंड market के पास सड़क पर पैदल जा रहा था तभी एक bike पर दो लड़के आए bike चला रहे लड़के ने हेलमेट पहन रखा था और पीछे बैठे लड़के ने अचानक मेरे हाथ से मेरा mobile phone छीन लिया मेरे phone मेरा phone Samsung Galaxy S4 था जिसका रंग काला है उसकी कीमत लगभग 60 हज़ार रुपए थी phone छीनने के बाद दोनों लड़के अपने bike के bike से करनावनी की तरफ भाग गए. मैं उनका number plate ठीक से नहीं देख पाया लेकिन bike काले रंग की थी. पीछे बैठे लड़के ने नीला jacket, नीले jacket पहन रखी थी. वहां पास में कुछ दुकानदार और राहगीर मौजूद थे. एक दुकान के बाहर CCTV camera भी लगा हुआ था. मैंने आसपास के लोगों से मदद मांगी लेकिन वह दोनों तब तक भाग चुके थे मेरे phone में मेरा निजी data और banking आप भी है इसीलिए मुझे phone के गलत इस्तेमाल किया आशंका है. मैं इस घटना की शिकायत दर्ज करवाना चाहता हूं और police से अनुरोध करता हूं कि वह phone बरामद करने और आरोपियों की पहचान करने में मेरी मदद की जाए.",
+      "id": "a5d1c23d-6247-41aa-89ae-5b9317b1f85e",
+      "case_id": "b221ccd7-13aa-45b5-a4d2-a36c2ac78c07",
+      "audio_filename": "CS-HI-005.m4a",
+      "duration_seconds": "111.36288",
+      "created_at": "2026-11-21T13:47:41.581718Z",
+      "version_number": 1,
+      "origin": "ASR_ORIGINAL",
+      "parent_version_id": null,
+      "is_current": true,
+      "author_label": null,
+      "identity_assurance": null,
+      "correction_reason": null,
+      "asr_metadata": {
+        "engine": "deepgram",
+        "model": "nova-2",
+        "confidence": 0.9951172,
+        "duration_seconds": 111.36288,
+        "word_count": 226,
+        "requested_language": null,
+        "request_options": {
+          "smart_format": "true",
+          "punctuate": "true",
+          "diarize": "false",
+          "utterances": "true",
+          "detect_language": "true",
+          "mip_opt_out": "true"
+        }
+      },
+      "version_created": null
+    },
+    "extract_status": 200,
+    "entities": {
+      "success": true,
+      "case_id": "b221ccd7-13aa-45b5-a4d2-a36c2ac78c07",
+      "entities": {
+        "person_names": [
+          "रोहित शर्मा"
+        ],
+        "locations": [
+          "गाजियाबाद के इंदिरापुरम",
+          "अभय खंड market"
+        ],
+        "dates": [
+          "कल",
+          "बीस November दो हज़ार छब्बीस",
+          "शाम करीब साढ़े सात बजे"
+        ],
+        "incident": "मेरा नाम रोहित शर्मा है. मैं गाजियाबाद के इंदिरापुरम में रहता हूं. मैं कल यानी बीस November दो हज़ार छब्बीस को शाम करीब साढ़े सात बजे अपने office के office से घर लौट रहा था जब मैं अभय खंड market अभय खंड market के पास सड़क पर पैदल जा रहा था तभी एक bike पर दो लड़के आए bike चला रहे लड़के ने हेलमेट पहन रखा था और पीछे बैठे लड़के ने अचानक मेरे हाथ से मेरा mobile phone छीन लिया मेरे phone मेरा phone Samsung Galaxy S4 था जिसका रंग काला है उसकी कीमत लगभग 60 हज़ार रुपए थी phone छीनने के बाद दोनों लड़के अपने bike के bike से करनावनी की तरफ भाग गए. मैं उनका number plate ठीक से नहीं देख पाया लेकिन bike काले रंग की थी. पीछे बैठे लड़के ने नीला jacket, नीले jacket पहन रखी थी. वहां पास में कुछ दुकानदार और राहगीर मौजूद थे. एक दुकान के बाहर CCTV camera भी लगा हुआ था. मैंने आसपास के लोगों से मदद मांगी लेकिन वह दोनों तब तक भाग चुके थे मेरे phone में मेरा निजी data और banking आप भी है इसीलिए मुझे phone के गलत इस्तेमाल किया आशंका है. मैं इस घटना की शिकायत दर्ज करवाना चाहता हूं और police से अनुरोध करता हूं कि वह phone बरामद करने और आरोपियों की पहचान करने में मेरी मदद की जाए.",
+        "id": "5f79f1be-68aa-495c-8e52-1ea10063ede6",
+        "case_id": "b221ccd7-13aa-45b5-a4d2-a36c2ac78c07",
+        "raw_entities": [
+          {
+            "entity_group": "MISC",
+            "score": 0.9044391512870789,
+            "word": "Samsung Galaxy S",
+            "start": 396,
+            "end": 412,
+            "source": "model",
+            "promoted": false
+          },
+          {
+            "entity_group": "PER",
+            "word": "रोहित शर्मा",
+            "start": 9,
+            "end": 20,
+            "score": null,
+            "source": "regex"
+          },
+          {
+            "entity_group": "LOC",
+            "word": "गाजियाबाद",
+            "start": 29,
+            "end": 38,
+            "score": null,
+            "source": "regex",
+            "superseded_by": "गाजियाबाद के इंदिरापुरम"
+          },
+          {
+            "entity_group": "LOC",
+            "word": "अभय खंड market",
+            "start": 180,
+            "end": 194,
+            "score": null,
+            "source": "regex",
+            "role": null
+          },
+          {
+            "entity_group": "LOC",
+            "word": "अभय खंड market",
+            "start": 195,
+            "end": 209,
+            "score": null,
+            "source": "regex",
+            "role": "incident"
+          },
+          {
+            "entity_group": "LOC",
+            "word": "अभय खंड market",
+            "start": 180,
+            "end": 194,
+            "score": null,
+            "source": "regex",
+            "superseded_by": "अभय खंड market"
+          },
+          {
+            "entity_group": "LOC",
+            "word": "अभय खंड market",
+            "start": 195,
+            "end": 209,
+            "score": null,
+            "source": "regex",
+            "superseded_by": "अभय खंड market"
+          },
+          {
+            "entity_group": "LOC",
+            "word": "इंदिरापुरम",
+            "start": 42,
+            "end": 52,
+            "score": null,
+            "source": "regex",
+            "superseded_by": "गाजियाबाद के इंदिरापुरम"
+          },
+          {
+            "entity_group": "LOC",
+            "word": "गाजियाबाद के इंदिरापुरम",
+            "start": 29,
+            "end": 52,
+            "score": null,
+            "source": "regex",
+            "role": "residence"
+          },
+          {
+            "entity_group": "DATE",
+            "word": "कल",
+            "start": 71,
+            "end": 73,
+            "score": null,
+            "source": "regex",
+            "kind": "relative",
+            "normalized": null,
+            "review": "relative"
+          },
+          {
+            "entity_group": "DATE",
+            "word": "बीस November दो हज़ार छब्बीस",
+            "start": 79,
+            "end": 107,
+            "score": null,
+            "source": "regex",
+            "kind": "date",
+            "normalized": "2026-11-20",
+            "review": null
+          },
+          {
+            "entity_group": "DATE",
+            "word": "शाम करीब साढ़े सात बजे",
+            "start": 111,
+            "end": 133,
+            "score": null,
+            "source": "regex",
+            "kind": "time",
+            "normalized": "19:30",
+            "review": null
+          },
+          {
+            "entity_group": "AMOUNT",
+            "word": "60 हज़ार",
+            "start": 450,
+            "end": 458,
+            "score": null,
+            "source": "regex",
+            "normalized": 60000,
+            "currency": "INR",
+            "approximate": true,
+            "review": null
+          }
+        ],
+        "created_at": "2026-11-21T13:47:41.703364Z",
+        "updated_at": "2026-11-21T13:47:41.703368Z",
+        "source_transcript_id": "a5d1c23d-6247-41aa-89ae-5b9317b1f85e",
+        "source_version_number": 1,
+        "extracted_at": "2026-11-21T13:47:41.702717Z",
+        "is_stale": false
+      }
+    },
+    "fir_status": 200,
+    "fir": {
+      "success": true,
+      "case_id": "b221ccd7-13aa-45b5-a4d2-a36c2ac78c07",
+      "fir_content": "\n================================================================================\n                        प्रथम सूचना रिपोर्ट\n                    [विधिक प्रावधान - अधिकारी द्वारा पुष्टि की जानी है]\n================================================================================\n\nप्रारूप - ऑडियो प्रतिलेख से प्रणाली द्वारा निर्मित। अधिकारी द्वारा सत्यापन आवश्यक।\n[कोष्ठक] में दी गई प्रविष्टियां प्रमाणित तथ्य नहीं हैं।\n\nकेस आईडी: B221CCD7\nएफ.आई.आर. संख्या: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\n--------------------------------------------------------------------------------\n1. जिला: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]                    थाना: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n--------------------------------------------------------------------------------\n\n2. घटना की तिथि एवं समय:\n   (क) तिथि: [अपुष्ट - अधिकारी द्वारा पुष्टि आवश्यक] बयान में उल्लिखित: कल [सापेक्ष तिथि - परिवर्तित नहीं; अधिकारी पुष्टि करें]; बीस November दो हज़ार छब्बीस [पढ़ा गया: 20 नवंबर 2026]\n   (ख) समय: [अपुष्ट - अधिकारी द्वारा पुष्टि आवश्यक] बयान में उल्लिखित: शाम करीब साढ़े सात बजे [पढ़ा गया: 19:30]\n\n3. रिपोर्ट की तिथि एवं समय:\n   तिथि: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n   समय: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\n4. सूचना का प्रकार: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\n--------------------------------------------------------------------------------\n                            शिकायतकर्ता का विवरण\n--------------------------------------------------------------------------------\n\n5. शिकायतकर्ता का नाम: [अपुष्ट - अधिकारी द्वारा पुष्टि आवश्यक] बयान में उल्लिखित: रोहित शर्मा\n\n6. पता: [अपुष्ट - अधिकारी द्वारा पुष्टि आवश्यक] बयान में उल्लिखित: गाजियाबाद के इंदिरापुरम\n\n7. संपर्क नंबर: [शिकायत में नहीं मिला]\n\n--------------------------------------------------------------------------------\n                            घटना का विवरण\n--------------------------------------------------------------------------------\n\n8. घटना स्थल:\n   (क) थाने से दिशा एवं दूरी: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n   (ख) पता: [अपुष्ट - अधिकारी द्वारा पुष्टि आवश्यक] बयान में उल्लिखित: अभय खंड market\n   (ग) बीट नंबर: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\n9. ज्ञात/संदिग्ध/अज्ञात अभियुक्त का विवरण:\n   [अपुष्ट - स्वतः निर्धारित नहीं; अधिकारी बयान से दर्ज करें]\n\n10. अपराध का संक्षिप्त विवरण:\n\nमेरा नाम रोहित शर्मा है. मैं गाजियाबाद के इंदिरापुरम में रहता हूं. मैं कल यानी बीस November दो हज़ार छब्बीस को शाम करीब साढ़े सात बजे अपने office के office से घर लौट रहा था जब मैं अभय खंड market अभय खंड market के पास सड़क पर पैदल जा रहा था तभी एक bike पर दो लड़के आए bike चला रहे लड़के ने हेलमेट पहन रखा था और पीछे बैठे लड़के ने अचानक मेरे हाथ से मेरा mobile phone छीन लिया मेरे phone मेरा phone Samsung Galaxy S4 था जिसका रंग काला है उसकी कीमत लगभग 60 हज़ार रुपए थी phone छीनने के बाद दोनों लड़के अपने bike के bike से करनावनी की तरफ भाग गए. मैं उनका number plate ठीक से नहीं देख पाया लेकिन bike काले रंग की थी. पीछे बैठे लड़के ने नीला jacket, नीले jacket पहन रखी थी. वहां पास में कुछ दुकानदार और राहगीर मौजूद थे. एक दुकान के बाहर CCTV camera भी लगा हुआ था. मैंने आसपास के लोगों से मदद मांगी लेकिन वह दोनों तब तक भाग चुके थे मेरे phone में मेरा निजी data और banking आप भी है इसीलिए मुझे phone के गलत इस्तेमाल किया आशंका है. मैं इस घटना की शिकायत दर्ज करवाना चाहता हूं और police से अनुरोध करता हूं कि वह phone बरामद करने और आरोपियों की पहचान करने में मेरी मदद की जाए.\n\n--------------------------------------------------------------------------------\n                    चोरी/संबंधित संपत्ति का विवरण\n--------------------------------------------------------------------------------\n\n11. संपत्ति का विवरण (यदि लागू हो):\n[अपुष्ट - स्वतः निर्धारित नहीं; अधिकारी बयान से दर्ज करें]\n\n--------------------------------------------------------------------------------\n                            गवाहों का विवरण\n--------------------------------------------------------------------------------\n\n12. गवाह (यदि कोई हो):\n[अपुष्ट - स्वतः निर्धारित नहीं; अधिकारी बयान से दर्ज करें]\n\n--------------------------------------------------------------------------------\n                              घोषणा\n--------------------------------------------------------------------------------\n\nमैं घोषणा करता/करती हूं कि उपरोक्त जानकारी मेरी जानकारी और विश्वास के\nअनुसार सत्य और सही है।\n\nशिकायतकर्ता के हस्ताक्षर: ______________________\n\nतिथि: ______________________\n\n--------------------------------------------------------------------------------\n                        केवल पुलिस उपयोग हेतु\n--------------------------------------------------------------------------------\n\nएफ.आई.आर. पंजीकरणकर्ता: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\nपद: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\nथाना: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\nजांच अधिकारी: ______________________\n\nकी गई कार्रवाई: ______________________\n(पंजीकरण अधिकारी द्वारा दर्ज की जाए)\n\nअधिकारी के हस्ताक्षर: ______________________\nतिथि: ______________________\n\n================================================================================\n                    केससिंक द्वारा निर्मित - एआई एफआईआर प्रणाली\n                         2026-11-21 13:47:41 UTC\n================================================================================\n",
+      "language": "hi",
+      "status": "DRAFT"
+    },
+    "fir_draft_get": {
+      "content": "\n================================================================================\n                        प्रथम सूचना रिपोर्ट\n                    [विधिक प्रावधान - अधिकारी द्वारा पुष्टि की जानी है]\n================================================================================\n\nप्रारूप - ऑडियो प्रतिलेख से प्रणाली द्वारा निर्मित। अधिकारी द्वारा सत्यापन आवश्यक।\n[कोष्ठक] में दी गई प्रविष्टियां प्रमाणित तथ्य नहीं हैं।\n\nकेस आईडी: B221CCD7\nएफ.आई.आर. संख्या: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\n--------------------------------------------------------------------------------\n1. जिला: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]                    थाना: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n--------------------------------------------------------------------------------\n\n2. घटना की तिथि एवं समय:\n   (क) तिथि: [अपुष्ट - अधिकारी द्वारा पुष्टि आवश्यक] बयान में उल्लिखित: कल [सापेक्ष तिथि - परिवर्तित नहीं; अधिकारी पुष्टि करें]; बीस November दो हज़ार छब्बीस [पढ़ा गया: 20 नवंबर 2026]\n   (ख) समय: [अपुष्ट - अधिकारी द्वारा पुष्टि आवश्यक] बयान में उल्लिखित: शाम करीब साढ़े सात बजे [पढ़ा गया: 19:30]\n\n3. रिपोर्ट की तिथि एवं समय:\n   तिथि: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n   समय: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\n4. सूचना का प्रकार: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\n--------------------------------------------------------------------------------\n                            शिकायतकर्ता का विवरण\n--------------------------------------------------------------------------------\n\n5. शिकायतकर्ता का नाम: [अपुष्ट - अधिकारी द्वारा पुष्टि आवश्यक] बयान में उल्लिखित: रोहित शर्मा\n\n6. पता: [अपुष्ट - अधिकारी द्वारा पुष्टि आवश्यक] बयान में उल्लिखित: गाजियाबाद के इंदिरापुरम\n\n7. संपर्क नंबर: [शिकायत में नहीं मिला]\n\n--------------------------------------------------------------------------------\n                            घटना का विवरण\n--------------------------------------------------------------------------------\n\n8. घटना स्थल:\n   (क) थाने से दिशा एवं दूरी: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n   (ख) पता: [अपुष्ट - अधिकारी द्वारा पुष्टि आवश्यक] बयान में उल्लिखित: अभय खंड market\n   (ग) बीट नंबर: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\n9. ज्ञात/संदिग्ध/अज्ञात अभियुक्त का विवरण:\n   [अपुष्ट - स्वतः निर्धारित नहीं; अधिकारी बयान से दर्ज करें]\n\n10. अपराध का संक्षिप्त विवरण:\n\nमेरा नाम रोहित शर्मा है. मैं गाजियाबाद के इंदिरापुरम में रहता हूं. मैं कल यानी बीस November दो हज़ार छब्बीस को शाम करीब साढ़े सात बजे अपने office के office से घर लौट रहा था जब मैं अभय खंड market अभय खंड market के पास सड़क पर पैदल जा रहा था तभी एक bike पर दो लड़के आए bike चला रहे लड़के ने हेलमेट पहन रखा था और पीछे बैठे लड़के ने अचानक मेरे हाथ से मेरा mobile phone छीन लिया मेरे phone मेरा phone Samsung Galaxy S4 था जिसका रंग काला है उसकी कीमत लगभग 60 हज़ार रुपए थी phone छीनने के बाद दोनों लड़के अपने bike के bike से करनावनी की तरफ भाग गए. मैं उनका number plate ठीक से नहीं देख पाया लेकिन bike काले रंग की थी. पीछे बैठे लड़के ने नीला jacket, नीले jacket पहन रखी थी. वहां पास में कुछ दुकानदार और राहगीर मौजूद थे. एक दुकान के बाहर CCTV camera भी लगा हुआ था. मैंने आसपास के लोगों से मदद मांगी लेकिन वह दोनों तब तक भाग चुके थे मेरे phone में मेरा निजी data और banking आप भी है इसीलिए मुझे phone के गलत इस्तेमाल किया आशंका है. मैं इस घटना की शिकायत दर्ज करवाना चाहता हूं और police से अनुरोध करता हूं कि वह phone बरामद करने और आरोपियों की पहचान करने में मेरी मदद की जाए.\n\n--------------------------------------------------------------------------------\n                    चोरी/संबंधित संपत्ति का विवरण\n--------------------------------------------------------------------------------\n\n11. संपत्ति का विवरण (यदि लागू हो):\n[अपुष्ट - स्वतः निर्धारित नहीं; अधिकारी बयान से दर्ज करें]\n\n--------------------------------------------------------------------------------\n                            गवाहों का विवरण\n--------------------------------------------------------------------------------\n\n12. गवाह (यदि कोई हो):\n[अपुष्ट - स्वतः निर्धारित नहीं; अधिकारी बयान से दर्ज करें]\n\n--------------------------------------------------------------------------------\n                              घोषणा\n--------------------------------------------------------------------------------\n\nमैं घोषणा करता/करती हूं कि उपरोक्त जानकारी मेरी जानकारी और विश्वास के\nअनुसार सत्य और सही है।\n\nशिकायतकर्ता के हस्ताक्षर: ______________________\n\nतिथि: ______________________\n\n--------------------------------------------------------------------------------\n                        केवल पुलिस उपयोग हेतु\n--------------------------------------------------------------------------------\n\nएफ.आई.आर. पंजीकरणकर्ता: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\nपद: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\nथाना: [उपलब्ध नहीं - अधिकारी द्वारा भरा जाना है]\n\nजांच अधिकारी: ______________________\n\nकी गई कार्रवाई: ______________________\n(पंजीकरण अधिकारी द्वारा दर्ज की जाए)\n\nअधिकारी के हस्ताक्षर: ______________________\nतिथि: ______________________\n\n================================================================================\n                    केससिंक द्वारा निर्मित - एआई एफआईआर प्रणाली\n                         2026-11-21 13:47:41 UTC\n================================================================================\n",
+      "id": "ad14547f-6ea3-450a-b1a7-be393661deae",
+      "case_id": "b221ccd7-13aa-45b5-a4d2-a36c2ac78c07",
+      "status": "DRAFT",
+      "officer_notes": null,
+      "reviewed_by": null,
+      "approved_by": null,
+      "rejected_by": null,
+      "rejection_reason": null,
+      "created_at": "2026-11-21T13:47:41.707916Z",
+      "updated_at": "2026-11-21T13:47:41.707917Z",
+      "approved_at": null,
+      "source_transcript_id": "a5d1c23d-6247-41aa-89ae-5b9317b1f85e",
+      "is_stale": false
+    },
+    "approve_without_review": {
+      "status": 400,
+      "detail": "Invalid status transition from DRAFT to APPROVED"
+    },
+    "original_unchanged": true
+  }
+}
