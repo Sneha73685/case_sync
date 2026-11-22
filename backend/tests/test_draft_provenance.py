@@ -19,6 +19,7 @@ from uuid import UUID
 
 import pytest
 
+from conftest import TEST_OFFICER_LABEL
 from models.models import Case, CaseStatusEnum, Entity, FIRDraft, Transcript, TranscriptOrigin
 
 ORIGINAL = "My name is Asha Verma. My bag was taken in Delhi."
@@ -298,7 +299,7 @@ def test_correction_keeps_a_draft_in_draft_with_its_text_and_provenance(client, 
 def test_correction_returns_a_reviewed_draft_to_draft_and_clears_the_review(client, db, reviewed):
     before, case_status = _draft(db, reviewed.id)
     assert (before["status"], before["reviewed_by"], case_status) == (
-        "REVIEWED", "Officer Synthetic", "REVIEWED")
+        "REVIEWED", TEST_OFFICER_LABEL, "REVIEWED")
 
     assert _correct(client, reviewed.id, CORRECTED, 1).status_code == 200
 
@@ -316,7 +317,7 @@ def test_correction_returns_a_rejected_draft_to_draft(client, db, reviewed):
     }).status_code == 200
     before, case_status = _draft(db, reviewed.id)
     assert (before["status"], before["reviewed_by"], case_status) == (
-        "REJECTED", "Officer Synthetic", "REJECTED")
+        "REJECTED", TEST_OFFICER_LABEL, "REJECTED")
     assert before["officer_notes"] == "Rejected: the location is wrong."
     assert before["source_transcript_id"] == _version_id(db, reviewed.id, 1)
 
@@ -608,7 +609,10 @@ def test_draft_response_keeps_its_existing_fields(client, drafted):
     assert set(body) - {"id", "case_id", "content", "status", "officer_notes", "reviewed_by",
                         "approved_by", "created_at", "updated_at"} == {"source_transcript_id", "is_stale",
                                                                        "rejected_by", "rejection_reason",
-                                                                       "approved_at"}
+                                                                       "approved_at",
+                                                                       "reviewed_by_officer_id",
+                                                                       "approved_by_officer_id",
+                                                                       "rejected_by_officer_id"}
 
 
 def test_draft_with_unknown_provenance_is_reported_stale(client, db, case):

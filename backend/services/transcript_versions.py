@@ -18,7 +18,7 @@ from uuid import UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from models.models import FIRDraft, IdentityAssurance, Transcript, TranscriptOrigin
+from models.models import FIRDraft, IdentityAssurance, LanguageEnum, Transcript, TranscriptOrigin
 from schemas.schemas import TranscriptResponse
 from services.case_status import is_approved, return_to_draft
 
@@ -83,6 +83,35 @@ def build_asr_metadata(result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             metadata["request_options"] = kept
 
     return metadata or None
+
+
+def detected_case_language(transcription_result: Dict[str, Any]) -> LanguageEnum:
+    """The case language for a transcription result: Hindi if detected, otherwise English."""
+    return LanguageEnum.HINDI if transcription_result.get('language') == 'hi' else LanguageEnum.ENGLISH
+
+
+def new_original_transcript(case_id: UUID, transcription_result: Dict[str, Any],
+                            audio_filename: str) -> Transcript:
+    """
+    The original transcript of a case (version 1, ASR_ORIGINAL), built from
+    a successful speech-to-text result, not yet added to a session.
+
+    Machine output: no author label and no identity assurance are recorded
+    (no person produced this text). The ASR metadata is the allowlisted
+    build_asr_metadata() plus ``detected_language`` (hi/en), as the upload
+    route records it for a case with a registration.
+    """
+    asr_metadata = build_asr_metadata(transcription_result) or {}
+    asr_metadata["detected_language"] = detected_case_language(transcription_result).value
+    return Transcript(
+        case_id=case_id,
+        version_number=1,
+        origin=TranscriptOrigin.ASR_ORIGINAL,
+        text=transcription_result['text'],
+        audio_filename=audio_filename,
+        duration_seconds=str(transcription_result.get('duration', 0)),
+        asr_metadata=asr_metadata,
+    )
 
 
 # --- Reading ----------------------------------------------------------------

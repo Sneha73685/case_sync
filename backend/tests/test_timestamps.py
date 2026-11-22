@@ -211,18 +211,20 @@ def test_json_schema_keeps_the_date_time_format(mode):
     """The "Z" serializer must not turn response instants into plain strings in the JSON Schema."""
     schemas = module("schemas.schemas")
     fields = _datetime_response_fields()
-    # every response instant, found by type, not by a hand-kept list: 14 declared
-    # fields, plus the 3 that CaseListItem inherits from CaseResponse
-    assert len(_datetime_response_fields(own_only=True)) == 14
-    assert len(fields) == 17
+    # every response instant, found by type, not by a hand-kept list: 16 declared
+    # fields (processing_updated_at added by 0010_processing_status, on
+    # CaseResponse and on ProcessingStatusResponse), plus the 4 that
+    # CaseListItem inherits from CaseResponse
+    assert len(_datetime_response_fields(own_only=True)) == 16
+    assert len(fields) == 20
     plain = [f"{name}.{field}" for name, field in fields
              if not _is_date_time_string(getattr(schemas, name).model_json_schema(mode=mode)["properties"][field])]
     assert plain == []
 
 
 def test_openapi_documents_response_instants_as_date_time(client):
-    """The schema served at /openapi.json (shown in /docs) keeps format "date-time"."""
-    components = client.get("/openapi.json").json()["components"]["schemas"]
+    """The OpenAPI schema (served at /openapi.json when DEBUG is true) keeps format "date-time"."""
+    components = client.app.openapi()["components"]["schemas"]
     for name, field in _datetime_response_fields():
         # FastAPI names output schemas "<Model>-Output" only when they differ from the input ones
         documented = [components[key] for key in (name, f"{name}-Output") if key in components]

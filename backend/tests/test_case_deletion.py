@@ -175,7 +175,7 @@ def test_uploaded_audio_is_stored_under_its_case_id_and_deleted_with_it(client, 
         "/api/upload/audio",
         files={"file": ("complaint recording.WAV", b"synthetic audio bytes", "audio/wav")},
     )
-    assert response.status_code == 200
+    assert response.status_code == 202
     case_id = response.json()["case_id"]
 
     stored = Path(settings.UPLOAD_DIR) / f"{case_id}.wav"
@@ -190,7 +190,14 @@ def test_uploaded_audio_is_stored_under_its_case_id_and_deleted_with_it(client, 
     assert not stored.exists()
 
 
-def test_failed_transcription_leaves_no_audio_or_case_behind(client, db, monkeypatch):
+def test_a_failed_case_keeps_its_audio_until_it_is_deleted(client, db, monkeypatch):
+    """
+    A transcription failure in the background leaves the case (failed) and its
+    recording, so that it can be retried. Deleting the failed case removes
+    both, as for any DRAFT case.
+    """
+    from uuid import UUID
+
     from services.whisper_service import whisper_service
 
     async def failing_transcribe(path, language=None):
@@ -206,7 +213,17 @@ def test_failed_transcription_leaves_no_audio_or_case_behind(client, db, monkeyp
         files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
     )
 
-    assert response.status_code == 500
+    assert response.status_code == 202
+    case_id = response.json()["case_id"]
+    stored = Path(settings.UPLOAD_DIR) / f"{case_id}.wav"
+    assert set(os.listdir(settings.UPLOAD_DIR)) == files_before | {stored.name}
+    db.expire_all()
+    assert db.query(Case).count() == cases_before + 1
+    case = db.query(Case).filter(Case.id == UUID(case_id)).one()
+    assert (case.processing_status, case.processing_error_code) == ("failed", "internal")
+    assert db.query(Transcript).filter(Transcript.case_id == case.id).count() == 0
+
+    assert client.delete(f"/api/review/case/{case_id}").status_code == 200
     assert set(os.listdir(settings.UPLOAD_DIR)) == files_before
     db.expire_all()
     assert db.query(Case).count() == cases_before

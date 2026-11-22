@@ -26,7 +26,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from migration_support import (
-    APP_TABLES, BACKEND_DIR, BASELINE, PEOPLE_TRIGGERS, PROVENANCE, TRANSCRIPT_VERSIONS,
+    APP_TABLES, BACKEND_DIR, BASELINE, OFFICER_TRIGGERS, PEOPLE_TRIGGERS, PROVENANCE, TRANSCRIPT_VERSIONS,
     config, connect, objects, revision, schema, without_version_table,
 )
 
@@ -57,17 +57,22 @@ def _unquoted(ddl):
 
 
 # Added to fir_drafts by 0006_rejection_attribution, 0007_rejection_reason
-# and 0008_approval_time with ALTER TABLE ... ADD COLUMN, which SQLite writes
-# into the table's DDL without create_all's line breaks.
+# and 0008_approval_time (and 0009_officer_auth) with ALTER TABLE ... ADD
+# COLUMN, which SQLite writes into the table's DDL without create_all's line
+# breaks.
 ADDED_COLUMN_DDL = (", rejected_by VARCHAR(255), rejection_reason TEXT, approved_at DATETIME, "
-                    "\n\tPRIMARY KEY (id)")
+                    "reviewed_by_officer_id UUID, approved_by_officer_id UUID, "
+                    "rejected_by_officer_id UUID, \n\tPRIMARY KEY (id)")
 
 
 def _as_created(ddl):
-    """DDL with the columns 0006-0008 added spaced as create_all() writes them; nothing else changes."""
+    """DDL with the columns 0006-0009 added spaced as create_all() writes them; nothing else changes."""
     return ddl.replace(ADDED_COLUMN_DDL, ", \n\trejected_by VARCHAR(255), "
                                          "\n\trejection_reason TEXT, "
-                                         "\n\tapproved_at DATETIME, \n\tPRIMARY KEY (id)")
+                                         "\n\tapproved_at DATETIME, "
+                                         "\n\treviewed_by_officer_id UUID, "
+                                         "\n\tapproved_by_officer_id UUID, "
+                                         "\n\trejected_by_officer_id UUID, \n\tPRIMARY KEY (id)")
 
 
 def _rows(path, table):
@@ -952,7 +957,7 @@ def test_deleting_a_case_with_provenance_removes_it_and_nothing_else(orm):
     assert _case_rows(orm, kept) == kept_before
     assert orm.execute(text("PRAGMA foreign_key_check")).fetchall() == []
     assert {row[0] for row in orm.execute(text(
-        "SELECT name FROM sqlite_master WHERE type = 'trigger'"))} == TRIGGERS | PEOPLE_TRIGGERS
+        "SELECT name FROM sqlite_master WHERE type = 'trigger'"))} == TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS
 
     # Provenance was never set to NULL on the way: the session issued no
     # UPDATE at all, and deleted the referring rows before the versions.

@@ -289,8 +289,10 @@ def test_model_matches_the_migrated_fir_drafts_table(at_0005, tmp_path):
 
     migrated = without_version_table(schema(at_0005))["tables"]["fir_drafts"]
     modelled = schema(reference)["tables"]["fir_drafts"]
-    assert [c[0] for c in modelled["columns"][-2:]] == ["rejection_reason", "approved_at"]  # 0007, 0008
-    assert migrated == {**modelled, "columns": modelled["columns"][:-2]}
+    assert [c[0] for c in modelled["columns"][-5:]] == [  # 0007, 0008, 0009
+        "rejection_reason", "approved_at",
+        "reviewed_by_officer_id", "approved_by_officer_id", "rejected_by_officer_id"]
+    assert migrated == {**modelled, "columns": modelled["columns"][:-5]}
 
 
 # --- Downgrade ----------------------------------------------------------------------

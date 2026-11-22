@@ -44,6 +44,18 @@ class CaseStatusEnum(str, Enum):
     REJECTED = "REJECTED"
 
 
+class ProcessingStatus(str, Enum):
+    """
+    Processing of a case's recording (mirrors models.ProcessingStatus; a test
+    keeps the two identical). Separate from the review status above.
+    """
+    QUEUED = "queued"
+    TRANSCRIBING = "transcribing"
+    EXTRACTING = "extracting"
+    READY = "ready"
+    FAILED = "failed"
+
+
 # ============== Case Schemas ==============
 
 class CaseBase(BaseModel):
@@ -80,6 +92,18 @@ class CaseResponse(CaseBase):
     incident_description: Optional[str] = None
     registering_officer_label: Optional[str] = None
     registered_at: Optional[UtcDatetime] = None
+
+    # Processing of the recording (0010_processing_status), separate from
+    # the review ``status``. Null = not recorded (every case that existed
+    # before the processing status, and every case without a recording).
+    processing_status: Optional[ProcessingStatus] = Field(
+        None, description="queued, transcribing, extracting, ready or failed; null = not recorded")
+    processing_error_code: Optional[str] = Field(
+        None, description="Code of the latest processing failure; null = none recorded")
+    processing_updated_at: Optional[UtcDatetime] = Field(
+        None, description="Server time (UTC) of the latest processing status change")
+    processing_attempts: Optional[int] = Field(
+        None, description="Number of times processing was started; null = not recorded")
 
 
 class CaseListItem(CaseResponse):
@@ -388,6 +412,17 @@ class FIRDraftResponse(FIRDraftBase):
         None, description="Server time (UTC) the draft was approved; null when the draft is "
                           "not approved or was approved before the time was recorded")
 
+    reviewed_by_officer_id: Optional[UUID] = Field(
+        None, description="Signed-in officer who reviewed the draft; null when the review "
+                          "was recorded before sign-in existed (reviewed_by is then an "
+                          "unverified label) or there is no current review")
+    approved_by_officer_id: Optional[UUID] = Field(
+        None, description="Signed-in officer who approved the draft; null when not approved "
+                          "or approved before sign-in existed (approved_by is then unverified)")
+    rejected_by_officer_id: Optional[UUID] = Field(
+        None, description="Signed-in officer who performed the latest rejection; null when "
+                          "never rejected or rejected before sign-in existed")
+
     source_transcript_id: Optional[UUID] = Field(
         None, description="Transcript version the draft was generated from; null = unknown")
     is_stale: bool = Field(
@@ -411,16 +446,28 @@ class FIREditRequest(BaseModel):
 
 # ============== Audio Upload Schemas ==============
 
-class AudioUploadResponse(BaseModel):
-    """Response schema for audio upload endpoint."""
+class ProcessingAcceptedResponse(BaseModel):
+    """
+    HTTP 202 from an audio upload or a retry: the case is queued and its
+    recording is processed in the background (services/pipeline.py).
+    """
     success: bool = True
     message: str
     case_id: UUID
-    transcript: str
-    detected_language: LanguageEnum
-    audio_filename: str
-    transcript_id: Optional[UUID] = None
-    transcript_version: Optional[int] = None
+    processing_status: ProcessingStatus
+
+
+class ProcessingStatusResponse(BaseModel):
+    """GET /api/cases/{case_id}/processing."""
+    case_id: UUID
+    processing_status: Optional[ProcessingStatus] = Field(
+        None, description="queued, transcribing, extracting, ready or failed; null = not recorded")
+    processing_error_code: Optional[str] = Field(
+        None, description="Stable code of the latest failure (only while failed)")
+    processing_error_message: Optional[str] = Field(
+        None, description="Fixed, user-facing text for the error code; never provider or exception text")
+    processing_attempts: Optional[int] = None
+    processing_updated_at: Optional[UtcDatetime] = None
 
 
 # ============== NER Extraction Schemas ==============
@@ -464,9 +511,14 @@ class FIRGenerateResponse(BaseModel):
 # ============== Review Schemas ==============
 
 class ReviewStatusUpdate(BaseModel):
-    """Schema for updating case/FIR status."""
+    """
+    Schema for updating case/FIR status.
+
+    The officer is never taken from the request: the server records the
+    signed-in officer (core/auth.py). An ``officer_name`` sent by an older
+    client is not a field of this schema and is ignored.
+    """
     status: CaseStatusEnum
-    officer_name: Optional[str] = None
     notes: Optional[str] = None
 
 
@@ -687,3 +739,21 @@ class PeopleImportResponse(BaseModel):
                        "changed in the entity record). Nothing was created for them; an officer "
                        "adds such a person explicitly")
     people: List[PersonResponse]
+
+
+# ============== Officer authentication ==============
+
+class LoginRequest(BaseModel):
+    """Sign-in. Lengths are bounded so a request cannot make hashing expensive."""
+    badge_id: str = Field(..., min_length=1, max_length=64)
+    password: str = Field(..., min_length=1, max_length=1024)
+
+
+class OfficerProfile(BaseModel):
+    """The signed-in officer, as shown in the interface. Never the password hash."""
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    badge_id: str
+    name: str
+    police_station: str

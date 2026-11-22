@@ -21,7 +21,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from migration_support import (
-    APPROVAL_TIME, BACKEND_DIR, HEAD, PEOPLE, REASON, REJECTION, config, connect, objects, revision, schema,
+    APPROVAL_TIME, BACKEND_DIR, HEAD, OFFICER_TRIGGERS, PEOPLE, REASON, REJECTION, config, connect, objects, revision, schema,
     without_version_table,
 )
 
@@ -343,8 +343,8 @@ def test_model_matches_the_migrated_fir_drafts_table(at_0006, tmp_path):
 
     migrated = without_version_table(schema(at_0006))["tables"]["fir_drafts"]
     modelled = schema(reference)["tables"]["fir_drafts"]
-    assert modelled["columns"][-1][0] == "approved_at"  # added by 0008
-    assert migrated == {**modelled, "columns": modelled["columns"][:-1]}
+    assert modelled["columns"][-4][0] == "approved_at"  # added by 0008, then three by 0009
+    assert migrated == {**modelled, "columns": modelled["columns"][:-4]}
 
 
 def test_a_fresh_database_reaches_head_through_the_whole_chain(tmp_path):
@@ -354,7 +354,7 @@ def test_a_fresh_database_reaches_head_through_the_whole_chain(tmp_path):
 
     assert revision(path) == [HEAD]
     assert "rejection_reason" in [c[0] for c in schema(path)["tables"]["fir_drafts"]["columns"]]
-    assert {name for _kind, name in _triggers(path)} == TRIGGERS
+    assert {name for _kind, name in _triggers(path)} == TRIGGERS | OFFICER_TRIGGERS
 
 
 # --- Downgrade ----------------------------------------------------------------------

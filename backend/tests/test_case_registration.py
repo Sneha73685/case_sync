@@ -14,6 +14,8 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from conftest import TEST_ORIGIN
+from core.auth import SESSION_COOKIE
 from core.config import settings
 from models.models import Case, CaseStatusEnum, Entity, FIRDraft, LanguageEnum, Transcript
 
@@ -57,6 +59,17 @@ def case_state(db, case_id):
         db.query(Entity.id).filter(Entity.case_id == case_uuid).count(),
         db.query(FIRDraft.id).filter(FIRDraft.case_id == case_uuid).count(),
     )
+
+
+def case_data(db, case_id):
+    """case_state without updated_at, which processing status writes advance."""
+    state = case_state(db, case_id)
+    return state[:3] + state[4:]
+
+
+def processing(db, case_id):
+    case = stored_case(db, case_id)
+    return case.processing_status, case.processing_error_code, case.processing_attempts
 
 
 def upload_files():
@@ -412,7 +425,7 @@ def test_update_of_an_unknown_or_invalid_case(client):
 
 def test_update_is_refused_once_a_draft_exists(client, db, registered, asr):
     case_id = registered["id"]
-    assert upload_to(client, case_id).status_code == 200
+    assert upload_to(client, case_id).status_code == 202
     assert client.post(f"/api/ner/extract/{case_id}").status_code == 200
     assert client.post(f"/api/fir/generate/{case_id}").status_code == 200
     before = case_state(db, case_id)
@@ -429,7 +442,7 @@ def test_update_is_refused_once_a_draft_exists(client, db, registered, asr):
 
 def test_approved_registered_case_rejects_update_and_upload(client, db, registered, asr):
     case_id = registered["id"]
-    assert upload_to(client, case_id).status_code == 200
+    assert upload_to(client, case_id).status_code == 202
     complete_and_approve(client, case_id)
     before = case_state(db, case_id)
     files_before = upload_files()
@@ -464,29 +477,29 @@ def test_upload_attaches_the_original_transcript_to_the_registered_case(client, 
 
     response = upload_to(client, case_id, filename="complaint recording.WAV")
 
-    assert response.status_code == 200
+    # 202 at once; the test client returns after the background processing
+    assert response.status_code == 202
     body = response.json()
-    assert body["case_id"] == case_id
-    assert body["transcript"] == "Synthetic recorded statement."
-    assert body["detected_language"] == "en"
-    assert body["audio_filename"] == "complaint recording.WAV"
-    assert body["transcript_version"] == 1
-    assert {"success", "message", "case_id", "transcript", "detected_language",
-            "audio_filename", "transcript_id", "transcript_version"} <= set(body)
+    assert body == {"success": True, "message": body["message"], "case_id": case_id,
+                    "processing_status": "queued"}
+    assert processing(db, case_id) == ("ready", None, 1)
 
     db.expire_all()
     assert db.query(Case).count() == cases_before  # no new case
     (transcript,) = db.query(Transcript).filter(Transcript.case_id == UUID(case_id)).all()
-    assert str(transcript.id) == body["transcript_id"]
     assert (transcript.version_number, transcript.origin, transcript.parent_version_id) == (
         1, "ASR_ORIGINAL", None)
     assert (transcript.author_label, transcript.identity_assurance) == (None, None)
-    assert transcript.audio_filename == "complaint recording.WAV"
+    assert transcript.text == "Synthetic recorded statement."
+    assert transcript.audio_filename == "complaint recording.WAV"  # the original name
     assert transcript.asr_metadata == {
         "engine": "deepgram", "model": "nova-2", "requested_language": None,
         "reported_language": "en-IN", "confidence": 0.9, "duration_seconds": 3.5,
         "word_count": 3, "detected_language": "en",
     }
+    # The information was extracted from it, as a suggestion for the officer
+    entity = db.query(Entity).filter(Entity.case_id == UUID(case_id)).one()
+    assert entity.source_transcript_id == transcript.id
 
     case = stored_case(db, case_id)
     assert case.language == LanguageEnum.ENGLISH
@@ -500,13 +513,14 @@ def test_upload_attaches_the_original_transcript_to_the_registered_case(client, 
     assert (Path(settings.UPLOAD_DIR) / f"{case_id}.wav").read_bytes() == SYNTHETIC_AUDIO
     listed = {c["id"]: c for c in client.get("/api/review/cases", params={"limit": 100}).json()["cases"]}
     assert (listed[case_id]["has_transcript"], listed[case_id]["has_fir_draft"]) == (True, False)
+    assert listed[case_id]["processing_status"] == "ready"
 
 
 def test_detected_hindi_replaces_the_provisional_language(client, db, asr):
     case_id = register(client).json()["id"]  # English by default
     asr["language"] = "hi"
 
-    assert upload_to(client, case_id).json()["detected_language"] == "hi"
+    assert upload_to(client, case_id).status_code == 202
 
     assert stored_case(db, case_id).language == LanguageEnum.HINDI
     client.delete(f"/api/review/case/{case_id}")
@@ -524,8 +538,14 @@ def test_upload_without_speech_configuration_leaves_the_case_intact(client, db, 
     assert upload_files() == files_before
 
 
-def test_failed_transcription_keeps_the_case_and_removes_only_its_own_file(
+def test_failed_transcription_keeps_the_case_and_its_recording_for_a_retry(
         client, db, registered, asr, monkeypatch):
+    """
+    Transcription runs in the background: the upload is accepted (202); the
+    failure is recorded on the case (failed / internal for an unexpected
+    error), the registration is untouched, nothing is stored for the
+    transcript, and the recording is kept so that the case can be retried.
+    """
     from services.whisper_service import whisper_service
 
     async def failing_transcribe(path, language=None):
@@ -535,23 +555,26 @@ def test_failed_transcription_keeps_the_case_and_removes_only_its_own_file(
     os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
     unrelated = Path(settings.UPLOAD_DIR) / f"{uuid4()}.wav"
     unrelated.write_bytes(b"another case's audio")
-    before = case_state(db, registered["id"])
+    case_id = registered["id"]
+    before = case_data(db, case_id)
     files_before = upload_files()
 
-    response = upload_to(client, registered["id"])
+    response = upload_to(client, case_id)
 
-    assert response.status_code == 500
-    assert response.json() == {"detail": "Audio processing failed due to an internal error."}
-    assert case_state(db, registered["id"]) == before
-    assert upload_files() == files_before
+    assert response.status_code == 202
+    assert processing(db, case_id) == ("failed", "internal", 1)
+    assert case_data(db, case_id) == before
+    stored_file = Path(settings.UPLOAD_DIR) / f"{case_id}.wav"
+    assert upload_files() == files_before | {stored_file.name}
     assert unrelated.read_bytes() == b"another case's audio"
     unrelated.unlink()
 
-    # The case can still receive its recording afterwards
-    monkeypatch.undo()
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
+    # A retry transcribes the kept recording; a second recording is still refused
+    assert upload_to(client, case_id).status_code == 409
     monkeypatch.setattr(whisper_service, "transcribe", _fake(asr))
-    assert upload_to(client, registered["id"]).status_code == 200
+    assert client.post(f"/api/cases/{case_id}/retry").status_code == 202
+    assert processing(db, case_id) == ("ready", None, 2)
+    assert db.query(Transcript).filter(Transcript.case_id == UUID(case_id)).count() == 1
 
 
 def _fake(result):
@@ -560,24 +583,24 @@ def _fake(result):
     return fake_transcribe
 
 
-def test_failure_while_storing_the_transcript_keeps_the_case_and_its_language(
+def test_failure_while_building_the_transcript_keeps_the_case_and_its_language(
         client, db, registered, asr, monkeypatch):
-    import routes.upload as upload_routes
+    import services.pipeline as pipeline
 
     def boom(*args, **kwargs):
         raise RuntimeError("synthetic storage failure")
 
     asr["language"] = "en"
-    monkeypatch.setattr(upload_routes, "Transcript", boom)
-    before = case_state(db, registered["id"])
-    files_before = upload_files()
+    monkeypatch.setattr(pipeline, "new_original_transcript", boom)
+    before = case_data(db, registered["id"])
 
     response = upload_to(client, registered["id"])
 
-    assert response.status_code == 500
-    assert case_state(db, registered["id"]) == before
+    assert response.status_code == 202
+    assert processing(db, registered["id"]) == ("failed", "internal", 1)
+    assert case_data(db, registered["id"]) == before
     assert stored_case(db, registered["id"]).language == LanguageEnum.HINDI
-    assert upload_files() == files_before
+    assert (Path(settings.UPLOAD_DIR) / f"{registered['id']}.wav").exists()
 
 
 def test_failure_at_commit_keeps_the_case(client, db, registered, asr, monkeypatch):
@@ -591,63 +614,60 @@ def test_failure_at_commit_keeps_the_case(client, db, registered, asr, monkeypat
         return original_commit(self)
 
     monkeypatch.setattr(Session, "commit", failing_commit)
-    before = case_state(db, registered["id"])
-    files_before = upload_files()
+    before = case_data(db, registered["id"])
 
     response = upload_to(client, registered["id"])
 
     monkeypatch.undo()
-    assert response.status_code == 500
-    assert case_state(db, registered["id"]) == before
-    assert upload_files() == files_before
+    assert response.status_code == 202
+    assert processing(db, registered["id"]) == ("failed", "internal", 1)
+    assert case_data(db, registered["id"]) == before
 
 
-def _fail_refreshing_transcripts(monkeypatch):
-    """Make the first step after a successful commit fail."""
-    from sqlalchemy.orm import Session
+def _fail_extraction(monkeypatch):
+    """Make the stage after the transcript was committed fail."""
+    from services.ner_service import ner_service
 
-    original_refresh = Session.refresh
+    async def failing_extract(text, language="en"):
+        raise RuntimeError("synthetic failure after the transcript was stored")
 
-    def failing_refresh(self, instance, *args, **kwargs):
-        if isinstance(instance, Transcript):
-            raise RuntimeError("synthetic failure after commit")
-        return original_refresh(self, instance, *args, **kwargs)
-
-    monkeypatch.setattr(Session, "refresh", failing_refresh)
+    monkeypatch.setattr(ner_service, "extract_entities", failing_extract)
 
 
-def test_failure_after_commit_keeps_the_committed_recording(client, db, registered, asr, monkeypatch):
+def test_failure_after_the_transcript_is_stored_keeps_it_and_the_recording(
+        client, db, registered, asr, monkeypatch):
     case_id = registered["id"]
     files_before = upload_files()
-    _fail_refreshing_transcripts(monkeypatch)
+    _fail_extraction(monkeypatch)
 
     response = upload_to(client, case_id)
 
-    monkeypatch.undo()
-    assert response.status_code == 500
-    assert response.json() == {"detail": "Audio processing failed due to an internal error."}
-    # The transcript was committed, so the file it refers to is kept
+    assert response.status_code == 202
+    assert processing(db, case_id) == ("failed", "extraction_failed", 1)
+    # The transcript was committed, so it and the file it refers to are kept
     stored_file = Path(settings.UPLOAD_DIR) / f"{case_id}.wav"
     assert stored_file.read_bytes() == SYNTHETIC_AUDIO
     assert upload_files() == files_before | {stored_file.name}
     transcript = db.query(Transcript).filter(Transcript.case_id == UUID(case_id)).one()
     assert transcript.version_number == 1
     assert stored_case(db, case_id).language == LanguageEnum.ENGLISH
+    assert db.query(Entity).filter(Entity.case_id == UUID(case_id)).count() == 0
 
 
-def test_legacy_failure_after_commit_keeps_the_committed_recording(client, db, asr, monkeypatch):
+def test_legacy_failure_after_the_transcript_is_stored_keeps_it_and_the_recording(
+        client, db, asr, monkeypatch):
     case_ids_before = {case_id for (case_id,) in db.query(Case.id)}
     files_before = upload_files()
-    _fail_refreshing_transcripts(monkeypatch)
+    _fail_extraction(monkeypatch)
 
     response = client.post("/api/upload/audio",
                            files={"file": ("synthetic.wav", SYNTHETIC_AUDIO, "audio/wav")})
 
-    monkeypatch.undo()
-    assert response.status_code == 500
-    assert response.json() == {"detail": "Audio processing failed due to an internal error."}
+    assert response.status_code == 202
     db.expire_all()
     (new_case_id,) = {case_id for (case_id,) in db.query(Case.id)} - case_ids_before
+    assert str(new_case_id) == response.json()["case_id"]
+    assert processing(db, new_case_id) == ("failed", "extraction_failed", 1)
     stored_file = Path(settings.UPLOAD_DIR) / f"{new_case_id}.wav"
     assert stored_file.read_bytes() == SYNTHETIC_AUDIO
     assert upload_files() == files_before | {stored_file.name}
@@ -657,7 +677,7 @@ def test_legacy_failure_after_commit_keeps_the_committed_recording(client, db, a
 
 def test_a_second_recording_is_refused(client, db, registered, asr):
     case_id = registered["id"]
-    assert upload_to(client, case_id).status_code == 200
+    assert upload_to(client, case_id).status_code == 202
     stored_file = Path(settings.UPLOAD_DIR) / f"{case_id}.wav"
     before = case_state(db, case_id)
 
@@ -715,9 +735,10 @@ def test_concurrent_uploads_with_different_extensions_store_exactly_one(
         client, db, registered, asr, monkeypatch):
     """
     Two uploads for the same case, .wav and .mp3, both pass the checks before
-    either stores anything; their files do not collide. The .wav upload
-    commits version 1 first; the .mp3 upload then fails on the unique version
-    number and must answer 409 (not 500), leaving the winner untouched.
+    either stores anything; their files do not collide. One conditional
+    UPDATE queues the case for exactly one of them: the other answers 409
+    (not 500) and removes only its own file. Exactly one processing run is
+    scheduled, for the winner's file.
     """
     import asyncio
 
@@ -725,24 +746,21 @@ def test_concurrent_uploads_with_different_extensions_store_exactly_one(
 
     import routes.upload as upload_routes
     from main import app
-    from services.whisper_service import whisper_service
 
-    case_id = registered["id"]  # registered with the provisional language "hi"
+    case_id = registered["id"]
     upload_dir = Path(settings.UPLOAD_DIR)
-    winner_file, loser_file = upload_dir / f"{case_id}.wav", upload_dir / f"{case_id}.mp3"
     os.makedirs(upload_dir, exist_ok=True)
     unrelated = upload_dir / f"{uuid4()}.wav"
     unrelated.write_bytes(b"another case's audio")
     files_before = upload_files()
     original_validate = upload_routes._validated_audio
-    answers = {
-        ".wav": {**asr, "text": "Synthetic winning statement.", "language": "en"},
-        ".mp3": {**asr, "text": "Synthetic losing statement.", "language": "hi"},
-    }
+    scheduled = []
+
+    async def record_only(case_uuid, audio_filename=None):
+        scheduled.append((str(case_uuid), audio_filename))
 
     async def scenario():
         validated, checks_passed = [], asyncio.Event()
-        loser_transcribing, release_loser = asyncio.Event(), asyncio.Event()
 
         async def validate_together(file):
             # Both requests have passed the transcript and file checks here
@@ -753,55 +771,44 @@ def test_concurrent_uploads_with_different_extensions_store_exactly_one(
             await checks_passed.wait()
             return result
 
-        async def transcribe_in_order(path, language=None):
-            suffix = Path(path).suffix
-            if suffix == ".mp3":
-                loser_transcribing.set()
-                await release_loser.wait()
-            else:
-                await loser_transcribing.wait()  # both files exist by now
-            return dict(answers[suffix])
-
         monkeypatch.setattr(upload_routes, "_validated_audio", validate_together)
-        monkeypatch.setattr(whisper_service, "transcribe", transcribe_in_order)
+        monkeypatch.setattr(upload_routes, "process_case", record_only)
 
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as async_client:
+        # Signed in as the test officer, from an allowed frontend origin
+        signed_in = {"Origin": TEST_ORIGIN,
+                     "Cookie": f"{SESSION_COOKIE}={client.cookies.get(SESSION_COOKIE)}"}
+        async with httpx.AsyncClient(transport=transport, base_url="http://test",
+                                     headers=signed_in) as async_client:
             def post(filename):
                 return async_client.post(
                     f"/api/upload/audio/{case_id}",
                     files={"file": (filename, b"audio from " + filename.encode(), "audio/wav")})
 
-            winner_task = asyncio.create_task(post("statement.wav"))
-            loser_task = asyncio.create_task(post("statement.mp3"))
-            winner = await asyncio.wait_for(winner_task, timeout=10)
-            assert loser_file.exists()  # the loser has stored its file and is waiting
-            state_after_winner = case_state(db, case_id)
-            release_loser.set()
-            loser = await asyncio.wait_for(loser_task, timeout=10)
-        return winner, loser, state_after_winner, sorted(validated)
+            responses = await asyncio.wait_for(
+                asyncio.gather(post("statement.wav"), post("statement.mp3")), timeout=10)
+        return responses, sorted(validated)
 
-    winner, loser, state_after_winner, validated = asyncio.run(scenario())
+    responses, validated = asyncio.run(scenario())
 
     assert validated == [".mp3", ".wav"]
-    assert winner.status_code == 200
-    assert winner.json()["transcript_version"] == 1
-    assert (loser.status_code, loser.json()) == (409, {"detail": upload_routes.CASE_HAS_RECORDING_MESSAGE})
-
-    # Exactly one version 1: the winner's
-    transcripts = db.query(Transcript).filter(Transcript.case_id == UUID(case_id)).all()
-    assert [(t.version_number, t.text, t.audio_filename) for t in transcripts] == [
-        (1, "Synthetic winning statement.", "statement.wav")]
-    assert transcripts[0].asr_metadata["detected_language"] == "en"
-    # The case (language, registration fields, timestamps) is as the winner left it
-    assert case_state(db, case_id) == state_after_winner
-    assert stored_case(db, case_id).language == LanguageEnum.ENGLISH
+    by_status = {response.status_code: response for response in responses}
+    assert sorted(by_status) == [202, 409]
+    assert by_status[409].json() == {"detail": upload_routes.CASE_HAS_RECORDING_MESSAGE}
     # The winner's file stays, the loser's is removed, nothing else changed
-    assert winner_file.read_bytes() == b"audio from statement.wav"
-    assert not loser_file.exists()
-    assert upload_files() == files_before | {winner_file.name}
+    remaining = upload_files() - files_before
+    assert len(remaining) == 1
+    (winner_name,) = remaining
+    winner_original = "statement" + Path(winner_name).suffix
+    assert (upload_dir / winner_name).read_bytes() == b"audio from " + winner_original.encode()
+    assert scheduled == [(case_id, winner_original)]
+    assert processing(db, case_id) == ("queued", None, None)
+    assert db.query(Transcript).filter(Transcript.case_id == UUID(case_id)).count() == 0
     assert unrelated.read_bytes() == b"another case's audio"
     unrelated.unlink()
+    # The recorded run never ran: leave the case deletable by the fixture
+    stored_case(db, case_id).processing_status = None
+    db.commit()
 
 
 def test_upload_to_an_unknown_or_invalid_case(client, db, asr):
@@ -849,13 +856,16 @@ def test_legacy_upload_still_creates_a_new_unregistered_case(client, db, asr):
     response = client.post("/api/upload/audio",
                            files={"file": ("synthetic.wav", SYNTHETIC_AUDIO, "audio/wav")})
 
-    assert response.status_code == 200
+    assert response.status_code == 202
+    assert response.json()["processing_status"] == "queued"
     case = stored_case(db, response.json()["case_id"])
     assert db.query(Case).count() == cases_before + 1
     assert all(getattr(case, name) is None for name in REGISTRATION_FIELDS)
+    assert case.processing_status == "ready"
     transcript = db.query(Transcript).filter(Transcript.case_id == case.id).one()
-    # The legacy route's metadata is unchanged (no detected_language key)
-    assert "detected_language" not in (transcript.asr_metadata or {})
+    assert transcript.audio_filename == "synthetic.wav"
+    # Recorded by the processing pipeline for both upload routes
+    assert transcript.asr_metadata["detected_language"] == "en"
     client.delete(f"/api/review/case/{case.id}")
 
 
@@ -898,7 +908,7 @@ def test_a_registered_case_without_audio_can_be_deleted(client, db, route):
 def test_full_workflow_from_registration_to_pdf(client, db, asr):
     case_id = register(client).json()["id"]
 
-    assert upload_to(client, case_id).status_code == 200
+    assert upload_to(client, case_id).status_code == 202
     complete_and_approve(client, case_id)
     pdf = client.get(f"/api/pdf/generate/{case_id}")
 

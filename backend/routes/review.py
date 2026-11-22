@@ -10,10 +10,11 @@ from fastapi import APIRouter, HTTPException, Depends, Query
 from sqlalchemy.orm import Session
 from sqlalchemy import desc, exists
 
+from core.auth import current_officer
 from database import get_db
-from models.models import Case, FIRDraft, CaseStatusEnum, Entity, Transcript
+from models.models import Case, FIRDraft, CaseStatusEnum, Entity, Officer, Transcript
 from services.case_files import delete_case_and_files
-from services.case_status import ensure_not_approved, return_to_draft
+from services.case_status import ensure_not_approved, ensure_not_processing, return_to_draft
 from services.entity_provenance import entity_response, fir_draft_response, is_stale_source
 from services.transcript_versions import current_transcript_response
 from schemas.schemas import (
@@ -36,10 +37,16 @@ STALE_DRAFT_MESSAGE = (
 async def update_case_status(
     case_id: str,
     status_update: ReviewStatusUpdate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    officer: Officer = Depends(current_officer)
 ):
     """
     Update case and FIR status.
+
+    The officer recorded for a review, approval or rejection is the
+    signed-in officer: their ID in ``*_by_officer_id`` and their "Name
+    (BADGE)" label in ``reviewed_by`` / ``approved_by`` / ``rejected_by``.
+    No officer name is read from the request.
 
     Status lifecycle: DRAFT → REVIEWED → APPROVED
 
@@ -50,7 +57,8 @@ async def update_case_status(
 
     Args:
         case_id: UUID of the case
-        status_update: New status and optional officer info
+        status_update: New status and optional notes
+        officer: The signed-in officer (from the session)
 
     Returns:
         Status update confirmation
@@ -118,13 +126,15 @@ async def update_case_status(
     # nothing else (notes, approver) is touched.
     if new_status == CaseStatusEnum.DRAFT:
         fir_draft.reviewed_by = None
+        fir_draft.reviewed_by_officer_id = None
 
-    # rejected_by names whoever this rejection names, independently of the
-    # reviewer, and is replaced on every rejection (None when it names
-    # nobody), so an earlier rejection is never attributed to this one. It
-    # is kept afterwards as history, and so is rejection_reason.
+    # rejected_by names the signed-in officer who performed this rejection,
+    # independently of the reviewer, and is replaced on every rejection, so
+    # an earlier rejection is never attributed to this one. It is kept
+    # afterwards as history, and so is rejection_reason.
     if new_status == CaseStatusEnum.REJECTED:
-        fir_draft.rejected_by = status_update.officer_name or None
+        fir_draft.rejected_by = officer.label
+        fir_draft.rejected_by_officer_id = officer.id
         # The notes sent with a rejection are its reason. They are stored in
         # their own field, which nothing but a rejection writes, so a later
         # note (an approval note, say) cannot replace them. Replaced on every
@@ -139,11 +149,14 @@ async def update_case_status(
     if new_status == CaseStatusEnum.APPROVED:
         fir_draft.approved_at = utc_now()
 
-    if status_update.officer_name:
-        if new_status == CaseStatusEnum.REVIEWED:
-            fir_draft.reviewed_by = status_update.officer_name
-        elif new_status == CaseStatusEnum.APPROVED:
-            fir_draft.approved_by = status_update.officer_name
+    # The reviewer and approver are the signed-in officer, never a name sent
+    # by the browser.
+    if new_status == CaseStatusEnum.REVIEWED:
+        fir_draft.reviewed_by = officer.label
+        fir_draft.reviewed_by_officer_id = officer.id
+    elif new_status == CaseStatusEnum.APPROVED:
+        fir_draft.approved_by = officer.label
+        fir_draft.approved_by_officer_id = officer.id
 
     if status_update.notes:
         fir_draft.officer_notes = status_update.notes
@@ -463,6 +476,7 @@ async def delete_case(
         raise HTTPException(status_code=404, detail="Case not found")
 
     ensure_not_approved(db, case_uuid)
+    ensure_not_processing(db, case_uuid)
 
     # Check if case can be deleted (only DRAFT cases)
     if case.status != CaseStatusEnum.DRAFT:

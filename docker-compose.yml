@@ -15,7 +15,9 @@ services:
       DATABASE_URL: sqlite:////app/data/casesync.db
       UPLOAD_DIR: /app/data/uploads
       PDF_OUTPUT_DIR: /app/data/pdfs
-      CORS_ORIGINS: '["http://localhost", "http://localhost:80", "http://frontend"]'
+      # The browser origin of the nginx frontend; the only Origin accepted on
+      # state-changing API requests. Plain HTTP: single-machine use only (README).
+      CORS_ORIGINS: '["http://localhost"]'
       DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
       DEEPGRAM_API_URL: https://api.deepgram.com/v1/listen
       SUPPORTED_LANGUAGES: '["en","hi"]'

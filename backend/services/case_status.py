@@ -8,6 +8,11 @@ The two rules every route that changes a case must apply the same way.
 2. A review is a review of one exact draft text. When the text of a draft is
    changed or replaced, the earlier review (or rejection) no longer applies:
    the document returns to DRAFT and must be reviewed again before approval.
+3. While a case's recording is being processed (processing status queued,
+   transcribing or extracting, as stored), nothing the processing reads or
+   writes is changed: the case is not deleted, its transcript is not
+   corrected, extraction and FIR generation are not run, and no other
+   recording is attached. Refused with 409.
 """
 
 from uuid import UUID
@@ -15,9 +20,13 @@ from uuid import UUID
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from models.models import Case, CaseStatusEnum, FIRDraft
+from models.models import ACTIVE_PROCESSING_STATUSES, Case, CaseStatusEnum, FIRDraft
 
 APPROVED_CASE_MESSAGE = "This case is approved and can no longer be changed."
+PROCESSING_IN_PROGRESS_MESSAGE = (
+    "The recording of this case is still being processed. Wait until processing "
+    "has finished, then try again. Nothing was changed."
+)
 
 
 def is_approved(db: Session, case_id: UUID) -> bool:
@@ -33,16 +42,33 @@ def ensure_not_approved(db: Session, case_id: UUID) -> None:
         raise HTTPException(status_code=400, detail=APPROVED_CASE_MESSAGE)
 
 
+def is_processing(db: Session, case_id: UUID) -> bool:
+    """True if the stored processing status of the case is queued, transcribing or extracting."""
+    status = db.query(Case.processing_status).filter(Case.id == case_id).scalar()
+    return status in ACTIVE_PROCESSING_STATUSES
+
+
+def ensure_not_processing(db: Session, case_id: UUID) -> None:
+    """
+    Refuse a change while the case is being processed (HTTP 409). Reads the
+    persisted status, so it holds whatever process or request queued it.
+    Call after ensure_not_approved (an approved case answers 400).
+    """
+    if is_processing(db, case_id):
+        raise HTTPException(status_code=409, detail=PROCESSING_IN_PROGRESS_MESSAGE)
+
+
 def return_to_draft(db: Session, fir_draft: FIRDraft) -> None:
     """
     Invalidate the earlier review of a draft whose text has changed.
 
     The draft and its case go back to DRAFT and the reviewer's name is
-    cleared: nobody has reviewed the text as it now stands. The caller
-    commits. Never called for an approved case (see ensure_not_approved).
+    cleared (label and officer ID): nobody has reviewed the text as it now
+    stands. The caller commits. Never called for an approved case (see ensure_not_approved).
     """
     fir_draft.status = CaseStatusEnum.DRAFT
     fir_draft.reviewed_by = None
+    fir_draft.reviewed_by_officer_id = None
     case = db.query(Case).filter(Case.id == fir_draft.case_id).first()
     if case is not None:
         case.status = CaseStatusEnum.DRAFT

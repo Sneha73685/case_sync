@@ -493,7 +493,7 @@ def test_correction_cannot_commit_while_the_extraction_holds_the_write_lock(
     """
     import sqlite3
 
-    import routes.ner as ner_route
+    import services.entity_store as entity_store
     from database import SessionLocal, engine
     from services.transcript_versions import create_correction
 
@@ -533,17 +533,19 @@ def test_correction_cannot_commit_while_the_extraction_holds_the_write_lock(
         worker.start()
         observed["correction reached its flush"] = correction_flushing.wait(timeout=10)
 
-    # The store step's version check (after its flush) first waits for the
-    # correction. Bounded, well inside SQLite's 5 s busy timeout. The first
-    # lookup (choosing the source, before any flush) is not delayed.
-    real_lookup = ner_route.get_current_transcript
+    # The store step's version check (after its flush; in
+    # services/entity_store, shared with the processing pipeline) first waits
+    # for the correction. Bounded, well inside SQLite's 5 s busy timeout. The
+    # first lookup (choosing the source, in the route, before any flush) is
+    # not delayed.
+    real_lookup = entity_store.get_current_transcript
 
     def lookup_after_giving_the_correction_a_chance(session, case_uuid):
         if observed and "correction committed before the check" not in observed:
             observed["correction committed before the check"] = correction_done.wait(timeout=1.0)
         return real_lookup(session, case_uuid)
 
-    monkeypatch.setattr(ner_route, "get_current_transcript", lookup_after_giving_the_correction_a_chance)
+    monkeypatch.setattr(entity_store, "get_current_transcript", lookup_after_giving_the_correction_a_chance)
     event.listen(SessionLocal, "after_flush", inside_the_extraction_transaction)
     try:
         response = _extract(client, case_id)

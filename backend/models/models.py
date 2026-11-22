@@ -13,12 +13,14 @@ Tables:
   version extracted from) or added by an officer, with an optional officer
   confirmation against a transcript version
 - CasePersonRole: A role an officer assigned to a case person
+- Officer: An authorised officer who can sign in (0009_officer_auth)
+- OfficerSession: A signed-in session, stored by token hash only
 """
 
 import uuid
 from core.timeutils import utc_now
 from sqlalchemy import (
-    CheckConstraint, Column, DDL, Date, DateTime, Enum, ForeignKey,
+    Boolean, CheckConstraint, Column, DDL, Date, DateTime, Enum, ForeignKey,
     ForeignKeyConstraint, Index, Integer, JSON, String, Text, Time,
     UniqueConstraint, event
 )
@@ -42,6 +44,31 @@ class CaseStatusEnum(str, enum.Enum):
     REVIEWED = "REVIEWED"
     APPROVED = "APPROVED"
     REJECTED = "REJECTED"
+
+
+class ProcessingStatus(str, enum.Enum):
+    """
+    Where the processing of a case's recording stands (cases.processing_status,
+    0010_processing_status). Stored as text and constrained by the database
+    to exactly these values; NULL means "not recorded".
+    """
+    QUEUED = "queued"
+    TRANSCRIBING = "transcribing"
+    EXTRACTING = "extracting"
+    READY = "ready"
+    FAILED = "failed"
+
+
+PROCESSING_STATUSES = tuple(status.value for status in ProcessingStatus)
+
+# A case in one of these is being processed (or waits for it): nothing that
+# the pipeline reads or writes may be changed meanwhile
+# (services/case_status.ensure_not_processing).
+ACTIVE_PROCESSING_STATUSES = (
+    ProcessingStatus.QUEUED.value,
+    ProcessingStatus.TRANSCRIBING.value,
+    ProcessingStatus.EXTRACTING.value,
+)
 
 
 class Case(Base):
@@ -114,6 +141,34 @@ class Case(Base):
     registered_at = Column(
         DateTime, nullable=True,
         comment="Server time of registration; NULL for cases created from audio"
+    )
+
+    # Processing of the recording (0010_processing_status; declared last:
+    # SQLite's ADD COLUMN appends them). Separate from ``status``, the
+    # review workflow. All nullable: NULL means "not recorded", which is the
+    # value of every case that existed before the migration. Nothing infers
+    # them. The CHECK is a column constraint so that create_all() writes the
+    # same column definition as the migration.
+    processing_status = Column(
+        String(16),
+        CheckConstraint(
+            "processing_status IN (" + ", ".join(f"'{s}'" for s in PROCESSING_STATUSES) + ")",
+            name="ck_cases_processing_status_valid",
+        ),
+        nullable=True,
+        comment="queued, transcribing, extracting, ready or failed; NULL = not recorded"
+    )
+    processing_error_code = Column(
+        String(64), nullable=True,
+        comment="Code of the latest processing failure; NULL = none recorded"
+    )
+    processing_updated_at = Column(
+        DateTime, nullable=True,
+        comment="Server time (UTC) of the latest processing status change"
+    )
+    processing_attempts = Column(
+        Integer, nullable=True,
+        comment="Number of times processing was started; NULL = not recorded"
     )
 
     # Relationships
@@ -605,6 +660,32 @@ class FIRDraft(Base):
         comment="Server time (UTC) the draft was approved; NULL = not recorded"
     )
 
+    # Added by 0009_officer_auth (declared last: SQLite's ADD COLUMN appends
+    # them). The authenticated officer behind each recorded action, set by
+    # the server from the signed-in session, never from the request body.
+    # NULL for actions recorded before sign-in existed: their free-text
+    # labels above are kept as unverified history and no officer is inferred
+    # from them. A non-NULL value must name an existing officer: enforced by
+    # the triggers fir_drafts_officer_reference_* (below), because SQLite
+    # cannot add a foreign key to an existing table without rebuilding it. Each mirrors its label: reviewed_by_officer_id is cleared
+    # with reviewed_by when the draft returns to DRAFT; the other two are
+    # kept as history like approved_by and rejected_by.
+    reviewed_by_officer_id = Column(
+        UUID(as_uuid=True),
+        nullable=True,
+        comment="Authenticated officer who reviewed the draft; NULL = none recorded"
+    )
+    approved_by_officer_id = Column(
+        UUID(as_uuid=True),
+        nullable=True,
+        comment="Authenticated officer who approved the draft; NULL = none recorded"
+    )
+    rejected_by_officer_id = Column(
+        UUID(as_uuid=True),
+        nullable=True,
+        comment="Authenticated officer who performed the latest rejection; NULL = none recorded"
+    )
+
     # Relationship back to case
     case = relationship("Case", back_populates="fir_draft")
 
@@ -865,3 +946,138 @@ class CasePersonRole(Base):
 
     def __repr__(self):
         return f"<CasePersonRole(person_id={self.person_id}, role={self.role})>"
+
+
+# ============== Officer authentication (0009_officer_auth) ==============
+
+class Officer(Base):
+    """
+    An authorised officer who can sign in.
+
+    Created only with ``manage_officers.py``; there is no registration
+    endpoint. Officers are deactivated, never deleted (trigger
+    ``officers_reject_delete``), so that drafts and sessions that reference
+    them stay valid. ``badge_id`` is stored trimmed and upper case
+    (``core.security.normalise_badge_id``). ``password_hash`` holds a scrypt
+    hash, never a password.
+    """
+    __tablename__ = "officers"
+    # Names and expressions identical to 0009_officer_auth (a test compares
+    # the model schema with the migrated one).
+    __table_args__ = (
+        UniqueConstraint("badge_id", name="uq_officers_badge_id"),
+        CheckConstraint(
+            "length(badge_id) BETWEEN 1 AND 32 "
+            "AND badge_id = upper(trim(badge_id)) "
+            "AND badge_id NOT GLOB '*[^A-Z0-9/._-]*'",
+            name="ck_officers_badge_id_valid"),
+        CheckConstraint("length(trim(name)) > 0", name="ck_officers_name_valid"),
+        CheckConstraint("length(trim(police_station)) > 0", name="ck_officers_police_station_valid"),
+        CheckConstraint("password_hash LIKE 'scrypt$%'", name="ck_officers_password_hash_format"),
+        CheckConstraint("is_active IN (0, 1)", name="ck_officers_is_active_boolean"),
+        CheckConstraint("failed_login_count >= 0", name="ck_officers_failed_login_count_valid"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    badge_id = Column(String(32), nullable=False,
+                      comment="Unique badge ID, trimmed and upper case")
+    name = Column(String(255), nullable=False)
+    police_station = Column(String(255), nullable=False)
+    password_hash = Column(String(255), nullable=False,
+                           comment="scrypt$N$r$p$salt$hash (core/security.py); never a password")
+    is_active = Column(Boolean, nullable=False, default=True,
+                       comment="Inactive officers cannot sign in; officers are never deleted")
+    failed_login_count = Column(Integer, nullable=False, default=0, server_default="0",
+                                comment="Consecutive failed sign-ins since the last success or lockout")
+    locked_until = Column(DateTime, nullable=True,
+                          comment="Server time (UTC) until which sign-in is refused; NULL = not locked")
+    created_at = Column(DateTime, default=utc_now, nullable=False)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+    last_login_at = Column(DateTime, nullable=True)
+
+    @property
+    def label(self) -> str:
+        """The text recorded in the draft's free-text columns: "Name (BADGE)"."""
+        return f"{self.name} ({self.badge_id})"
+
+    def __repr__(self):
+        # Never the password hash.
+        return f"<Officer(id={self.id}, badge_id={self.badge_id}, active={self.is_active})>"
+
+
+class OfficerSession(Base):
+    """
+    A signed-in browser session. Only the SHA-256 hash of the session token
+    is stored. A session ends at logout, at the absolute ``expires_at``,
+    after the idle limit since ``last_seen_at``, or when its officer is
+    deactivated.
+    """
+    __tablename__ = "officer_sessions"
+    __table_args__ = (
+        ForeignKeyConstraint(["officer_id"], ["officers.id"],
+                             name="fk_officer_sessions_officer", ondelete="RESTRICT"),
+        UniqueConstraint("token_hash", name="uq_officer_sessions_token_hash"),
+        CheckConstraint(
+            "length(token_hash) = 64 AND token_hash NOT GLOB '*[^0-9a-f]*'",
+            name="ck_officer_sessions_token_hash_valid"),
+        CheckConstraint("expires_at > created_at", name="ck_officer_sessions_expiry_valid"),
+        Index("ix_officer_sessions_officer_id", "officer_id"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    officer_id = Column(UUID(as_uuid=True), nullable=False)
+    token_hash = Column(String(64), nullable=False,
+                        comment="SHA-256 hex of the session token; the token is never stored")
+    created_at = Column(DateTime, nullable=False)
+    last_seen_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False,
+                        comment="Absolute expiry (UTC); the idle limit is applied to last_seen_at")
+
+    officer = relationship("Officer")
+
+    def __repr__(self):
+        # Never the token hash.
+        return f"<OfficerSession(id={self.id}, officer_id={self.officer_id})>"
+
+
+# Database-level safeguards (SQLite). Migration 0009_officer_auth creates
+# the same triggers; a test keeps the definitions identical. The reference
+# triggers do the work of foreign keys on the officer columns of fir_drafts.
+_OFFICER_REFERENCE_CONDITION = """\
+WHEN (NEW.reviewed_by_officer_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM officers WHERE id = NEW.reviewed_by_officer_id))
+  OR (NEW.approved_by_officer_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM officers WHERE id = NEW.approved_by_officer_id))
+  OR (NEW.rejected_by_officer_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM officers WHERE id = NEW.rejected_by_officer_id))
+BEGIN
+    SELECT RAISE(ABORT, 'fir draft officer reference must name an existing officer');
+END"""
+
+FIR_DRAFT_TRIGGER_OFFICER_REFERENCE_INSERT = """\
+CREATE TRIGGER fir_drafts_officer_reference_insert
+BEFORE INSERT ON fir_drafts
+""" + _OFFICER_REFERENCE_CONDITION
+
+FIR_DRAFT_TRIGGER_OFFICER_REFERENCE_UPDATE = """\
+CREATE TRIGGER fir_drafts_officer_reference_update
+BEFORE UPDATE OF reviewed_by_officer_id, approved_by_officer_id, rejected_by_officer_id
+ON fir_drafts
+""" + _OFFICER_REFERENCE_CONDITION
+
+OFFICER_TRIGGER_NO_DELETE = """\
+CREATE TRIGGER officers_reject_delete
+BEFORE DELETE ON officers
+BEGIN
+    SELECT RAISE(ABORT, 'officers are deactivated, never deleted');
+END"""
+
+OFFICER_TRIGGERS = {
+    "fir_drafts_officer_reference_insert": FIR_DRAFT_TRIGGER_OFFICER_REFERENCE_INSERT,
+    "fir_drafts_officer_reference_update": FIR_DRAFT_TRIGGER_OFFICER_REFERENCE_UPDATE,
+    "officers_reject_delete": OFFICER_TRIGGER_NO_DELETE,
+}
+
+for _trigger in (FIR_DRAFT_TRIGGER_OFFICER_REFERENCE_INSERT, FIR_DRAFT_TRIGGER_OFFICER_REFERENCE_UPDATE):
+    event.listen(FIRDraft.__table__, "after_create", DDL(_trigger).execute_if(dialect="sqlite"))
+event.listen(Officer.__table__, "after_create", DDL(OFFICER_TRIGGER_NO_DELETE).execute_if(dialect="sqlite"))

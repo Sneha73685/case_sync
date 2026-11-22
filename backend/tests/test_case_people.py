@@ -769,6 +769,9 @@ def test_listing_people_uses_a_fixed_number_of_queries(client, db, make_case):
         def record(*_args):
             statements.append(True)
 
+        # Any pending once-a-minute session refresh (core/auth.py) happens
+        # here, not inside the measured request.
+        assert client.get("/api/auth/me").status_code == 200
         event.listen(engine, "before_cursor_execute", record)
         try:
             assert _people(client, case_id).status_code == 200
@@ -784,7 +787,8 @@ def test_listing_people_uses_a_fixed_number_of_queries(client, db, make_case):
             _assign(client, case_.id, person["id"], "WITNESS")
 
     assert [len(_people(client, c.id).json()["people"]) for c in (small, large)] == [1, 12]
-    assert count_queries(large.id) == count_queries(small.id) <= 4
+    # One of them is the session lookup of the signed-in officer (core/auth.py)
+    assert count_queries(large.id) == count_queries(small.id) <= 5
 
 
 # --- case deletion -------------------------------------------------------------------------------------

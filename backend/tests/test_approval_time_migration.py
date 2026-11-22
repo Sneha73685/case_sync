@@ -21,7 +21,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from migration_support import (
-    APPROVAL_TIME, BACKEND_DIR, HEAD, REASON, REJECTION, config, connect, objects, revision,
+    APPROVAL_TIME, BACKEND_DIR, HEAD, OFFICER_AUTH, OFFICER_TRIGGERS, REASON, REJECTION, config, connect, objects, revision,
     schema, without_version_table,
 )
 
@@ -145,9 +145,11 @@ def test_revision_follows_0007_is_head_and_fits_the_version_table():
     module = _migration_module()
     script = ScriptDirectory.from_config(Config(str(BACKEND_DIR / "alembic.ini")))
 
-    assert module.revision == APPROVAL_TIME == HEAD == "0008_approval_time"
+    assert module.revision == APPROVAL_TIME == "0008_approval_time"
     assert module.down_revision == script.get_revision(REASON).revision
-    assert script.get_heads() == [APPROVAL_TIME]
+    # 0009_officer_auth follows it (test_officer_auth_migration.py)
+    assert script.get_revision(OFFICER_AUTH).down_revision == APPROVAL_TIME
+    assert script.get_heads() == [HEAD]
     assert len(module.revision) <= 32
 
 
@@ -323,7 +325,7 @@ def test_repeated_upgrade_to_head_changes_nothing(at_0007):
 
     command.upgrade(config(at_0007), "head")
 
-    assert revision(at_0007) == [APPROVAL_TIME]
+    assert revision(at_0007) == [HEAD]
     assert (schema(at_0007), _all_rows(at_0007)) == before
 
 
@@ -338,7 +340,10 @@ def test_model_matches_the_migrated_fir_drafts_table(at_0007, tmp_path):
     engine.dispose()
 
     migrated = without_version_table(schema(at_0007))["tables"]["fir_drafts"]
-    assert migrated == schema(reference)["tables"]["fir_drafts"]
+    modelled = schema(reference)["tables"]["fir_drafts"]
+    assert [c[0] for c in modelled["columns"][-3:]] == [  # added by 0009
+        "reviewed_by_officer_id", "approved_by_officer_id", "rejected_by_officer_id"]
+    assert migrated == {**modelled, "columns": modelled["columns"][:-3]}
 
 
 def test_a_fresh_database_reaches_head_through_the_whole_chain(tmp_path):
@@ -346,9 +351,9 @@ def test_a_fresh_database_reaches_head_through_the_whole_chain(tmp_path):
 
     command.upgrade(config(path), "head")
 
-    assert revision(path) == [APPROVAL_TIME]
-    assert _columns(path)[-1] == "approved_at"
-    assert {name for _kind, name in _triggers(path)} == TRIGGERS
+    assert revision(path) == [HEAD]
+    assert _columns(path)[-4] == "approved_at"  # followed by the three 0009 columns
+    assert {name for _kind, name in _triggers(path)} == TRIGGERS | OFFICER_TRIGGERS
 
 
 # --- Downgrade ----------------------------------------------------------------------

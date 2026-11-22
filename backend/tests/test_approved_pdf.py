@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 from reportlab.platypus import Paragraph
 
+from conftest import TEST_OFFICER_LABEL, officer_label
 from core.timeutils import utc_now
 from models.models import Case, CaseStatusEnum, FIRDraft
 from schemas.schemas import FIRDraftResponse
@@ -114,11 +115,43 @@ def build_pdf(content, language="en", **approval):
     return data
 
 
+# Officers acting through the API in these tests, each a separate signed-in
+# officer (conftest.officer_client). The server records the signed-in
+# officer as "Name (BADGE)" (L(name)); the officer_name sent in the request
+# body is ignored. Status changes made without one of these names are made
+# by the default test officer.
+BADGES = {
+    "Synthetic Reviewer": "AP-REVIEWER",
+    "Synthetic Approver": "AP-APPROVER",
+    "Synthetic Rejecter": "AP-REJECTER",
+    "Second Reviewer": "AP-REVIEWER-2",
+    "समीक्षक": "AP-HI-REVIEWER",
+    "निरीक्षक कृष्णा": "AP-HI-APPROVER",
+}
+_officer_client = None
+
+
+def L(name):
+    """The label the server records for the officer called ``name``."""
+    return officer_label(BADGES[name], name)
+
+
+@pytest.fixture(autouse=True)
+def _acting_officers(officer_client):
+    global _officer_client
+    _officer_client = officer_client
+    yield
+    _officer_client = None
+
+
 def set_status(client, case_id, status, officer_name="Synthetic Officer", notes=None):
+    acting = client
+    if officer_name in BADGES:
+        acting = _officer_client(BADGES[officer_name], officer_name)
     body = {"status": status, "officer_name": officer_name}
     if notes is not None:
         body["notes"] = notes
-    return client.put(f"/api/review/status/{case_id}", json=body)
+    return acting.put(f"/api/review/status/{case_id}", json=body)
 
 
 def draft_row(db, case_id):
@@ -214,16 +247,19 @@ def test_approval_sets_approved_at_in_naive_utc(client, db, reviewed):
     assert fir.approved_at is not None
     assert fir.approved_at.tzinfo is None  # stored as naive UTC (D1)
     assert before <= fir.approved_at <= after
-    assert fir.approved_by == "Synthetic Approver"
-    assert fir.reviewed_by == "Synthetic Reviewer"  # the review the approval rests on is kept
+    assert fir.approved_by == L("Synthetic Approver")
+    assert fir.reviewed_by == L("Synthetic Reviewer")  # the review the approval rests on is kept
 
 
-def test_approval_without_an_officer_name_still_records_the_time_but_no_approver(client, db, reviewed):
+def test_approval_without_an_officer_name_records_the_time_and_the_signed_in_officer(
+        client, db, reviewed, test_officer_id):
+    """No name in the request: the approver is still the signed-in officer."""
     assert set_status(client, reviewed.id, "APPROVED", officer_name=None).status_code == 200
 
     fir = draft_row(db, reviewed.id)
     assert fir.approved_at is not None
-    assert fir.approved_by is None
+    assert fir.approved_by == TEST_OFFICER_LABEL
+    assert fir.approved_by_officer_id == test_officer_id
 
 
 def test_api_returns_approved_at_as_utc_with_z(client, db, approved_case):
@@ -296,7 +332,7 @@ def test_approval_after_an_earlier_rejection_records_this_approval(client, db, r
     fir = draft_row(db, reviewed.id)
     assert fir.approved_at >= before
     assert (fir.approved_by, fir.reviewed_by, fir.rejected_by) == (
-        "Synthetic Approver", "Second Reviewer", "Synthetic Rejecter")
+        L("Synthetic Approver"), L("Second Reviewer"), L("Synthetic Rejecter"))
 
 
 def test_later_requests_never_change_approved_at(client, db, approved_case):
@@ -318,7 +354,7 @@ def test_later_requests_never_change_approved_at(client, db, approved_case):
     assert [r.status_code for r in requests[5:]] == [200, 200, 200]
     fir = draft_row(db, case_id)
     assert fir.approved_at == first
-    assert fir.approved_by == "Synthetic Approver"
+    assert fir.approved_by == L("Synthetic Approver")
 
 
 # ============================================================ approved PDF content
@@ -530,11 +566,11 @@ def test_route_passes_the_drafts_own_status_and_approval(client, db, approved_ca
     fir = draft_row(db, approved_case.id)
     kwargs = captured[-1]["kwargs"]
     assert kwargs["status"] == CaseStatusEnum.APPROVED
-    assert kwargs["approved_by"] == "Synthetic Approver"
+    assert kwargs["approved_by"] == L("Synthetic Approver")
     assert kwargs["approved_at"] == fir.approved_at
     block = block_from(captured[-1]["elements"])
     assert block[0] == "Status: APPROVED"
-    assert block[1] == "Approved by: Synthetic Approver"
+    assert block[1] == f"Approved by: {L('Synthetic Approver')}"
     assert block[2].endswith(" UTC") and "Not recorded" not in block[2]
     assert EN_NOTICE not in text_from(captured[-1]["elements"])
 
@@ -549,7 +585,7 @@ def test_route_for_a_hindi_approved_case(client, db, make_case, captured):
 
     assert response.status_code == 200
     block = block_from(captured[-1]["elements"])
-    assert block[:2] == ["Status: APPROVED", "Approved by: निरीक्षक कृष्णा"]
+    assert block[:2] == ["Status: APPROVED", f"Approved by: {L('निरीक्षक कृष्णा')}"]
     assert HI_NOTICE not in text_from(captured[-1]["elements"])
 
 
@@ -567,18 +603,26 @@ def test_route_for_unapproved_drafts_has_no_approval_block(client, drafted, capt
 
 
 def test_no_other_attribution_is_used_when_the_approver_is_missing(client, db, reviewed, captured):
-    """Approved without a name: reviewer, rejecter and notes are never shown as the approver."""
+    """
+    Approved with no approver recorded (as a draft approved before sign-in
+    existed may be): reviewer, rejecter and notes are never shown as the
+    approver. An approval through the API always records the signed-in
+    officer, so the missing approver is set up directly in the database.
+    """
     assert set_status(client, reviewed.id, "REJECTED", "Synthetic Rejecter", "Synthetic reason.").status_code == 200
     assert set_status(client, reviewed.id, "DRAFT").status_code == 200
     assert set_status(client, reviewed.id, "REVIEWED", "Synthetic Reviewer").status_code == 200
     assert set_status(client, reviewed.id, "APPROVED", officer_name=None,
                       notes="Approval note by Synthetic Noter.").status_code == 200
+    fir = draft_row(db, reviewed.id)
+    fir.approved_by, fir.approved_by_officer_id = None, None
+    db.commit()
 
     assert client.get(f"/api/pdf/generate/{reviewed.id}").status_code == 200
 
     block = block_from(captured[-1]["elements"])
     assert block[1] == "Approved by: Not recorded"
-    for name in ("Synthetic Rejecter", "Synthetic Reviewer", "Synthetic Noter"):
+    for name in ("Synthetic Rejecter", "Synthetic Reviewer", "Synthetic Noter", TEST_OFFICER_LABEL):
         assert name not in " ".join(block)
 
 

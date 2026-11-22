@@ -38,6 +38,10 @@ class FakeResponse:
 class FakeSession:
     calls = []
 
+    def __init__(self, *args, **kwargs):
+        # The service passes its explicit request timeout (timeout=...)
+        pass
+
     async def __aenter__(self):
         return self
 
@@ -229,7 +233,7 @@ def test_no_endpoint_takes_sensitive_text_as_a_url_parameter(client):
         "complainant_name", "complainant_address", "officer_name", "person_names",
         "author_label", "reason", "correction_reason",
     }
-    schema = client.get("/openapi.json").json()
+    schema = client.app.openapi()
     checked = 0
     for path, operations in schema["paths"].items():
         for method, operation in operations.items():

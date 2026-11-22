@@ -101,13 +101,38 @@ def fir_case(client, make_case):
 
 # ---------------------------------------------------------------- audio processing
 
+def assert_background_failure_disclosed_nothing(client, response, caplog):
+    """
+    Processing runs in the background: the upload answers 202 and the failure
+    is recorded on the case as a stable code with a fixed message. Neither
+    answer nor the logs carry the exception text; the log names the type and
+    code location once.
+    """
+    from services.pipeline import PROCESSING_ERROR_MESSAGES
+
+    assert response.status_code == 202
+    status = client.get(f"/api/cases/{response.json()['case_id']}/processing")
+    assert status.status_code == 200
+    assert (status.json()["processing_status"], status.json()["processing_error_code"]) == (
+        "failed", "internal")
+    assert status.json()["processing_error_message"] == PROCESSING_ERROR_MESSAGES["internal"]
+    for fragment in SECRET_FRAGMENTS + ("SyntheticFailure",):
+        assert fragment not in response.text + status.text, fragment
+
+    logs = app_logs(caplog)
+    for fragment in SECRET_FRAGMENTS:
+        assert fragment not in logs, fragment
+    assert len(error_records(caplog)) == 1, logs
+    assert "SyntheticFailure at " in logs
+    assert "test_error_disclosure.py" in logs
+
+
 def test_audio_processing_failure_is_generic(client, db, monkeypatch, caplog, debug):
     from models.models import Case
     from services.whisper_service import whisper_service
 
     monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
     monkeypatch.setattr(whisper_service, "transcribe", async_boom)
-    files_before = set(os.listdir(settings.UPLOAD_DIR))
     cases_before = db.query(Case).count()
 
     with caplog.at_level(logging.DEBUG):
@@ -116,26 +141,25 @@ def test_audio_processing_failure_is_generic(client, db, monkeypatch, caplog, de
             files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
         )
 
-    assert_generic_500(response, caplog, "Audio processing failed due to an internal error.")
+    assert_background_failure_disclosed_nothing(client, response, caplog)
     assert "dg-synthetic-key-not-real" not in response.text + app_logs(caplog)
-    # Cleanup and rollback still happen
-    assert set(os.listdir(settings.UPLOAD_DIR)) == files_before
+    # The failed case and its recording are kept, for a retry
     db.expire_all()
-    assert db.query(Case).count() == cases_before
+    assert db.query(Case).count() == cases_before + 1
+    client.delete(f"/api/review/case/{response.json()['case_id']}")
 
 
 def test_audio_database_failure_is_generic_and_cleans_up(client, monkeypatch, caplog, debug):
-    """Failure after transcription (while saving) - upstream text must not leak either."""
+    """Failure after transcription (while storing it) - upstream text must not leak either."""
+    import services.pipeline as pipeline
     from services.whisper_service import whisper_service
-    import routes.upload as upload_routes
 
     async def fake_transcribe(path, language=None):
         return {"text": "Zubeida Marfatia synthetic transcript", "language": "en", "duration": 1.0}
 
     monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
     monkeypatch.setattr(whisper_service, "transcribe", fake_transcribe)
-    monkeypatch.setattr(upload_routes, "Transcript", boom)
-    files_before = set(os.listdir(settings.UPLOAD_DIR))
+    monkeypatch.setattr(pipeline, "new_original_transcript", boom)
 
     with caplog.at_level(logging.DEBUG):
         response = client.post(
@@ -143,8 +167,10 @@ def test_audio_database_failure_is_generic_and_cleans_up(client, monkeypatch, ca
             files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
         )
 
-    assert_generic_500(response, caplog, "Audio processing failed due to an internal error.")
-    assert set(os.listdir(settings.UPLOAD_DIR)) == files_before
+    assert_background_failure_disclosed_nothing(client, response, caplog)
+    transcript = client.get(f"/api/upload/transcript/{response.json()['case_id']}")
+    assert transcript.status_code == 404  # nothing of the result was stored
+    client.delete(f"/api/review/case/{response.json()['case_id']}")
 
 
 # ---------------------------------------------------------------- entity extraction
@@ -329,7 +355,10 @@ def test_every_route_returns_only_the_generic_body_on_an_unexpected_failure(capl
     def broken_database():
         raise SyntheticFailure(SECRET_MESSAGE)
 
-    strict_client = TestClient(app, raise_server_exceptions=True)
+    # From an allowed frontend origin, so that state-changing requests reach
+    # their route (and its database dependency) instead of the Origin check.
+    strict_client = TestClient(app, raise_server_exceptions=True,
+                               headers={"Origin": "http://localhost:5173"})
     app.dependency_overrides[get_db] = broken_database
     try:
         for method, path in routes:

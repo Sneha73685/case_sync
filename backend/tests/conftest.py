@@ -64,6 +64,21 @@ def _isolation(monkeypatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _fresh_processing_lock(monkeypatch):
+    """
+    A new processing lock for every test (services/pipeline.PROCESSING_LOCK).
+    asyncio binds a lock to the event loop that first waits on it, and test
+    clients and asyncio.run() each use their own loop; the server has one.
+    """
+    import asyncio
+
+    from services import pipeline
+
+    monkeypatch.setattr(pipeline, "PROCESSING_LOCK", asyncio.Lock())
+    yield
+
+
 TEST_DATABASE_URL = f"sqlite:///{TEST_ROOT / 'test.db'}"
 
 
@@ -84,11 +99,101 @@ def _schema_at_head():
     yield
 
 
+# A frontend origin from the default CORS_ORIGINS: state-changing API
+# requests without an allowed Origin header are refused (core/auth.py).
+TEST_ORIGIN = "http://localhost:5173"
+
+# The synthetic officer every authenticated test client signs in as. The
+# password exists only in this test run's temporary database.
+TEST_OFFICER_BADGE = "TEST-0001"
+TEST_OFFICER_NAME = "Test Officer"
+TEST_OFFICER_STATION = "Test Station"
+TEST_OFFICER_PASSWORD = "synthetic-test-password-1"
+TEST_OFFICER_LABEL = f"{TEST_OFFICER_NAME} ({TEST_OFFICER_BADGE})"
+
+
+def create_officer(badge, password, name="Synthetic Officer", station="Synthetic Station",
+                   active=True):
+    """Insert a synthetic officer into the temporary test database; returns its id."""
+    from core.security import hash_password
+    from core.timeutils import utc_now
+    from database import SessionLocal
+    from models.models import Officer
+
+    with SessionLocal() as session:
+        now = utc_now()
+        officer = Officer(
+            badge_id=badge, name=name, police_station=station,
+            password_hash=hash_password(password), is_active=active,
+            failed_login_count=0, created_at=now, updated_at=now,
+        )
+        session.add(officer)
+        session.commit()
+        return officer.id
+
+
 @pytest.fixture(scope="session")
-def client(_schema_at_head):
+def test_officer_id(_schema_at_head):
+    """The id of the synthetic officer the authenticated client signs in as."""
+    return create_officer(TEST_OFFICER_BADGE, TEST_OFFICER_PASSWORD,
+                          name=TEST_OFFICER_NAME, station=TEST_OFFICER_STATION)
+
+
+def sign_in(test_client, badge=TEST_OFFICER_BADGE, password=TEST_OFFICER_PASSWORD):
+    response = test_client.post("/api/auth/login", json={"badge_id": badge, "password": password})
+    assert response.status_code == 200, response.text
+    return response
+
+
+@pytest.fixture(scope="session")
+def client(_schema_at_head, test_officer_id):
+    """A test client signed in as the synthetic test officer."""
     from main import app
 
-    with TestClient(app, raise_server_exceptions=False) as test_client:
+    with TestClient(app, raise_server_exceptions=False,
+                    headers={"Origin": TEST_ORIGIN}) as test_client:
+        sign_in(test_client)
+        yield test_client
+
+
+def officer_label(badge, name=None):
+    """The label the server records for an officer created by officer_client."""
+    return f"{name or 'Officer ' + badge} ({badge})"
+
+
+@pytest.fixture(scope="session")
+def officer_client(_schema_at_head):
+    """
+    ``officer_client(badge, name=None)``: a test client signed in as another
+    synthetic officer (created on first use, then reused for the session),
+    for tests in which several officers act on one case. Its recorded label
+    is ``officer_label(badge, name)``.
+    """
+    import contextlib
+
+    from main import app
+
+    clients = {}
+    with contextlib.ExitStack() as stack:
+        def _client(badge, name=None):
+            if badge not in clients:
+                create_officer(badge, TEST_OFFICER_PASSWORD, name=name or f"Officer {badge}")
+                test_client = stack.enter_context(TestClient(
+                    app, raise_server_exceptions=False, headers={"Origin": TEST_ORIGIN}))
+                sign_in(test_client, badge)
+                clients[badge] = test_client
+            return clients[badge]
+
+        yield _client
+
+
+@pytest.fixture()
+def anon_client(_schema_at_head):
+    """A test client with an allowed Origin but no session."""
+    from main import app
+
+    with TestClient(app, raise_server_exceptions=False,
+                    headers={"Origin": TEST_ORIGIN}) as test_client:
         yield test_client
 
 

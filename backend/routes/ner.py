@@ -7,7 +7,6 @@ import logging
 from datetime import datetime
 from uuid import UUID
 from fastapi import APIRouter, HTTPException, Depends
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from database import get_db
@@ -17,8 +16,9 @@ from schemas.schemas import (
 )
 from services.ner_service import ner_service
 from services.entity_provenance import entity_response
+from services.entity_store import ConcurrentExtractionError, TranscriptChangedError, store_extraction
 from services.transcript_versions import get_current_transcript
-from services.case_status import ensure_not_approved
+from services.case_status import ensure_not_approved, ensure_not_processing
 from core.errors import internal_error
 from core.timeutils import utc_now
 
@@ -91,6 +91,7 @@ async def extract_entities(
         raise HTTPException(status_code=404, detail="Case not found")
 
     ensure_not_approved(db, case_uuid)
+    ensure_not_processing(db, case_uuid)
 
     # The exact version extracted from: the current one (highest version
     # number). Its id is what the result is checked against and stored with.
@@ -128,13 +129,9 @@ def _store_extraction(db: Session, case_uuid: UUID, source_id: UUID,
                       extracted: dict, extracted_at: datetime) -> Entity:
     """
     Store an extraction result with its provenance, in one transaction, only
-    if ``source_id`` is still the current transcript version.
-
-    The entity row is written (flushed) first and the current version is
-    checked afterwards, inside the same transaction. On SQLite the flush
-    takes the database write lock, so no correction can be committed
-    between the check and the commit: a correction stored at any time
-    during the extraction is seen here, and the result is then discarded.
+    if ``source_id`` is still the current transcript version
+    (services/entity_store.store_extraction, shared with the processing
+    pipeline), and turn its refusals into HTTP answers.
 
     Refused, storing nothing:
     - 409 when the transcript changed while the extraction ran;
@@ -144,43 +141,13 @@ def _store_extraction(db: Session, case_uuid: UUID, source_id: UUID,
     Any other failure, including any integrity error while updating an
     existing row, is rolled back and reported as a generic 500.
     """
-    inserting = False
     try:
-        entity = db.query(Entity).filter(Entity.case_id == case_uuid).first()
-        inserting = entity is None
-        if inserting:
-            entity = Entity(case_id=case_uuid)
-            db.add(entity)
-
-        entity.person_names = extracted['person_names']
-        entity.locations = extracted['locations']
-        entity.dates = extracted['dates']
-        entity.incident = extracted['incident']
-        entity.raw_entities = extracted.get('raw_entities', [])
-        entity.source_transcript_id = source_id
-        entity.extracted_at = extracted_at
-
-        db.flush()
-
-        current = get_current_transcript(db, case_uuid)
-        if current is None or current.id != source_id:
-            db.rollback()
-            raise HTTPException(status_code=409, detail=TRANSCRIPT_CHANGED_MESSAGE)
-
-        db.commit()
-    except HTTPException:
-        raise
-    except IntegrityError as e:
-        db.rollback()
-        # Only the expected conflict is a 409: this request was inserting
-        # the first row and another request has stored the case's row in
-        # the meantime. Anything else (an update, or for example the case
-        # deleted meanwhile) is not a concurrency conflict.
-        if inserting and db.query(Entity.id).filter(Entity.case_id == case_uuid).first() is not None:
-            raise HTTPException(status_code=409, detail=CONCURRENT_EXTRACTION_MESSAGE) from None
-        raise internal_error(logger, "Entity extraction", e)
+        entity = store_extraction(db, case_uuid, source_id, extracted, extracted_at)
+    except TranscriptChangedError:
+        raise HTTPException(status_code=409, detail=TRANSCRIPT_CHANGED_MESSAGE) from None
+    except ConcurrentExtractionError:
+        raise HTTPException(status_code=409, detail=CONCURRENT_EXTRACTION_MESSAGE) from None
     except Exception as e:
-        db.rollback()
         raise internal_error(logger, "Entity extraction", e)
 
     db.refresh(entity)
@@ -241,6 +208,7 @@ async def update_entities(
         raise HTTPException(status_code=400, detail="Invalid case ID format")
 
     ensure_not_approved(db, case_uuid)
+    ensure_not_processing(db, case_uuid)
 
     # Query entities
     entity = db.query(Entity).filter(Entity.case_id == case_uuid).first()
@@ -288,6 +256,7 @@ async def delete_entities(
         raise HTTPException(status_code=400, detail="Invalid case ID format")
 
     ensure_not_approved(db, case_uuid)
+    ensure_not_processing(db, case_uuid)
 
     # Query and delete entities
     entity = db.query(Entity).filter(Entity.case_id == case_uuid).first()

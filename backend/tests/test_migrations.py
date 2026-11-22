@@ -16,7 +16,7 @@ from sqlalchemy import create_engine, inspect, text
 
 from migration_support import (
     APP_TABLES, BACKEND_DIR, BASELINE, BASELINE_DDL, HEAD, PEOPLE, PROVENANCE, REGISTRATION,
-    APPROVAL_TIME, REASON, REJECTION, TRANSCRIPT_VERSIONS,
+    APPROVAL_TIME, OFFICER_AUTH, PROCESSING_STATUS, REASON, REJECTION, TRANSCRIPT_VERSIONS,
     build_legacy_database as _build_legacy_database,
     config as _config,
     revision as _revision,
@@ -56,7 +56,9 @@ def test_history_is_one_line_starting_at_the_baseline():
 
     assert script.get_bases() == [BASELINE]
     assert script.get_revision(BASELINE).down_revision is None
-    assert script.get_heads() == [APPROVAL_TIME]
+    assert script.get_heads() == [PROCESSING_STATUS]
+    assert script.get_revision(PROCESSING_STATUS).down_revision == OFFICER_AUTH
+    assert script.get_revision(OFFICER_AUTH).down_revision == APPROVAL_TIME
     assert script.get_revision(APPROVAL_TIME).down_revision == REASON
     assert script.get_revision(REASON).down_revision == REJECTION
     assert script.get_revision(REJECTION).down_revision == PEOPLE
@@ -65,7 +67,7 @@ def test_history_is_one_line_starting_at_the_baseline():
     assert script.get_revision(PROVENANCE).down_revision == TRANSCRIPT_VERSIONS
     assert script.get_revision(TRANSCRIPT_VERSIONS).down_revision == BASELINE
     assert [rev.revision for rev in script.walk_revisions()] == [
-        APPROVAL_TIME, REASON, REJECTION, PEOPLE, REGISTRATION, PROVENANCE, TRANSCRIPT_VERSIONS,
+        PROCESSING_STATUS, OFFICER_AUTH, APPROVAL_TIME, REASON, REJECTION, PEOPLE, REGISTRATION, PROVENANCE, TRANSCRIPT_VERSIONS,
         BASELINE]
 
 

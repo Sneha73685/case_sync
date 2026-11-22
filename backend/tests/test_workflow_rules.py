@@ -13,7 +13,12 @@ Everything here is synthetic and runs on the isolated test database.
 
 import pytest
 
+from conftest import TEST_OFFICER_LABEL, officer_label
 from models.models import Case, CaseStatusEnum, Entity, FIRDraft, Transcript
+
+# The reviewer of reviewed_case: the officer the default client signs in as.
+# Officer names sent in request bodies below are ignored by the server.
+OFFICER_A = TEST_OFFICER_LABEL
 
 APPROVED_DETAIL = {"detail": "This case is approved and can no longer be changed."}
 REGISTRATION_COLUMNS = (
@@ -107,6 +112,7 @@ PROHIBITED_ON_APPROVED = {
         f"/api/review/case/{i}", json={"district": "Changed District"}),
     "recording upload to the case": lambda c, i: c.post(
         f"/api/upload/audio/{i}", files={"file": ("synthetic.wav", b"synthetic audio", "audio/wav")}),
+    "processing retry": lambda c, i: c.post(f"/api/cases/{i}/retry"),
 }
 
 
@@ -206,6 +212,8 @@ def test_every_mutating_route_is_covered_by_the_approval_tests(client):
         ("post", "/api/upload/audio"),              # creates a new case
         ("post", "/api/review/cases"),              # registers a new case
         ("put", "/api/review/status/{case_id}"),    # refused by the transition rules, tested above
+        ("post", "/api/auth/login"),                # belongs to no case (test_auth.py)
+        ("post", "/api/auth/logout"),               # belongs to no case (test_auth.py)
     }
     covered = {
         ("put", "/api/upload/transcript/{case_id}"),
@@ -222,6 +230,7 @@ def test_every_mutating_route_is_covered_by_the_approval_tests(client):
         ("delete", "/api/pdf/{case_id}"),
         ("patch", "/api/review/case/{case_id}"),
         ("post", "/api/upload/audio/{case_id}"),
+        ("post", "/api/cases/{case_id}/retry"),
         # People routes need a person: their approval locks are tested in
         # tests/test_case_people.py (test_approved_case_people_cannot_be_changed)
         ("post", "/api/people/{case_id}"),
@@ -232,7 +241,7 @@ def test_every_mutating_route_is_covered_by_the_approval_tests(client):
         ("delete", "/api/people/{case_id}/{person_id}/roles/{role}"),
         ("post", "/api/people/{case_id}/{person_id}/confirm"),
     }
-    schema = client.get("/openapi.json").json()
+    schema = client.app.openapi()
     mutating = {
         (method, path)
         for path, operations in schema["paths"].items()
@@ -298,7 +307,7 @@ def test_saving_unchanged_text_keeps_the_review(client, db, reviewed_case, route
     )
 
     assert response.status_code == 200
-    assert response.json()["reviewed_by"] == "Synthetic Officer"
+    assert response.json()["reviewed_by"] == OFFICER_A
     assert statuses(db, reviewed_case.id) == ("REVIEWED", "REVIEWED")
 
 
@@ -364,8 +373,11 @@ def draft_row(db, case_id):
     return db.query(FIRDraft).filter(FIRDraft.case_id == case_id).one()
 
 
-def test_review_records_the_reviewer(client, db, reviewed_case):
-    assert draft_row(db, reviewed_case.id).reviewed_by == "Synthetic Officer"
+def test_review_records_the_reviewer(client, db, reviewed_case, test_officer_id):
+    """The signed-in officer, not the name sent in the request body."""
+    draft = draft_row(db, reviewed_case.id)
+    assert draft.reviewed_by == OFFICER_A
+    assert draft.reviewed_by_officer_id == test_officer_id
 
 
 def test_returning_a_reviewed_draft_to_draft_clears_the_reviewer(client, db, reviewed_case):
@@ -377,6 +389,7 @@ def test_returning_a_reviewed_draft_to_draft_clears_the_reviewer(client, db, rev
     assert response.status_code == 200
     draft = draft_row(db, reviewed_case.id)
     assert draft.reviewed_by is None
+    assert draft.reviewed_by_officer_id is None
     assert draft.officer_notes == "Synthetic note."      # unrelated metadata is kept
     assert statuses(db, reviewed_case.id) == ("DRAFT", "DRAFT")
     assert client.get(f"/api/fir/draft/{reviewed_case.id}").json()["reviewed_by"] is None
@@ -385,57 +398,68 @@ def test_returning_a_reviewed_draft_to_draft_clears_the_reviewer(client, db, rev
 def test_returning_a_rejected_draft_to_draft_clears_the_reviewer(client, db, reviewed_case):
     assert set_status(client, reviewed_case.id, "REJECTED").status_code == 200
     # While rejected, the name still says who reviewed and rejected it
-    assert draft_row(db, reviewed_case.id).reviewed_by == "Synthetic Officer"
+    assert draft_row(db, reviewed_case.id).reviewed_by == OFFICER_A
     assert statuses(db, reviewed_case.id) == ("REJECTED", "REJECTED")
 
     assert set_status(client, reviewed_case.id, "DRAFT").status_code == 200
 
     assert draft_row(db, reviewed_case.id).reviewed_by is None
+    assert draft_row(db, reviewed_case.id).reviewed_by_officer_id is None
     assert statuses(db, reviewed_case.id) == ("DRAFT", "DRAFT")
 
 
-def test_a_new_review_records_the_new_reviewer(client, db, reviewed_case):
+def test_a_new_review_records_the_new_reviewer(client, db, reviewed_case, officer_client):
     set_status(client, reviewed_case.id, "DRAFT")
+    second = officer_client("WF-SECOND", "Second Officer")
 
-    response = client.put(
+    response = second.put(
         f"/api/review/status/{reviewed_case.id}",
-        json={"status": "REVIEWED", "officer_name": "Second Officer"},
-    )
-
-    assert response.status_code == 200
-    assert draft_row(db, reviewed_case.id).reviewed_by == "Second Officer"
-
-
-def test_approval_keeps_the_reviewer_and_records_the_approver(client, db, reviewed_case):
-    response = client.put(
-        f"/api/review/status/{reviewed_case.id}",
-        json={"status": "APPROVED", "officer_name": "Approving Officer"},
+        json={"status": "REVIEWED", "officer_name": "Spoofed Name"},
     )
 
     assert response.status_code == 200
     draft = draft_row(db, reviewed_case.id)
-    assert draft.reviewed_by == "Synthetic Officer"
-    assert draft.approved_by == "Approving Officer"
+    assert draft.reviewed_by == officer_label("WF-SECOND", "Second Officer")
+    assert str(draft.reviewed_by_officer_id) == second.get("/api/auth/me").json()["id"]
+
+
+def test_approval_keeps_the_reviewer_and_records_the_approver(
+        client, db, reviewed_case, officer_client, test_officer_id):
+    approver = officer_client("WF-APPROVER", "Approving Officer")
+    response = approver.put(
+        f"/api/review/status/{reviewed_case.id}",
+        json={"status": "APPROVED", "officer_name": "Spoofed Name"},
+    )
+
+    assert response.status_code == 200
+    draft = draft_row(db, reviewed_case.id)
+    assert draft.reviewed_by == OFFICER_A
+    assert draft.reviewed_by_officer_id == test_officer_id
+    assert draft.approved_by == officer_label("WF-APPROVER", "Approving Officer")
+    assert str(draft.approved_by_officer_id) == approver.get("/api/auth/me").json()["id"]
     assert statuses(db, reviewed_case.id) == ("APPROVED", "APPROVED")
 
 
 def test_rejection_by_another_officer_records_the_rejecter_and_keeps_the_reviewer(
-        client, db, reviewed_case):
+        client, db, reviewed_case, officer_client):
     """Officer A reviewed the draft; officer B rejects it. Both are recorded, separately."""
     before = client.get(f"/api/fir/draft/{reviewed_case.id}").json()
-    assert before["reviewed_by"] == "Synthetic Officer"  # officer A
+    assert before["reviewed_by"] == OFFICER_A  # officer A
+    rejecter = officer_client("WF-REJECTER", "Rejecting Officer")
+    officer_b = officer_label("WF-REJECTER", "Rejecting Officer")
 
-    response = client.put(
+    response = rejecter.put(
         f"/api/review/status/{reviewed_case.id}",
-        json={"status": "REJECTED", "officer_name": "Rejecting Officer",
+        json={"status": "REJECTED", "officer_name": "Spoofed Name",
               "notes": "Rejected: synthetic reason."},
     )
 
     assert response.status_code == 200
     after = client.get(f"/api/fir/draft/{reviewed_case.id}").json()
     assert after["status"] == "REJECTED"
-    assert after.get("rejected_by") == "Rejecting Officer"  # officer B
-    assert after["reviewed_by"] == "Synthetic Officer"     # officer A, not overwritten
+    assert after.get("rejected_by") == officer_b  # officer B
+    assert after["rejected_by_officer_id"] == rejecter.get("/api/auth/me").json()["id"]
+    assert after["reviewed_by"] == OFFICER_A      # officer A, not overwritten
     assert after["approved_by"] is None
     assert after["officer_notes"] == "Rejected: synthetic reason."
     # Nothing else about the draft changes
@@ -443,7 +467,7 @@ def test_rejection_by_another_officer_records_the_rejecter_and_keeps_the_reviewe
         assert after[key] == before[key], key
     draft = draft_row(db, reviewed_case.id)
     assert (draft.rejected_by, draft.reviewed_by, draft.approved_by) == (
-        "Rejecting Officer", "Synthetic Officer", None)
+        officer_b, OFFICER_A, None)
     assert statuses(db, reviewed_case.id) == ("REJECTED", "REJECTED")
 
 
@@ -453,48 +477,60 @@ def attribution(db, case_id):
 
 
 def test_rejection_attribution_is_kept_as_history_and_names_only_its_own_rejection(
-        client, db, reviewed_case):
+        client, db, reviewed_case, officer_client):
     case_id = reviewed_case.id
 
-    def review_by(officer):
-        assert client.put(f"/api/review/status/{case_id}",
-                          json={"status": "REVIEWED", "officer_name": officer}).status_code == 200
+    def acting(key):
+        return officer_client(f"WF-{key}")
 
-    def reject_by(officer=None):
-        body = {"status": "REJECTED", **({"officer_name": officer} if officer else {})}
-        assert client.put(f"/api/review/status/{case_id}", json=body).status_code == 200
+    def label(key):
+        return officer_label(f"WF-{key}")
 
-    reject_by("Officer B")
-    assert attribution(db, case_id) == ("REJECTED", "Synthetic Officer", "Officer B", None)
+    def review_by(key):
+        # A different name in the body is ignored: the signed-in officer is recorded
+        assert acting(key).put(f"/api/review/status/{case_id}",
+                               json={"status": "REVIEWED", "officer_name": "Spoofed"}).status_code == 200
+
+    def reject_by(key):
+        assert acting(key).put(f"/api/review/status/{case_id}",
+                               json={"status": "REJECTED"}).status_code == 200
+
+    reject_by("B")
+    assert attribution(db, case_id) == ("REJECTED", OFFICER_A, label("B"), None)
 
     # Back to DRAFT: the review is cleared, the rejection is kept as history
     assert set_status(client, case_id, "DRAFT").status_code == 200
-    assert attribution(db, case_id) == ("DRAFT", None, "Officer B", None)
+    assert attribution(db, case_id) == ("DRAFT", None, label("B"), None)
 
     # A second rejection, by another officer, names that officer only
-    review_by("Officer C")
-    reject_by("Officer D")
-    assert attribution(db, case_id) == ("REJECTED", "Officer C", "Officer D", None)
+    review_by("C")
+    reject_by("D")
+    assert attribution(db, case_id) == ("REJECTED", label("C"), label("D"), None)
 
-    # A rejection that names nobody does not credit the earlier rejecter
+    # The reviewer rejecting it themselves: the earlier rejecter is not credited
     assert set_status(client, case_id, "DRAFT").status_code == 200
-    review_by("Officer C")
-    reject_by()
-    assert attribution(db, case_id) == ("REJECTED", "Officer C", None, None)
+    review_by("C")
+    reject_by("C")
+    assert attribution(db, case_id) == ("REJECTED", label("C"), label("C"), None)
 
     # Rejected by E, then edited: back to DRAFT, rejection kept
     assert set_status(client, case_id, "DRAFT").status_code == 200
-    review_by("Officer C")
-    reject_by("Officer E")
+    review_by("C")
+    reject_by("E")
     assert client.put(f"/api/fir/draft/{case_id}", json={"content": "Synthetic edit."}).status_code == 200
-    assert attribution(db, case_id) == ("DRAFT", None, "Officer E", None)
+    assert attribution(db, case_id) == ("DRAFT", None, label("E"), None)
+    assert draft_row(db, case_id).reviewed_by_officer_id is None
 
     # A new review and approval record their own officers and keep the rejection history
-    review_by("Officer F")
-    assert client.put(f"/api/review/status/{case_id}",
-                      json={"status": "APPROVED", "officer_name": "Officer G"}).status_code == 200
-    assert attribution(db, case_id) == ("APPROVED", "Officer F", "Officer E", "Officer G")
-    assert client.get(f"/api/fir/draft/{case_id}").json()["rejected_by"] == "Officer E"
+    review_by("F")
+    assert acting("G").put(f"/api/review/status/{case_id}",
+                           json={"status": "APPROVED", "officer_name": "Spoofed"}).status_code == 200
+    assert attribution(db, case_id) == ("APPROVED", label("F"), label("E"), label("G"))
+    body = client.get(f"/api/fir/draft/{case_id}").json()
+    assert body["rejected_by"] == label("E")
+    me = {key: acting(key).get("/api/auth/me").json()["id"] for key in "EFG"}
+    assert (body["reviewed_by_officer_id"], body["rejected_by_officer_id"],
+            body["approved_by_officer_id"]) == (me["F"], me["E"], me["G"])
 
 
 @pytest.mark.parametrize("status", ["DRAFT", "REVIEWED", "REJECTED"])

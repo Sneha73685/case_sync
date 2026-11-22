@@ -8,7 +8,7 @@ Indian law enforcement FIR (First Information Report) generation.
 Pipeline: Audio Input → Whisper ASR → BERT NER → FIR Draft → Officer Review → PDF Output
 """
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
@@ -17,10 +17,13 @@ import time
 
 from core.config import settings
 from core.errors import INTERNAL_ERROR_MESSAGE, describe_error_location
-from database import SchemaRevisionError, schema_error_message, verify_schema_revision
+from core.auth import ORIGIN_REFUSED_MESSAGE, current_officer, origin_allowed
+from database import (
+    SchemaRevisionError, SessionLocal, schema_error_message, verify_schema_revision,
+)
 
 # Import routers
-from routes import upload, ner, fir, review, pdf, people
+from routes import auth, cases, upload, ner, fir, review, pdf, people
 from services.whisper_service import whisper_service
 
 logging.basicConfig(
@@ -28,6 +31,46 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s"
 )
 logger = logging.getLogger("casesync")
+
+
+def _warn_if_no_active_officer() -> None:
+    """Nobody can sign in until an officer exists; say so once at startup."""
+    from models.models import Officer
+
+    try:
+        with SessionLocal() as db:
+            active = db.query(Officer).filter(Officer.is_active.is_(True)).count()
+    except Exception as exc:
+        logger.warning(
+            "Could not count active officers: %s at %s",
+            type(exc).__name__, describe_error_location(exc)
+        )
+        return
+    if not active:
+        logger.warning(
+            "No active officer exists, so nobody can sign in. Create one with "
+            "`python manage_officers.py create` from backend/."
+        )
+
+
+def _recover_interrupted_processing() -> None:
+    """
+    Background processing does not survive a restart: cases left queued,
+    transcribing or extracting are marked failed / interrupted, so that the
+    officer sees them as failed and can retry them (services/pipeline.py).
+    """
+    from services.pipeline import recover_interrupted
+
+    try:
+        marked = recover_interrupted()
+    except Exception as exc:
+        logger.error(
+            "Recovering interrupted processing failed: %s at %s",
+            type(exc).__name__, describe_error_location(exc)
+        )
+        return
+    if marked:
+        logger.warning("%d case(s) left in processing were marked failed (interrupted).", marked)
 
 
 @asynccontextmanager
@@ -57,6 +100,8 @@ async def lifespan(app: FastAPI):
         )
         raise RuntimeError("Database schema check failed; see the application log.") from None
     logger.info("Database schema is at revision %s.", revision)
+    _warn_if_no_active_officer()
+    _recover_interrupted_processing()
     logger.info("Application startup complete.")
 
     yield  # Application runs here
@@ -73,8 +118,13 @@ app = FastAPI(
 
     Prepares a First Information Report (FIR) *draft* from a recorded
     complaint for an officer to check, edit, review and approve. It is an
-    undergraduate prototype: there is no authentication, the output is not a
-    legally validated FIR, and it must not be used with real complaint data.
+    undergraduate prototype: the output is not a legally validated FIR, and
+    it must not be used with real complaint data.
+
+    Every `/api` route except `POST /api/auth/login` requires a signed-in
+    officer (session cookie). State-changing requests must come from a
+    configured frontend origin. Review, approval and rejection record the
+    signed-in officer, never a name sent by the browser.
 
     ### Features:
     - **Case registration**: register a case from a form, then attach its recording
@@ -95,8 +145,11 @@ app = FastAPI(
     """,
     version=settings.APP_VERSION,
     lifespan=lifespan,
-    docs_url="/docs",
-    redoc_url="/redoc"
+    # The interactive documentation and the schema are served only when
+    # DEBUG is true.
+    docs_url="/docs" if settings.DEBUG else None,
+    redoc_url="/redoc" if settings.DEBUG else None,
+    openapi_url="/openapi.json" if settings.DEBUG else None,
 )
 
 # Configure CORS middleware for frontend access
@@ -153,6 +206,21 @@ async def add_process_time_header(request: Request, call_next):
     return response
 
 
+# Origin check for state-changing API requests (core/auth.py). Registered
+# after the timing middleware, so it runs first.
+@app.middleware("http")
+async def refuse_foreign_origins(request: Request, call_next):
+    """
+    Refuse (403) a POST/PUT/PATCH/DELETE to /api whose Origin header is
+    missing or not one of the configured frontend origins (CORS_ORIGINS).
+    With the SameSite=Strict session cookie this protects against
+    cross-site request forgery, including from other localhost ports.
+    """
+    if not origin_allowed(request):
+        return JSONResponse(status_code=403, content={"detail": ORIGIN_REFUSED_MESSAGE})
+    return await call_next(request)
+
+
 # Global exception handler (fallback for errors raised outside the middleware)
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
@@ -163,40 +231,63 @@ async def global_exception_handler(request: Request, exc: Exception):
     return _safe_error_response(request, exc)
 
 
-# Include API routers with prefixes
+# Include API routers with prefixes.
+# Authentication: login is the only API route reachable without a session.
+# Every other router requires the signed-in officer (core.auth.current_officer).
+app.include_router(
+    auth.router,
+    prefix="/api/auth",
+    tags=["Authentication"]
+)
+
+REQUIRE_OFFICER = [Depends(current_officer)]
+
+app.include_router(
+    cases.router,
+    prefix="/api/cases",
+    dependencies=REQUIRE_OFFICER,
+    tags=["Case Processing"]
+)
+
 app.include_router(
     upload.router,
     prefix="/api/upload",
+    dependencies=REQUIRE_OFFICER,
     tags=["Audio Upload"]
 )
 
 app.include_router(
     ner.router,
     prefix="/api/ner",
+    dependencies=REQUIRE_OFFICER,
     tags=["Entity Extraction"]
 )
 
 app.include_router(
     fir.router,
     prefix="/api/fir",
+    dependencies=REQUIRE_OFFICER,
     tags=["FIR Generation"]
 )
 
 app.include_router(
     review.router,
     prefix="/api/review",
+    dependencies=REQUIRE_OFFICER,
     tags=["Officer Review"]
 )
 
 app.include_router(
     pdf.router,
     prefix="/api/pdf",
+    dependencies=REQUIRE_OFFICER,
     tags=["PDF Generation"]
 )
 
 app.include_router(
     people.router,
     prefix="/api/people",
+    dependencies=REQUIRE_OFFICER,
     tags=["Case People"]
 )
 
@@ -224,7 +315,7 @@ async def root():
     return {
         "message": f"Welcome to {settings.APP_NAME}",
         "version": settings.APP_VERSION,
-        "documentation": "/docs",
+        "documentation": "/docs" if settings.DEBUG else None,
         "health": "/health"
     }
 

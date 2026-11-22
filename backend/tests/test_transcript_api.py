@@ -100,7 +100,7 @@ def upload(client, monkeypatch):
             "/api/upload/audio",
             files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
         )
-        if response.status_code == 200:
+        if response.status_code == 202:
             created.append(response.json()["case_id"])
         return response
 
@@ -112,24 +112,29 @@ def upload(client, monkeypatch):
 # --- A. Original ASR transcript creation -------------------------------------------
 
 def test_upload_creates_the_original_as_version_one(upload, client, db):
+    """Created by the background processing, which the test client waits for."""
     response = upload()
 
-    assert response.status_code == 200
+    assert response.status_code == 202
     body = response.json()
-    assert body["transcript"] == ORIGINAL and body["transcript_version"] == 1
 
     (row,) = _stored(db, body["case_id"])
     version_id, number, origin, parent = row[:4]
-    assert version_id == body["transcript_id"]
+    assert version_id == client.get(_url(body["case_id"])).json()["id"]
     assert (number, origin, parent) == (1, "ASR_ORIGINAL", None)
     assert row[4] == ORIGINAL
 
 
-def test_upload_response_keeps_its_existing_fields(upload):
+def test_upload_answers_202_with_the_case_and_its_processing_status(upload, client, db):
+    """The transcript is no longer in the answer: it is made in the background."""
     body = upload().json()
 
-    assert {"success", "message", "case_id", "transcript", "detected_language", "audio_filename"} <= set(body)
-    assert body["detected_language"] == "en" and body["audio_filename"] == "synthetic.wav"
+    assert set(body) == {"success", "message", "case_id", "processing_status"}
+    assert (body["success"], body["processing_status"]) == (True, "queued")
+    # What the answer used to carry is stored with the case and its transcript
+    row = _stored(db, body["case_id"])[0]
+    assert row[5] == "synthetic.wav"  # the original file name
+    assert client.get(f"/api/review/case/{body['case_id']}").json()["case"]["language"] == "en"
 
 
 def test_original_has_no_author_and_no_identity_assurance(upload, db):
@@ -148,6 +153,8 @@ def test_upload_stores_the_allowlisted_asr_metadata(upload, db):
         "reported_language": "en-IN", "confidence": 0.93, "duration_seconds": 4.2, "word_count": 11,
         "request_options": {"smart_format": "true", "punctuate": "true", "diarize": "false",
                             "utterances": "true", "mip_opt_out": "true", "detect_language": "true"},
+        # recorded by the processing pipeline for every upload (hi/en)
+        "detected_language": "en",
     }
 
 
@@ -155,8 +162,9 @@ def test_upload_with_a_minimal_service_result_still_works(upload, db):
     """Keys the service does not return are simply absent."""
     response = upload({"text": ORIGINAL, "language": "en", "duration": 1.0})
 
-    assert response.status_code == 200
-    assert _stored(db, response.json()["case_id"])[0][7] == {"duration_seconds": 1.0}
+    assert response.status_code == 202
+    assert _stored(db, response.json()["case_id"])[0][7] == {"duration_seconds": 1.0,
+                                                             "detected_language": "en"}
 
 
 def test_asr_metadata_never_stores_anything_off_the_allowlist(upload, db):
@@ -175,7 +183,8 @@ def test_asr_metadata_never_stores_anything_off_the_allowlist(upload, db):
     })
 
     metadata = _stored(db, response.json()["case_id"])[0][7]
-    assert metadata == {"engine": "deepgram", "duration_seconds": 2.0, "request_options": {"punctuate": "true"}}
+    assert metadata == {"engine": "deepgram", "duration_seconds": 2.0, "request_options": {"punctuate": "true"},
+                        "detected_language": "en"}
     assert secret not in str(metadata) and "Asha" not in str(metadata)
 
 
@@ -205,6 +214,7 @@ def test_speech_service_reports_execution_metadata_without_credentials(monkeypat
         async def __aexit__(self, *exc): return False
 
     class FakeSession:
+        def __init__(self, *args, **kwargs): pass  # accepts timeout=...
         async def __aenter__(self): return self
         async def __aexit__(self, *exc): return False
         def post(self, url, headers=None, params=None, data=None): return FakeResponse()
@@ -704,7 +714,8 @@ def test_history_exposes_only_allowlisted_asr_metadata(upload, client):
     history = client.get(f"{_url(case_id)}/versions")
 
     assert secret not in history.text and "raw_response" not in history.text
-    assert history.json()["versions"][0]["asr_metadata"] == {"engine": "deepgram", "duration_seconds": 2.0}
+    assert history.json()["versions"][0]["asr_metadata"] == {"engine": "deepgram", "duration_seconds": 2.0,
+                                                             "detected_language": "en"}
 
 
 def test_history_is_not_changed_by_reading_it(client, db, case):
@@ -872,7 +883,7 @@ def test_deleting_a_corrected_case_removes_all_versions(client, db, case):
 
 
 def test_api_documentation_describes_the_new_operations(client):
-    paths = client.get("/openapi.json").json()["paths"]
+    paths = client.app.openapi()["paths"]
 
     assert set(paths["/api/upload/transcript/{case_id}"]) == {"get", "put"}
     assert set(paths["/api/upload/transcript/{case_id}/versions"]) == {"get"}

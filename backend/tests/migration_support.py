@@ -19,10 +19,18 @@ PEOPLE = "0005_case_people"
 REJECTION = "0006_rejection_attribution"
 REASON = "0007_rejection_reason"
 APPROVAL_TIME = "0008_approval_time"
-HEAD = APPROVAL_TIME  # the newest revision; update when one is added
+OFFICER_AUTH = "0009_officer_auth"
+PROCESSING_STATUS = "0010_processing_status"
+HEAD = PROCESSING_STATUS  # the newest revision; update when one is added
 APP_TABLES = {"cases", "transcripts", "entities", "fir_drafts"}  # the baseline tables
 PEOPLE_TABLES = {"case_people", "case_person_roles"}  # added by 0005_case_people
 PEOPLE_TRIGGERS = {"case_people_reject_provenance_update"}  # added by 0005_case_people
+OFFICER_TABLES = {"officers", "officer_sessions"}  # added by 0009_officer_auth
+OFFICER_TRIGGERS = {  # added by 0009_officer_auth
+    "fir_drafts_officer_reference_insert",
+    "fir_drafts_officer_reference_update",
+    "officers_reject_delete",
+}
 
 # The schema every installation had before migrations were introduced:
 # exactly what create_all() wrote to SQLite from the pre-versioning models.
