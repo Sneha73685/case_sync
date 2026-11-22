@@ -154,6 +154,9 @@ function ExtractionDetails({ rawEntities }) {
  * @param {Function} props.onEditingChange - (hasUnsavedChanges) for the page's guard
  * @param {Function} props.formatDate
  * @param {React.ReactNode} [props.staleAction] - The re-extraction control
+ * @param {string|null} [props.blockedReason] - Why the information cannot be
+ *   edited or saved for now (for example while the case is being processed),
+ *   or null. An edit already open is kept; it can be saved afterwards.
  */
 function EntitiesPanel({
   caseId,
@@ -166,6 +169,7 @@ function EntitiesPanel({
   onEditingChange = () => {},
   formatDate = displayTimestamp,
   staleAction = null,
+  blockedReason = null,
 }) {
   const textClass = language === "hi" ? "font-hindi" : "";
   const stale = entities.is_stale !== false;
@@ -223,11 +227,13 @@ function EntitiesPanel({
 
   const saveBlockedReason = !canEdit
     ? "This information can no longer be edited."
-    : conflict
-      ? "The stored information changed while you were editing. Choose how to continue before saving."
-      : changedCategories.length === 0
-        ? "Nothing has been changed."
-        : null;
+    : blockedReason
+      ? blockedReason
+      : conflict
+        ? "The stored information changed while you were editing. Choose how to continue before saving."
+        : changedCategories.length === 0
+          ? "Nothing has been changed."
+          : null;
 
   const handleSave = async () => {
     if (saveBlockedReason || saving) return;
@@ -380,7 +386,11 @@ function EntitiesPanel({
         </div>
       )}
 
-      {!editing && canEdit && (
+      {!editing && canEdit && blockedReason && (
+        <p className="mb-4 text-sm text-gray-500">{blockedReason}</p>
+      )}
+
+      {!editing && canEdit && !blockedReason && (
         <button
           type="button"
           onClick={startEditing}

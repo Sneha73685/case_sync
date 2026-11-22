@@ -1,7 +1,9 @@
 /**
  * Attach the complaint recording to a case that has none (a case registered
- * without audio). The recording is transcribed and nothing more: extracting
- * information and generating the FIR stay separate, explicit actions.
+ * without audio). The server stores it and answers at once (202); it is then
+ * transcribed and the information extracted in the background, and the case
+ * page shows the progress (components/ProcessingStatus.jsx). Generating the
+ * FIR draft stays a separate, explicit action.
  */
 
 import { useState } from "react";
@@ -24,6 +26,10 @@ export function checkAudioFile(file) {
   if (file.size > MAX_SIZE_BYTES) return "File too large. Maximum size: 50MB";
   return null;
 }
+
+export const ATTACHED_NOTICE =
+  "Recording attached. It is being transcribed in the background, and the information will " +
+  "be extracted next. This page shows the progress.";
 
 /**
  * @param {string} caseId - Case UUID
@@ -52,19 +58,19 @@ function AttachRecording({ caseId, onRefresh }) {
     setUploadError(null);
 
     try {
+      // 202: stored and queued. Reloading the case shows it as queued, and
+      // the case page follows the processing from there.
       await uploadAudioToCase(caseId, file);
       await onRefresh();
-      setSuccess(
-        "Recording attached and transcribed. Check the transcript, then extract the information.",
-      );
+      setSuccess(ATTACHED_NOTICE);
     } catch (error) {
       // The server may have stored the recording although the answer did
       // not arrive (for example after a timeout): reload the case first and
       // report what is actually stored.
       const detail = await onRefresh();
-      if (detail?.transcript) {
+      if (detail?.transcript || detail?.case?.processing_status) {
         setSuccess(
-          "The recording was stored and transcribed, although the server's answer did not arrive. Check the transcript below.",
+          "The recording was stored, although the server's answer did not arrive. This page shows how its processing is going.",
         );
       } else {
         setUploadError(error.message);
@@ -118,10 +124,10 @@ function AttachRecording({ caseId, onRefresh }) {
         className="btn btn-primary disabled:opacity-50"
       >
         {uploading
-          ? "Uploading and transcribing… this can take a few minutes"
+          ? "Uploading the recording…"
           : uploadError
             ? "Retry attaching recording"
-            : "Attach and transcribe"}
+            : "Attach recording"}
       </button>
     </div>
   );

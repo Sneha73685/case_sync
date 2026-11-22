@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import Upload, { TRANSCRIBED_NOTICE } from "./Upload";
+import Upload, { QUEUED_NOTICE } from "./Upload";
 import { AUDIO_EXTENSIONS, checkAudioFile } from "../components/AttachRecording";
 import useStore from "../store/useStore";
 import {
@@ -28,7 +28,7 @@ const audio = (name, { type = "", size } = {}) => {
 };
 
 const input = () => document.getElementById("audio-upload");
-const uploadButton = () => screen.queryByRole("button", { name: "Upload and Transcribe" });
+const uploadButton = () => screen.queryByRole("button", { name: "Upload recording" });
 
 // Files are offered whatever the input's accept list says, so that the
 // page's own check is what is tested
@@ -48,16 +48,17 @@ function deferred() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // HTTP 202: stored and queued; processing runs in the background
   vi.mocked(uploadAudio).mockResolvedValue({
+    success: true,
+    message: "Recording stored.",
     case_id: CASE_ID,
-    transcript: "Statement",
-    detected_language: "en",
-    audio_filename: "complaint.wav",
+    processing_status: "queued",
   });
 });
 
 describe("audio-first upload", () => {
-  it("uploads and transcribes, then opens the case page and does nothing more", async () => {
+  it("opens the case page as soon as the upload is accepted (202), and starts nothing itself", async () => {
     const { user, router } = openUpload();
 
     expect(screen.getByRole("heading", { name: "Upload Audio Recording" })).toBeTruthy();
@@ -69,38 +70,54 @@ describe("audio-first upload", () => {
     expect(uploadAudio).toHaveBeenCalledTimes(1);
     // The case-specific route is used only for registered cases
     expect(uploadAudioToCase).not.toHaveBeenCalled();
-    // Extraction and the FIR draft are the officer's own actions
+    // Processing runs on the server; the FIR draft stays the officer's action
     expect(extractEntities).not.toHaveBeenCalled();
     expect(generateFIR).not.toHaveBeenCalled();
+    // What is known now: the case is queued (the case page loads it again)
+    expect(useStore.getState().currentCase).toEqual({
+      id: CASE_ID, status: "DRAFT", processing_status: "queued",
+    });
   });
 
-  it("says that the recording is transcribed and that nothing else has been done", async () => {
+  it("navigates without waiting for transcription or extraction", async () => {
+    // The answer carries no transcript: the page must not wait for one
+    const { user, router } = openUpload();
+    await user.upload(input(), audio("complaint.wav"));
+    await user.click(uploadButton());
+
+    await waitFor(() => expect(router.state.location.pathname).toBe(`/review/${CASE_ID}`));
+    expect(useStore.getState().transcript).toBeNull();
+  });
+
+  it("says honestly that the recording is queued and processed in the background", async () => {
     const { user } = openUpload();
     await user.upload(input(), audio("complaint.wav"));
     await user.click(uploadButton());
     await screen.findByText(`Review page for ${CASE_ID}`);
 
-    expect(useStore.getState().successMessage).toBe(TRANSCRIBED_NOTICE);
-    expect(TRANSCRIBED_NOTICE).toMatch(/extract the information and generate the FIR draft yourself: neither has been done/);
-    expect(TRANSCRIBED_NOTICE).not.toMatch(/draft (was |has been )?generated|draft is ready/i);
+    expect(useStore.getState().successMessage).toBe(QUEUED_NOTICE);
+    expect(QUEUED_NOTICE).toMatch(/being transcribed in the background/);
+    expect(QUEUED_NOTICE).not.toMatch(/(uploaded|recording) and transcribed|has been transcribed/i);
+    expect(QUEUED_NOTICE).not.toMatch(/draft (was |has been )?generated|draft is ready/i);
     expect(useStore.getState().error).toBeNull();
   });
 
-  it("describes the workflow without promising automatic extraction or a draft", () => {
+  it("describes the workflow without promising a draft", () => {
     openUpload();
     const page = document.body.textContent;
     expect(page).not.toMatch(/automatically transcribe, extract entities, and generate/);
     expect(page).not.toMatch(/Generate FIR/);
-    expect(page).toMatch(/extract the information and generate the FIR draft yourself/);
+    expect(page).toMatch(/generate the FIR draft yourself/);
+    expect(page).toMatch(/in the background/);
   });
 
   it("stays on the page, with the server's message, when the upload itself fails", async () => {
-    vi.mocked(uploadAudio).mockRejectedValue(Object.assign(new Error("Transcription failed"), { status: 500 }));
+    vi.mocked(uploadAudio).mockRejectedValue(Object.assign(new Error("Audio processing failed due to an internal error."), { status: 500 }));
     const { user, router } = openUpload();
     await user.upload(input(), audio("complaint.wav"));
     await user.click(uploadButton());
 
-    await waitFor(() => expect(useStore.getState().error).toBe("Transcription failed"));
+    await waitFor(() => expect(useStore.getState().error).toBe("Audio processing failed due to an internal error."));
     expect(router.state.location.pathname).toBe("/upload");
     // The file is kept: uploading again is the officer's choice
     expect(uploadButton()).toBeTruthy();
@@ -120,38 +137,13 @@ describe("audio-first upload", () => {
       onClick();
     });
     expect(uploadButton()).toBeNull();
-    expect(screen.getByText(/Uploading and transcribing audio/)).toBeTruthy();
+    // Only the upload is waited for: no progress percentage, no "transcribing"
+    expect(screen.getByRole("status").textContent).toMatch(/Uploading the recording/);
+    expect(document.body.textContent).not.toMatch(/transcribing audio|\d+%/i);
     await act(async () =>
-      pending.resolve({ case_id: CASE_ID, transcript: "Statement", detected_language: "en", audio_filename: "a.wav" }),
+      pending.resolve({ success: true, message: "", case_id: CASE_ID, processing_status: "queued" }),
     );
     expect(uploadAudio).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("recovery after transcription", () => {
-  it("opens the case with an explanation, and never uploads again, when a later step fails", async () => {
-    // The recording is stored and transcribed; storing the result on this
-    // page then fails
-    act(() =>
-      useStore.setState({
-        setTranscript: () => {
-          throw new Error("The transcript could not be shown.");
-        },
-      }),
-    );
-    const { user, router } = openUpload();
-    await user.upload(input(), audio("complaint.wav"));
-    await user.click(uploadButton());
-
-    expect(await screen.findByText(`Review page for ${CASE_ID}`)).toBeTruthy();
-    expect(router.state.location.state).toEqual({
-      notice:
-        "The transcript could not be shown. The recording was saved and transcribed. You can continue " +
-        "from this case without uploading it again.",
-    });
-    expect(uploadAudio).toHaveBeenCalledTimes(1);
-    expect(extractEntities).not.toHaveBeenCalled();
-    expect(generateFIR).not.toHaveBeenCalled();
   });
 });
 

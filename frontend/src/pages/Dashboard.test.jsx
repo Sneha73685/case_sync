@@ -145,3 +145,79 @@ describe("dashboard case list", () => {
     expect(getCases).toHaveBeenLastCalledWith({ skip: 0, limit: 10, status: "DRAFT" });
   });
 });
+
+describe("processing badges", () => {
+  const STATUSES = [
+    ["queued", "Queued"],
+    ["transcribing", "Transcribing"],
+    ["extracting", "Extracting"],
+    ["ready", "Processed"],
+    ["failed", "Processing failed"],
+  ];
+  const caseAt = (index, processing_status, extra = {}) => ({
+    ...baseCase,
+    id: `${String(index + 1).repeat(8)}-1000-0000-0000-00000000000${index}`,
+    processing_status,
+    ...extra,
+  });
+
+  it("labels each processing stage, beside and apart from the review status", async () => {
+    const cases = STATUSES.map(([status], index) => caseAt(index, status));
+    vi.mocked(getCases).mockResolvedValue({ cases, total: cases.length });
+    renderRoute("/dashboard", <Dashboard />);
+
+    for (const [index, [, label]] of STATUSES.entries()) {
+      const row = await screen.findByText(cases[index].id.substring(0, 8).toUpperCase());
+      const cells = within(row.closest("tr"));
+      // The review status is unchanged; the processing badge is its own element
+      expect(cells.getByText("DRAFT")).toBeTruthy();
+      const badge = cells.getByTestId("processing-badge");
+      expect(badge.textContent).toBe(`Processing: ${label}`);
+      expect(badge.textContent).not.toContain("DRAFT");
+    }
+  });
+
+  it("shows no processing badge for a case that was never processed", async () => {
+    renderRoute("/dashboard", <Dashboard />);
+    await screen.findByText("AAAAAAAA");
+    expect(screen.queryAllByTestId("processing-badge")).toHaveLength(0);
+  });
+
+  it("says a queued case's recording is stored rather than awaited", async () => {
+    vi.mocked(getCases).mockResolvedValue({ cases: [caseAt(0, "queued")], total: 1 });
+    renderRoute("/dashboard", <Dashboard />);
+    const row = (await screen.findByText("11111111")).closest("tr");
+    expect(within(row).getByText("Recording stored")).toBeTruthy();
+    expect(within(row).queryByText("Awaiting recording")).toBeNull();
+  });
+
+  it("opens a failed case, where it can be retried", async () => {
+    const { getCaseDetail } = await import("../api/api");
+    const failed = caseAt(4, "failed");
+    vi.mocked(getCases).mockResolvedValue({ cases: [failed], total: 1 });
+    vi.mocked(getCaseDetail).mockResolvedValue({ case: failed, transcript: null, entities: null, fir_draft: null });
+    const { router } = renderRoute("/dashboard", <Dashboard />);
+
+    await userEvent.click(await screen.findByRole("button", {
+      name: `Open case ${failed.id.substring(0, 8).toUpperCase()} to retry its processing`,
+    }));
+
+    expect(router.state.location.pathname).toBe(`/review/${failed.id}`);
+  });
+
+  it.each(["queued", "transcribing", "extracting"])(
+    "offers no deletion while a case is %s", async (status) => {
+      vi.mocked(getCases).mockResolvedValue({ cases: [caseAt(0, status)], total: 1 });
+      renderRoute("/dashboard", <Dashboard />);
+      const row = (await screen.findByText("11111111")).closest("tr");
+      expect(within(row).queryByTitle("Delete draft case")).toBeNull();
+    },
+  );
+
+  it.each(["ready", "failed", null])("still offers deletion of a DRAFT case that is %s", async (status) => {
+    vi.mocked(getCases).mockResolvedValue({ cases: [caseAt(0, status)], total: 1 });
+    renderRoute("/dashboard", <Dashboard />);
+    const row = (await screen.findByText("11111111")).closest("tr");
+    expect(within(row).getByTitle("Delete draft case")).toBeTruthy();
+  });
+});

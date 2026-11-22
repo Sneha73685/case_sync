@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import Review from "./Review";
@@ -6,6 +6,7 @@ import Review from "./Review";
 const DRAFT_NOTE =
   "Changes to extracted information do not automatically update an existing FIR draft. Regenerate the draft to incorporate the latest information, then review it again.";
 import useStore from "../store/useStore";
+import useAuth from "../store/useAuth";
 import {
   extractEntities,
   generateFIR,
@@ -17,6 +18,8 @@ import {
   updateRegistration,
   updateTranscript,
   uploadAudioToCase,
+  getProcessingStatus,
+  retryProcessing,
 } from "../api/api";
 import { renderRoute } from "../test/renderRoute";
 import { localDisplay } from "../test/timezone";
@@ -30,6 +33,8 @@ vi.mock("../api/api", () => ({
   generateFIR: vi.fn(),
   downloadPDF: vi.fn(),
   uploadAudioToCase: vi.fn(),
+  getProcessingStatus: vi.fn(),
+  retryProcessing: vi.fn(),
   updateRegistration: vi.fn(),
   regenerateFIR: vi.fn(),
   updateTranscript: vi.fn(),
@@ -111,7 +116,7 @@ describe("Attach Recording panel", () => {
     vi.mocked(getCaseDetail).mockResolvedValue(detail(registeredCase()));
     openReview();
     expect(await screen.findByLabelText("Complaint recording")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Attach and transcribe" }).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Attach recording" }).disabled).toBe(true);
   });
 
   it("is not shown once a transcript exists", async () => {
@@ -137,31 +142,36 @@ describe("Attach Recording panel", () => {
 
     await user.upload(input, audio("statement.txt"));
     expect(screen.getByText(/Unsupported file format/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Attach and transcribe" }).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Attach recording" }).disabled).toBe(true);
 
     await user.upload(input, audio("Statement.FLAC"));
     expect(screen.queryByText(/Unsupported file format/)).toBeNull();
-    expect(screen.getByRole("button", { name: "Attach and transcribe" }).disabled).toBe(false);
+    expect(screen.getByRole("button", { name: "Attach recording" }).disabled).toBe(false);
   });
 
-  it("uploads to the case, reloads it and stops at transcription", async () => {
+  it("uploads to the case (202), reloads it and shows it queued for processing", async () => {
     vi.mocked(getCaseDetail)
       .mockResolvedValueOnce(detail(registeredCase()))
-      .mockResolvedValue(detail(registeredCase(), { transcript }));
-    vi.mocked(uploadAudioToCase).mockResolvedValue({ case_id: CASE_ID });
+      .mockResolvedValue(detail(registeredCase({ processing_status: "queued" })));
+    vi.mocked(uploadAudioToCase).mockResolvedValue({
+      success: true, message: "", case_id: CASE_ID, processing_status: "queued",
+    });
     const { user } = openReview();
 
     await user.upload(await screen.findByLabelText("Complaint recording"), audio());
-    await user.click(screen.getByRole("button", { name: "Attach and transcribe" }));
+    await user.click(screen.getByRole("button", { name: "Attach recording" }));
 
-    expect(await screen.findByText("Recorded statement")).toBeTruthy();
+    expect(await screen.findByText(/Processing the recording: Waiting to start/)).toBeTruthy();
     expect(uploadAudioToCase).toHaveBeenCalledWith(CASE_ID, expect.any(File));
     expect(getCaseDetail).toHaveBeenCalledTimes(2);
-    expect(useStore.getState().successMessage).toMatch(/Recording attached and transcribed/);
-    // Nothing further runs on its own; the explicit action is offered
+    expect(useStore.getState().successMessage).toMatch(/being transcribed in the background/);
+    // Never claims that the transcription is done
+    expect(useStore.getState().successMessage).not.toMatch(/attached and transcribed/);
+    // The form is gone: the recording is stored and waits to be processed
+    expect(screen.queryByLabelText("Complaint recording")).toBeNull();
+    expect(screen.getByText(/Its transcript appears here when transcription has finished/)).toBeTruthy();
     expect(extractEntities).not.toHaveBeenCalled();
     expect(generateFIR).not.toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: "Extract information" })).toBeTruthy();
   });
 
   it("reloads the case before reporting a failed upload", async () => {
@@ -172,7 +182,7 @@ describe("Attach Recording panel", () => {
     const { user } = openReview();
 
     await user.upload(await screen.findByLabelText("Complaint recording"), audio());
-    await user.click(screen.getByRole("button", { name: "Attach and transcribe" }));
+    await user.click(screen.getByRole("button", { name: "Attach recording" }));
 
     expect(await screen.findByText(/Attaching the recording failed: Speech-to-text/)).toBeTruthy();
     expect(getCaseDetail).toHaveBeenCalledTimes(2);
@@ -187,18 +197,18 @@ describe("Attach Recording panel", () => {
   it("reports the stored recording when only the answer was lost", async () => {
     vi.mocked(getCaseDetail)
       .mockResolvedValueOnce(detail(registeredCase()))
-      .mockResolvedValue(detail(registeredCase(), { transcript }));
+      .mockResolvedValue(detail(registeredCase({ processing_status: "transcribing" })));
     vi.mocked(uploadAudioToCase).mockRejectedValue(
       Object.assign(new Error("timeout of 300000ms exceeded"), { status: null }),
     );
     const { user } = openReview();
 
     await user.upload(await screen.findByLabelText("Complaint recording"), audio());
-    await user.click(screen.getByRole("button", { name: "Attach and transcribe" }));
+    await user.click(screen.getByRole("button", { name: "Attach recording" }));
 
-    expect(await screen.findByText("Recorded statement")).toBeTruthy();
+    expect(await screen.findByText(/Processing the recording: Transcribing/)).toBeTruthy();
     expect(useStore.getState().error).toBeNull();
-    expect(useStore.getState().successMessage).toMatch(/was stored and transcribed/);
+    expect(useStore.getState().successMessage).toMatch(/The recording was stored/);
   });
 });
 
@@ -740,10 +750,9 @@ describe("review actions for an out-of-date draft", () => {
     );
     vi.mocked(updateCaseStatus).mockResolvedValue({});
     const { user } = openReview();
-    await user.type(await screen.findByPlaceholderText("Enter your name"), "Officer Synthetic");
-    await user.click(screen.getByRole("button", { name: "Mark as Reviewed" }));
+    await user.click(await screen.findByRole("button", { name: "Mark as Reviewed" }));
     await waitFor(() =>
-      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REVIEWED", "Officer Synthetic", ""),
+      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REVIEWED", ""),
     );
   });
 });
@@ -1128,7 +1137,6 @@ describe("status changes while anything is unsaved", () => {
   it.each(Object.keys(MAKE_DIRTY))("are blocked by unsaved %s, in the buttons and the handler", async (panel) => {
     vi.mocked(getCaseDetail).mockResolvedValue(withDraft());
     const { user } = openReview();
-    await user.type(await screen.findByPlaceholderText("Enter your name"), "Officer Synthetic");
     const stillThere = await MAKE_DIRTY[panel](user);
 
     const button = screen.getByRole("button", { name: "Mark as Reviewed" });
@@ -1153,7 +1161,6 @@ describe("status changes while anything is unsaved", () => {
     vi.mocked(generateFIR).mockResolvedValue({});
     const { user } = openReview();
     // Filled in, so that only the unsaved registration can stop the change
-    await user.type(await screen.findByPlaceholderText("Enter your name"), "Officer Synthetic");
     await user.click(await screen.findByRole("button", { name: "Edit registration" }));
     await user.type(screen.getByLabelText(/Phone number/), "+91 98765 43210");
     await user.click(screen.getByRole("button", { name: "Generate FIR draft" }));
@@ -1172,7 +1179,6 @@ describe("status changes while anything is unsaved", () => {
   it("block approval too, naming every panel with unsaved changes", async () => {
     vi.mocked(getCaseDetail).mockResolvedValue(withDraft("REVIEWED"));
     const { user } = openReview();
-    await user.type(await screen.findByPlaceholderText("Enter your name"), "Officer Synthetic");
     await MAKE_DIRTY["people and roles"](user);
     await MAKE_DIRTY["transcript correction"](user);
 
@@ -1189,7 +1195,6 @@ describe("status changes while anything is unsaved", () => {
     vi.mocked(getCaseDetail).mockResolvedValue(withDraft());
     vi.mocked(updateCaseStatus).mockResolvedValue({});
     const { user } = openReview();
-    await user.type(await screen.findByPlaceholderText("Enter your name"), "Officer Synthetic");
     await MAKE_DIRTY["people and roles"](user);
     expect(isDisabled(screen.getByRole("button", { name: "Mark as Reviewed" }))).toBe(true);
 
@@ -1199,7 +1204,7 @@ describe("status changes while anything is unsaved", () => {
     expect(screen.queryByText(/Save or discard your unsaved changes first/)).toBeNull();
     await user.click(button);
     await waitFor(() =>
-      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REVIEWED", "Officer Synthetic", ""),
+      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REVIEWED", ""),
     );
   });
 
@@ -1361,13 +1366,12 @@ describe("officer attribution on the FIR draft", () => {
     expect(screen.queryByText(/Reviewed by:/)).toBeNull();
     expect(screen.queryByText(/^Rejected by:/)).toBeNull();
 
-    await user.type(screen.getByPlaceholderText("Enter your name"), "Officer C");
     await user.click(screen.getByRole("button", { name: "Mark as Reviewed" }));
 
     expect(await screen.findByText("Reviewed by: Officer C")).toBeTruthy();
     expect(screen.getByText("Previously rejected by: Officer B")).toBeTruthy();
     expect(screen.queryByText(/^Rejected by:/)).toBeNull();
-    expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REVIEWED", "Officer C", "");
+    expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REVIEWED", "");
   });
 
   it("keeps an earlier rejection visible on an approved draft", async () => {
@@ -1488,7 +1492,6 @@ describe("rejection reason on the FIR draft", () => {
     const { user } = openReview();
     expect(await screen.findByText(`Previous rejection reason: ${R1}`)).toBeTruthy();
 
-    await user.type(screen.getByPlaceholderText("Enter your name"), "Officer E");
     await user.type(screen.getByPlaceholderText("Add any notes..."), R2);
     await user.click(screen.getByRole("button", { name: "Reject FIR" }));
 
@@ -1496,7 +1499,7 @@ describe("rejection reason on the FIR draft", () => {
     expect(screen.getByText("Rejected by: Officer E")).toBeTruthy();
     expect(screen.queryByText(new RegExp(R1.replace(/[.]/g, "\\.")))).toBeNull();
     expect(screen.queryByText(/Previous rejection reason/)).toBeNull();
-    expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REJECTED", "Officer E", R2);
+    expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REJECTED", R2);
   });
 });
 
@@ -1568,13 +1571,264 @@ describe("Extraction review warnings on the review page", () => {
     for (const name of ["Return to Draft", "Reject FIR", "Approve FIR"]) {
       expect(screen.getByRole("button", { name }).disabled).toBe(false);
     }
-    await user.type(screen.getByPlaceholderText("Enter your name"), "Officer Synthetic");
     await user.click(screen.getByRole("button", { name: "Approve FIR" }));
     await waitFor(() =>
-      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "APPROVED", "Officer Synthetic", ""),
+      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "APPROVED", ""),
     );
     // Nothing else is sent: no entity, transcript or draft update
     expect(updateEntities).not.toHaveBeenCalled();
     expect(updateTranscript).not.toHaveBeenCalled();
+  });
+});
+
+// ============== Signed-in officer (server-side identity) ==============
+
+describe("the signed-in officer", () => {
+  const OFFICER = {
+    id: "0f000000-0000-0000-0000-000000000001",
+    badge_id: "MH-1234",
+    name: "Asha Inspector",
+    police_station: "Lakeview P.S.",
+  };
+  const withDraft = (fields) =>
+    detail(registeredCase({ status: fields.status ?? "DRAFT" }), {
+      transcript: versioned(1),
+      entities: currentEntities,
+      fir_draft: { ...currentDraft, ...fields },
+    });
+
+  beforeEach(() => {
+    useAuth.setState({ status: "authenticated", officer: OFFICER });
+  });
+
+  it("shows the signed-in officer instead of a name field, and sends no name", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withDraft({}));
+    vi.mocked(updateCaseStatus).mockResolvedValue({});
+    const { user } = openReview();
+
+    expect(await screen.findByTestId("acting-officer")).toHaveProperty(
+      "textContent", "Asha Inspector (MH-1234)",
+    );
+    expect(screen.queryByPlaceholderText("Enter your name")).toBeNull();
+    expect(screen.queryByLabelText(/Officer Name/i)).toBeNull();
+
+    await user.type(screen.getByPlaceholderText("Add any notes..."), "Checked.");
+    await user.click(screen.getByRole("button", { name: "Mark as Reviewed" }));
+
+    await waitFor(() =>
+      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REVIEWED", "Checked."),
+    );
+    // Three arguments only: case, status and notes. No officer name.
+    expect(vi.mocked(updateCaseStatus).mock.calls[0]).toHaveLength(3);
+  });
+
+  it("no longer asks for a name before a status change", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withDraft({}));
+    vi.mocked(updateCaseStatus).mockResolvedValue({});
+    const { user } = openReview();
+
+    await user.click(await screen.findByRole("button", { name: "Mark as Reviewed" }));
+
+    await waitFor(() => expect(updateCaseStatus).toHaveBeenCalledTimes(1));
+    expect(useStore.getState().error).not.toBe("Please enter officer name");
+  });
+
+  it("marks officer names recorded before sign-in as not verified", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      withDraft({
+        status: "APPROVED",
+        reviewed_by: "Legacy Reviewer", reviewed_by_officer_id: null,
+        approved_by: "Asha Inspector (MH-1234)", approved_by_officer_id: OFFICER.id,
+        rejected_by: "Legacy Rejecter", rejected_by_officer_id: null,
+      }),
+    );
+    openReview();
+
+    expect(await screen.findByText("Reviewed by: Legacy Reviewer")).toBeTruthy();
+    expect(screen.getByText("Approved by: Asha Inspector (MH-1234)")).toBeTruthy();
+    expect(screen.getByTestId("unverified-officer-labels").textContent).toBe(
+      "Not verified (recorded before officer sign-in): reviewer, rejecting officer.",
+    );
+  });
+
+  it("marks nothing when every name was recorded from a signed-in session", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      withDraft({
+        status: "REVIEWED",
+        reviewed_by: "Asha Inspector (MH-1234)", reviewed_by_officer_id: OFFICER.id,
+      }),
+    );
+    openReview();
+
+    expect(await screen.findByText("Reviewed by: Asha Inspector (MH-1234)")).toBeTruthy();
+    expect(screen.queryByTestId("unverified-officer-labels")).toBeNull();
+  });
+});
+
+// ============== Background processing of the recording ==============
+
+describe("processing of the recording on the case page", () => {
+  const MESSAGE = "The speech-to-text service did not answer in time. Retry.";
+  const status = (processing_status, extra = {}) => ({
+    case_id: CASE_ID, processing_status, processing_error_code: null,
+    processing_error_message: null, processing_attempts: 1,
+    processing_updated_at: "2026-11-22T10:00:00Z", ...extra,
+  });
+  const caseAt = (processing_status, extra = {}) =>
+    registeredCase({ processing_status, processing_updated_at: "2026-11-22T10:00:00Z",
+                     processing_attempts: 1, ...extra });
+  const advance = (ms) => act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+
+  beforeEach(() => {
+    // Fake timers for the 2-second polling; real time still passes for typing
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    useAuth.setState({ status: "authenticated", officer: { id: "o", name: "N", badge_id: "B" } });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    useAuth.getState().reset();
+  });
+
+  it("follows each stage, then reloads the case when it is ready", async () => {
+    vi.mocked(getCaseDetail)
+      .mockResolvedValueOnce(detail(caseAt("transcribing")))
+      .mockResolvedValue(detail(caseAt("ready"), { transcript: versioned(1), entities: currentEntities }));
+    vi.mocked(getProcessingStatus)
+      .mockResolvedValueOnce(status("extracting"))
+      .mockResolvedValueOnce(status("ready"));
+    openReview();
+
+    expect(await screen.findByText(/Processing the recording: Transcribing the recording/)).toBeTruthy();
+    expect(screen.getByText(/Its transcript appears here when transcription has finished/)).toBeTruthy();
+    expect(screen.queryByLabelText("Complaint recording")).toBeNull();
+
+    await advance(2000);
+    expect(screen.getByText(/Processing the recording: Extracting the information/)).toBeTruthy();
+    expect(getCaseDetail).toHaveBeenCalledTimes(1);
+
+    await advance(2000);
+    // Ready: the case, transcript and information are loaded again
+    expect(await screen.findByText("Recorded statement v1")).toBeTruthy();
+    expect(getCaseDetail).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId("processing-status")).toBeNull();
+    expect(useStore.getState().successMessage).toMatch(/Processing finished/);
+
+    // Polling has stopped
+    await advance(20000);
+    expect(getProcessingStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers no step the server would refuse while processing runs", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(caseAt("extracting"), { transcript: versioned(1) }),
+    );
+    vi.mocked(getProcessingStatus).mockResolvedValue(status("extracting"));
+    openReview();
+
+    expect(await screen.findByText(/Processing the recording: Extracting the information/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Extract information" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Generate FIR draft" })).toBeNull();
+  });
+
+  it("offers the step again once processing has ended", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(caseAt("failed", { processing_error_code: "extraction_failed" }), { transcript: versioned(1) }),
+    );
+    vi.mocked(getProcessingStatus).mockResolvedValue(status("failed", {
+      processing_error_code: "extraction_failed", processing_error_message: "Not extracted. Retry.",
+    }));
+    openReview();
+
+    expect(await screen.findByRole("button", { name: "Extract information" })).toBeTruthy();
+  });
+
+  it("keeps FIR text being typed when processing finishes", async () => {
+    // A retried extraction of a case that already has a draft
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(caseAt("extracting"), { transcript: versioned(1), entities: currentEntities, fir_draft: currentDraft }),
+    );
+    vi.mocked(getProcessingStatus).mockResolvedValue(status("ready"));
+    const { user } = openReview();
+
+    await user.click(await screen.findByRole("button", { name: "Edit FIR" }));
+    await user.type(screen.getByDisplayValue("FIR text"), " typed meanwhile");
+    await user.type(screen.getByPlaceholderText("Add any notes..."), "My note.");
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(caseAt("ready"), { transcript: versioned(1), entities: currentEntities, fir_draft: currentDraft }),
+    );
+
+    await advance(2000);
+    await waitFor(() => expect(getCaseDetail).toHaveBeenCalledTimes(2));
+
+    expect(screen.getByDisplayValue("FIR text typed meanwhile")).toBeTruthy();
+    expect(screen.getByDisplayValue("My note.")).toBeTruthy();
+  });
+
+  it("shows the fixed message of a failure, and retries", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(caseAt("failed", { processing_error_code: "asr_timeout" })),
+    );
+    vi.mocked(getProcessingStatus)
+      .mockResolvedValueOnce(status("failed", { processing_error_code: "asr_timeout", processing_error_message: MESSAGE }))
+      .mockResolvedValueOnce(status("transcribing"));
+    vi.mocked(retryProcessing).mockResolvedValue({
+      success: true, message: "", case_id: CASE_ID, processing_status: "queued",
+    });
+    const { user } = openReview();
+
+    const alert = await screen.findByText(MESSAGE);
+    expect(alert.closest("[role=alert]")).toBeTruthy();
+    // A failed case with its recording stored: no new upload is offered
+    expect(screen.queryByLabelText("Complaint recording")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Retry processing" }));
+
+    expect(retryProcessing).toHaveBeenCalledWith(CASE_ID);
+    expect(await screen.findByText(/Processing the recording: Waiting to start/)).toBeTruthy();
+    await advance(2000);
+    expect(screen.getByText(/Processing the recording: Transcribing the recording/)).toBeTruthy();
+  });
+
+  it("offers to attach the recording again when it was lost", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(caseAt("failed", { processing_error_code: "audio_missing" })),
+    );
+    vi.mocked(getProcessingStatus).mockResolvedValue(status("failed", {
+      processing_error_code: "audio_missing",
+      processing_error_message: "The stored recording of this case could not be found.",
+    }));
+    openReview();
+
+    expect(await screen.findByText("The stored recording of this case could not be found.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Retry processing" })).toBeNull();
+    expect(screen.getByLabelText("Complaint recording")).toBeTruthy();
+  });
+
+  it("stops polling when the page is left", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(detail(caseAt("queued")));
+    vi.mocked(getProcessingStatus).mockResolvedValue(status("transcribing"));
+    const { router } = openReview();
+    await screen.findByText(/Processing the recording/);
+    await advance(2000);
+    expect(getProcessingStatus).toHaveBeenCalledTimes(1);
+
+    await act(async () => router.navigate("/elsewhere"));
+    await advance(20000);
+
+    expect(getProcessingStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it("does nothing for a case that was never processed", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: versioned(1) }),
+    );
+    openReview();
+    await screen.findByText("Recorded statement v1");
+    await advance(20000);
+    expect(getProcessingStatus).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("processing-status")).toBeNull();
   });
 });

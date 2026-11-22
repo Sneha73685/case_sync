@@ -3,9 +3,10 @@
  * Handles FIR review, editing, approval, and PDF download
  */
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useParams, useLocation, Link } from "react-router-dom";
 import useStore from "../store/useStore";
+import useAuth from "../store/useAuth";
 import {
   getCaseDetail,
   updateFIRDraft,
@@ -16,6 +17,8 @@ import {
   downloadPDF,
 } from "../api/api";
 import AttachRecording from "../components/AttachRecording";
+import ProcessingStatus from "../components/ProcessingStatus";
+import useProcessingStatus from "../hooks/useProcessingStatus";
 import RegistrationCard from "../components/RegistrationCard";
 import TranscriptPanel from "../components/TranscriptPanel";
 import EntitiesPanel from "../components/EntitiesPanel";
@@ -148,7 +151,9 @@ function Review() {
   const [editingFIR, setEditingFIR] = useState(false);
   const [firContent, setFirContent] = useState("");
   const [officerNotes, setOfficerNotes] = useState("");
-  const [officerName, setOfficerName] = useState("");
+  // The officer recorded for a review, approval or rejection is the signed-in
+  // officer, taken by the server from the session: shown here, never typed.
+  const signedInOfficer = useAuth((state) => state.officer);
   const [loadingLocal, setLoadingLocal] = useState(true);
   // Recovery actions: which one is running, and the last failure of each
   const [busyAction, setBusyAction] = useState(null); // "extract" | "generate" | "regenerate"
@@ -173,16 +178,35 @@ function Review() {
   // before the buttons re-render as disabled starts nothing
   const actionRunning = useRef(false);
 
+  // What the FIR editor and the notes field hold, and what was last loaded
+  // into them: a reload with keepEdits leaves text the officer typed alone.
+  const typedRef = useRef({ editing: false, content: "", notes: "", loadedContent: "", loadedNotes: "" });
+  typedRef.current.editing = editingFIR;
+  typedRef.current.content = firContent;
+  typedRef.current.notes = officerNotes;
+
   // Load the case as the server has it. Returns the case detail, or null
-  // when it could not be loaded.
-  const refreshCase = useCallback(async () => {
+  // when it could not be loaded. With keepEdits (a reload the officer did
+  // not ask for, such as when background processing finishes), unsaved FIR
+  // text and notes typed on this page are kept.
+  const refreshCase = useCallback(async (options) => {
     if (!caseId) return null;
+    const keepEdits = options?.keepEdits === true;
 
     try {
       const fullCase = await getCaseDetail(caseId);
       loadFullCase(fullCase);
-      setFirContent(fullCase.fir_draft?.content || "");
-      setOfficerNotes(fullCase.fir_draft?.officer_notes || "");
+      const typed = typedRef.current;
+      const storedContent = fullCase.fir_draft?.content || "";
+      const storedNotes = fullCase.fir_draft?.officer_notes || "";
+      if (!(keepEdits && typed.editing && typed.content !== typed.loadedContent)) {
+        setFirContent(storedContent);
+        typed.loadedContent = storedContent;
+      }
+      if (!(keepEdits && typed.notes !== typed.loadedNotes)) {
+        setOfficerNotes(storedNotes);
+        typed.loadedNotes = storedNotes;
+      }
       return fullCase;
     } catch (error) {
       setError(error.message);
@@ -213,6 +237,46 @@ function Review() {
       active = false;
     };
   }, [refreshCase, arrivalNotice, setError]);
+
+  // Background processing of the recording (transcription, then
+  // extraction): polled while it runs. When it ends the case is reloaded,
+  // keeping anything typed on this page.
+  const processingInitial = useMemo(
+    () =>
+      currentCase && String(currentCase.id) === String(caseId)
+        ? {
+            case_id: currentCase.id,
+            processing_status: currentCase.processing_status ?? null,
+            processing_error_code: currentCase.processing_error_code ?? null,
+            processing_attempts: currentCase.processing_attempts ?? null,
+            processing_updated_at: currentCase.processing_updated_at ?? null,
+          }
+        : null,
+    [currentCase, caseId],
+  );
+  const handleProcessingSettled = useCallback(
+    async (status) => {
+      await refreshCase({ keepEdits: true });
+      if (status === "ready") {
+        setSuccess(
+          "Processing finished. Check the transcript, then the extracted information: both are suggestions until you confirm them.",
+        );
+      }
+    },
+    [refreshCase, setSuccess],
+  );
+  const {
+    processing,
+    active: processingActive,
+    paused: processingPaused,
+    resume: resumeProcessingChecks,
+    retry: retryProcessingRun,
+    retrying: processingRetrying,
+    retryError: processingRetryError,
+  } = useProcessingStatus(caseId, processingInitial, { onSettled: handleProcessingSettled });
+  const processingBlockedReason = processingActive
+    ? "The recording is still being processed. This can be done when processing has finished."
+    : null;
 
   // Run a processing step that is missing for this case (also used to retry
   // one that failed). Nothing is uploaded again: the stored transcript is used.
@@ -356,14 +420,9 @@ function Review() {
       return;
     }
 
-    if (!officerName && newStatus !== "DRAFT") {
-      setError("Please enter officer name");
-      return;
-    }
-
     try {
       setLoading(true);
-      await updateCaseStatus(caseId, newStatus, officerName, officerNotes);
+      await updateCaseStatus(caseId, newStatus, officerNotes);
       await refreshCase();
       setSuccess(`Case status updated to ${newStatus}`);
     } catch (error) {
@@ -444,22 +503,42 @@ function Review() {
   }
 
   const isApproved = firDraft?.status === "APPROVED";
+  // Officer names recorded before sign-in existed have no officer ID: they
+  // are free text that nobody verified, and are marked as such.
+  const unverifiedRoles = [
+    ["reviewed_by", "reviewed_by_officer_id", "reviewer"],
+    ["approved_by", "approved_by_officer_id", "approver"],
+    ["rejected_by", "rejected_by_officer_id", "rejecting officer"],
+  ]
+    .filter(([label, id]) => firDraft?.[label] && !firDraft?.[id])
+    .map(([, , role]) => role);
 
   // Which processing steps are missing. A step is offered only when the data
   // it needs is stored, the step has not been done, and the case is not final.
   const caseIsFinal = isApproved || currentCase?.status === "APPROVED";
-  const canExtract = !!transcript?.text && !entities && !caseIsFinal;
-  const canGenerate = !!entities && !firDraft && !caseIsFinal;
+  // While the recording is being processed, the server refuses these steps
+  // (409): they are not offered (the processing panel says what is running)
+  const canExtract = !!transcript?.text && !entities && !caseIsFinal && !processingActive;
+  const canGenerate = !!entities && !firDraft && !caseIsFinal && !processingActive;
   // Made from an earlier (or unknown) transcript version: kept, but redone
   // only on the officer's request
   const entitiesStale = entities?.is_stale === true;
   const draftStale = firDraft?.is_stale === true;
-  const canReExtract = !!transcript?.text && entitiesStale && !caseIsFinal;
+  const canReExtract = !!transcript?.text && entitiesStale && !caseIsFinal && !processingActive;
   // Regenerating replaces the draft (after confirmation): offered for an
   // out-of-date draft, and for a current one (for example after editing the
   // extracted information), whenever the information is current
-  const canRegenerate = !!firDraft && !!entities && !entitiesStale && !caseIsFinal;
-  const showRegenerate = !!firDraft && !caseIsFinal && (draftStale || canRegenerate);
+  const canRegenerate =
+    !!firDraft && !!entities && !entitiesStale && !caseIsFinal && !processingActive;
+  const showRegenerate =
+    !!firDraft && !caseIsFinal && !processingActive && (draftStale || canRegenerate);
+  // The recording can be attached while nothing is being (or was) processed
+  // for the case, or when the earlier recording was lost before it was
+  // transcribed; otherwise the processing panel shows where things stand
+  const processingStatus = processing?.processing_status ?? null;
+  const canAttachRecording =
+    processingStatus === null ||
+    (processingStatus === "failed" && processing?.processing_error_code === "audio_missing");
   const regenerateBlocked = hasUnsavedChanges || entitiesDirty;
 
   return (
@@ -508,6 +587,19 @@ function Review() {
         </div>
       </div>
 
+      {/* Background processing of the recording: shown while it runs, and
+          with the reason and Retry when it failed */}
+      <div className="mb-6 empty:hidden">
+        <ProcessingStatus
+          processing={processing}
+          paused={processingPaused}
+          onResume={resumeProcessingChecks}
+          onRetry={retryProcessingRun}
+          retrying={processingRetrying}
+          retryError={processingRetryError}
+        />
+      </div>
+
       <div className="grid lg:grid-cols-3 gap-6">
         {/* Left Column - Transcript & Entities */}
         <div className="lg:col-span-1 space-y-6">
@@ -535,7 +627,14 @@ function Review() {
               <h3 className="text-lg font-semibold text-gray-900 mb-3">
                 Transcript
               </h3>
-              <AttachRecording caseId={caseId} onRefresh={refreshCase} />
+              {canAttachRecording ? (
+                <AttachRecording caseId={caseId} onRefresh={refreshCase} />
+              ) : (
+                <p className="text-sm text-gray-600">
+                  The recording is stored. Its transcript appears here when transcription has
+                  finished.
+                </p>
+              )}
             </div>
           ) : (
             <TranscriptPanel
@@ -549,7 +648,7 @@ function Review() {
               blockedReason={
                 hasUnsavedChanges
                   ? "Save or cancel your changes to the FIR text first: saving a correction reloads the case."
-                  : null
+                  : processingBlockedReason
               }
               onRefresh={refreshCase}
               onEditingChange={setTranscriptDirty}
@@ -571,6 +670,7 @@ function Review() {
                 transcript={transcript}
                 language={currentCase?.language}
                 caseIsFinal={caseIsFinal}
+                blockedReason={processingBlockedReason}
                 onSaved={(saved) => {
                   setEntities(saved);
                   setEntitiesSavedHere(true);
@@ -661,17 +761,18 @@ function Review() {
 
             <div className="space-y-4">
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Officer Name
-                </label>
-                <input
-                  type="text"
-                  value={officerName}
-                  onChange={(e) => setOfficerName(e.target.value)}
-                  disabled={isApproved}
-                  className="input"
-                  placeholder="Enter your name"
-                />
+                <p className="block text-sm font-medium text-gray-700 mb-1">
+                  Signed in as
+                </p>
+                <p className="text-sm text-gray-900" data-testid="acting-officer">
+                  {signedInOfficer
+                    ? `${signedInOfficer.name} (${signedInOfficer.badge_id})`
+                    : "Not signed in"}
+                </p>
+                <p className="text-xs text-gray-500 mt-1">
+                  Reviews, approvals and rejections are recorded under this
+                  signed-in officer.
+                </p>
               </div>
 
               <div>
@@ -1006,6 +1107,11 @@ function Review() {
                       </p>
                     </>
                   )
+                )}
+                {unverifiedRoles.length > 0 && (
+                  <p className="mt-2 text-xs text-gray-400" data-testid="unverified-officer-labels">
+                    Not verified (recorded before officer sign-in): {unverifiedRoles.join(", ")}.
+                  </p>
                 )}
               </div>
             )}

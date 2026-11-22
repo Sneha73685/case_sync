@@ -13,6 +13,7 @@ import {
   deleteCase,
 } from "../api/api";
 import { displayTimestamp } from "../utils/timestamps";
+import { PROCESSING_BADGE_LABELS, isActiveProcessing } from "../utils/processing";
 
 // Status badge component
 function StatusBadge({ status }) {
@@ -40,6 +41,31 @@ function LanguageBadge({ language }) {
   );
 }
 
+// Background processing of the recording, shown beside (and separate from)
+// the review status. Nothing for a case never processed.
+const PROCESSING_BADGE_CLASSES = {
+  queued: "bg-gray-100 text-gray-700",
+  transcribing: "bg-blue-100 text-blue-800",
+  extracting: "bg-blue-100 text-blue-800",
+  ready: "bg-emerald-50 text-emerald-700",
+  failed: "bg-red-100 text-red-800",
+};
+
+export function ProcessingBadge({ status }) {
+  const label = PROCESSING_BADGE_LABELS[status];
+  if (!label) return null;
+  return (
+    <span
+      className={`badge ${PROCESSING_BADGE_CLASSES[status]}`}
+      data-testid="processing-badge"
+      title="Processing of the recording (separate from the review status)"
+    >
+      <span className="sr-only">Processing: </span>
+      {label}
+    </span>
+  );
+}
+
 // How the case was created. registered_at is the authoritative distinction:
 // it is set only by registration, never for an audio-first upload.
 function SourceBadge({ registeredAt }) {
@@ -54,6 +80,7 @@ function SourceBadge({ registeredAt }) {
 function progressLabel(caseItem) {
   if (caseItem.has_fir_draft) return "FIR draft ready";
   if (caseItem.has_transcript) return "Transcribed";
+  if (caseItem.processing_status) return "Recording stored";
   return "Awaiting recording";
 }
 
@@ -499,7 +526,10 @@ function Dashboard() {
                       <LanguageBadge language={caseItem.language} />
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap">
-                      <StatusBadge status={caseItem.status} />
+                      <div className="flex flex-col items-start gap-1">
+                        <StatusBadge status={caseItem.status} />
+                        <ProcessingBadge status={caseItem.processing_status} />
+                      </div>
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-600">
                       {progressLabel(caseItem)}
@@ -521,7 +551,21 @@ function Dashboard() {
                         >
                           View →
                         </button>
-                        {caseItem.status === "DRAFT" && (
+                        {caseItem.processing_status === "failed" && (
+                          <button
+                            className="text-red-700 hover:text-red-900 font-medium ml-2"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleCaseClick(caseItem);
+                            }}
+                            aria-label={`Open case ${caseItem.id.substring(0, 8).toUpperCase()} to retry its processing`}
+                          >
+                            Open to retry
+                          </button>
+                        )}
+                        {/* Not while the recording is being processed: the
+                            server refuses it (409) */}
+                        {caseItem.status === "DRAFT" && !isActiveProcessing(caseItem.processing_status) && (
                           <button
                             className="text-red-600 hover:text-red-900 font-medium ml-2"
                             onClick={(e) => handleDeleteCase(caseItem, e)}

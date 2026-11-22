@@ -21,11 +21,16 @@ const api = axios.create({
   },
 });
 
-// Transcription and entity extraction can take minutes (long recordings, or
-// the first extraction after a restart, which loads the language model).
-// These calls get a longer limit so that a slow but successful operation is
-// not reported as failed.
+// A manual entity extraction runs within its request and can take minutes
+// (the first extraction after a restart loads the language model): it gets a
+// longer limit so that a slow but successful extraction is not reported as
+// failed.
 const LONG_OPERATION_TIMEOUT = 300000; // 5 minutes
+
+// An upload is answered (202) as soon as the recording is stored: it no
+// longer waits for transcription, which runs in the background. Its limit
+// covers only sending the file (up to 50 MB) over a slow connection.
+const UPLOAD_TRANSFER_TIMEOUT = 300000; // 5 minutes
 
 // Request interceptor for debugging
 api.interceptors.request.use(
@@ -121,6 +126,23 @@ export async function toApiError(error) {
   return result;
 }
 
+// Called when the server answers 401 to any request except sign-in: the
+// officer's session has ended (logout elsewhere, idle or absolute expiry,
+// deactivation). Registered by the authentication store (store/useAuth.js),
+// which this module does not import, to keep the two independent.
+let unauthorizedHandler = null;
+
+/**
+ * Register the function called when a request is refused with 401.
+ * @param {Function|null} handler
+ */
+export function setUnauthorizedHandler(handler) {
+  unauthorizedHandler = handler;
+}
+
+// A failed sign-in is answered with 401 too; it is not an ended session.
+const isSignInRequest = (config) => config?.url === "/auth/login";
+
 // Response interceptor for error handling
 api.interceptors.response.use(
   (response) => {
@@ -134,16 +156,55 @@ api.interceptors.response.use(
       error.response?.status ?? "no response",
     );
 
+    if (error.response?.status === 401 && !isSignInRequest(error.config) && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
+
     return Promise.reject(await toApiError(error));
   },
 );
 
+// ============== Authentication APIs ==============
+//
+// The session is an HttpOnly cookie set by the server (path /api): this
+// code never sees or stores the token. Requests are same-origin (Vite proxy
+// in development, nginx in Docker), so the browser sends it automatically.
+
+/**
+ * Sign in with a badge ID and password.
+ * @returns {Promise} The signed-in officer { id, badge_id, name, police_station }
+ */
+export const login = async (badgeId, password) => {
+  const response = await api.post("/auth/login", { badge_id: badgeId, password });
+  return response.data;
+};
+
+/**
+ * End the current session.
+ * @returns {Promise} { success: true }
+ */
+export const logout = async () => {
+  const response = await api.post("/auth/logout", {});
+  return response.data;
+};
+
+/**
+ * The signed-in officer; rejected with status 401 when there is no session.
+ * @returns {Promise} { id, badge_id, name, police_station }
+ */
+export const getCurrentOfficer = async () => {
+  const response = await api.get("/auth/me");
+  return response.data;
+};
+
 // ============== Audio Upload APIs ==============
 
 /**
- * Upload audio file for transcription
+ * Upload a recording as a new case (audio-first). Answered with HTTP 202 as
+ * soon as the recording is stored and queued: transcription and extraction
+ * run in the background (follow them with getProcessingStatus).
  * @param {File} file - Audio file to upload
- * @returns {Promise} Response with case_id, transcript, and detected_language
+ * @returns {Promise<{success: boolean, message: string, case_id: string, processing_status: string}>}
  */
 export const uploadAudio = async (file) => {
   const formData = new FormData();
@@ -153,16 +214,17 @@ export const uploadAudio = async (file) => {
     headers: {
       "Content-Type": "multipart/form-data",
     },
-    timeout: LONG_OPERATION_TIMEOUT,
+    timeout: UPLOAD_TRANSFER_TIMEOUT,
   });
 
   return response.data;
 };
 
 /**
- * Attach the recording of a registered case and transcribe it (version 1 of
- * its transcript). Refused (409) when the case already has a recording.
- * Only transcribes: extraction and FIR generation are separate actions.
+ * Attach the recording of a registered case. Answered with HTTP 202 once it
+ * is stored and queued; it is then transcribed (version 1 of the transcript)
+ * and the information extracted in the background. Refused (409) when the
+ * case already has a recording or is being processed.
  * @param {string} caseId - Case UUID
  * @param {File} file - Audio file to upload
  * @returns {Promise} Same shape as uploadAudio
@@ -171,13 +233,41 @@ export const uploadAudioToCase = async (caseId, file) => {
   const formData = new FormData();
   formData.append("file", file);
 
-  const response = await api.post(`/upload/audio/${caseId}`, formData, {
+  const response = await api.post(`/upload/audio/${segment(caseId)}`, formData, {
     headers: {
       "Content-Type": "multipart/form-data",
     },
-    timeout: LONG_OPERATION_TIMEOUT,
+    timeout: UPLOAD_TRANSFER_TIMEOUT,
   });
 
+  return response.data;
+};
+
+// ============== Background processing APIs ==============
+
+/**
+ * Where the processing of a case's recording stands.
+ * @param {string} caseId - Case UUID
+ * @returns {Promise<{case_id: string, processing_status: string|null,
+ *   processing_error_code: string|null, processing_error_message: string|null,
+ *   processing_attempts: number|null, processing_updated_at: string|null}>}
+ *   The error code and its fixed message are given only while failed.
+ */
+export const getProcessingStatus = async (caseId) => {
+  const response = await api.get(`/cases/${segment(caseId)}/processing`);
+  return response.data;
+};
+
+/**
+ * Queue a case whose processing failed again (HTTP 202). It resumes with
+ * extraction when the case has a transcript, otherwise with transcription.
+ * Refused (409) unless the processing failed, or when the recording is
+ * missing; (400) for an approved case.
+ * @param {string} caseId - Case UUID
+ * @returns {Promise<{success: boolean, message: string, case_id: string, processing_status: string}>}
+ */
+export const retryProcessing = async (caseId) => {
+  const response = await api.post(`/cases/${segment(caseId)}/retry`, {});
   return response.data;
 };
 
@@ -261,7 +351,7 @@ export const getTranscriptVersions = async (caseId) => {
  * @returns {Promise} Extracted entities
  */
 export const extractEntities = async (caseId) => {
-  const response = await api.post(`/ner/extract/${caseId}`, null, {
+  const response = await api.post(`/ner/extract/${caseId}`, {}, {
     timeout: LONG_OPERATION_TIMEOUT,
   });
   return response.data;
@@ -345,22 +435,17 @@ export const updateFIRDraft = async (caseId, data) => {
 // ============== Review APIs ==============
 
 /**
- * Update case status
+ * Update case status. The officer recorded for a review, approval or
+ * rejection is the signed-in officer, taken by the server from the session;
+ * no officer name is sent.
  * @param {string} caseId - Case UUID
- * @param {string} status - New status (DRAFT, REVIEWED, APPROVED)
- * @param {string} officerName - Optional officer name
+ * @param {string} status - New status (DRAFT, REVIEWED, APPROVED, REJECTED)
  * @param {string} notes - Optional notes
  * @returns {Promise} Status update response
  */
-export const updateCaseStatus = async (
-  caseId,
-  status,
-  officerName = null,
-  notes = null,
-) => {
+export const updateCaseStatus = async (caseId, status, notes = null) => {
   const response = await api.put(`/review/status/${caseId}`, {
     status,
-    officer_name: officerName,
     notes,
   });
   return response.data;

@@ -6,6 +6,7 @@ import api, {
   assignPersonRole,
   confirmPerson,
   deletePerson,
+  extractEntities,
   formatValidationErrors,
   getCaseDetail,
   getPeople,
@@ -13,9 +14,17 @@ import api, {
   getTranscript,
   getTranscriptVersions,
   generateFIR,
+  getCurrentOfficer,
+  getProcessingStatus,
+  login,
+  logout,
+  setUnauthorizedHandler,
+  updateCaseStatus,
   importExtractedPeople,
   regenerateFIR,
   registerCase,
+  retryProcessing,
+  uploadAudio,
   removePersonRole,
   renamePerson,
   toApiError,
@@ -529,6 +538,24 @@ describe("people errors", () => {
   });
 });
 
+describe("entity extraction", () => {
+  // The backend validates an optional JSON object body: a literal JSON null
+  // is refused with 422 ("Input should be a valid dictionary or object...")
+  // before extraction runs. An empty object reaches the handler.
+  it("posts an empty JSON object, never null, with the long timeout", async () => {
+    const seen = recordRequests({ success: true, case_id: CASE });
+
+    await extractEntities(CASE);
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0].method).toBe("post");
+    expect(seen[0].url).toBe(`/ner/extract/${CASE}`);
+    expect(seen[0].data).toBe("{}");
+    expect(sentBody(seen[0])).toEqual({});
+    expect(seen[0].timeout).toBe(300000);
+  });
+});
+
 describe("FIR regeneration", () => {
   const OVERRIDES = {
     complainant_name: "Asha Verma",
@@ -583,5 +610,152 @@ describe("FIR regeneration", () => {
     expect(logged).toContain(String(status));
     for (const value of Object.values(OVERRIDES)) expect(logged).not.toContain(value);
     expect(logged).not.toContain("detail");
+  });
+});
+
+describe("authentication", () => {
+  const OFFICER = { id: "o-1", badge_id: "MH-1234", name: "Asha Inspector", police_station: "P.S." };
+  const refused = (status, url, method = "get") => () => {
+    throw httpError(status, { detail: "Authentication required. Please sign in." }, { method, url });
+  };
+
+  afterEach(() => setUnauthorizedHandler(null));
+
+  it("signs in with the badge ID and password as JSON", async () => {
+    const seen = recordRequests(OFFICER);
+
+    expect(await login("MH-1234", "synthetic-password")).toEqual(OFFICER);
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0].method).toBe("post");
+    expect(seen[0].url).toBe("/auth/login");
+    expect(sentBody(seen[0])).toEqual({ badge_id: "MH-1234", password: "synthetic-password" });
+  });
+
+  it("never writes the password to the console", async () => {
+    useAdapter(refused(401, "/auth/login", "post"));
+    await expect(login("MH-1234", "synthetic-password")).rejects.toThrow();
+    expect(consoleText()).not.toContain("synthetic-password");
+  });
+
+  it("signs out with POST /auth/logout and reads the officer from GET /auth/me", async () => {
+    const seen = recordRequests(OFFICER);
+
+    await logout();
+    expect(await getCurrentOfficer()).toEqual(OFFICER);
+
+    expect(seen.map((config) => [config.method, config.url])).toEqual([
+      ["post", "/auth/logout"], ["get", "/auth/me"],
+    ]);
+  });
+
+  it("sends no officer name with a status change", async () => {
+    const seen = recordRequests({});
+
+    await updateCaseStatus(CASE, "APPROVED", "Checked.");
+
+    expect(seen[0].url).toBe(`/review/status/${CASE}`);
+    expect(sentBody(seen[0])).toEqual({ status: "APPROVED", notes: "Checked." });
+  });
+
+  it("reports a request refused with 401 to the registered handler", async () => {
+    const handler = vi.fn();
+    setUnauthorizedHandler(handler);
+    useAdapter(refused(401, `/review/case/${CASE}`));
+
+    await expect(getCaseDetail(CASE)).rejects.toMatchObject({
+      status: 401, message: "Authentication required. Please sign in.",
+    });
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not treat a failed sign-in as an ended session", async () => {
+    const handler = vi.fn();
+    setUnauthorizedHandler(handler);
+    useAdapter(() => {
+      throw httpError(401, { detail: "Sign-in failed. Check the badge ID and password." },
+        { method: "post", url: "/auth/login" });
+    });
+
+    await expect(login("MH-1234", "wrong")).rejects.toMatchObject({
+      status: 401, message: "Sign-in failed. Check the badge ID and password.",
+    });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it.each([403, 404, 500])("does not end the session on HTTP %s", async (status) => {
+    const handler = vi.fn();
+    setUnauthorizedHandler(handler);
+    useAdapter(refused(status, `/review/case/${CASE}`));
+
+    await expect(getCaseDetail(CASE)).rejects.toMatchObject({ status });
+    expect(handler).not.toHaveBeenCalled();
+  });
+});
+
+describe("background processing", () => {
+  const ACCEPTED = { success: true, message: "Recording stored.", case_id: CASE, processing_status: "queued" };
+
+  afterEach(() => setUnauthorizedHandler(null));
+
+  it("uploads a new recording and returns the 202 answer as it is", async () => {
+    const seen = recordRequests(ACCEPTED, 202);
+    const file = new File(["sound"], "statement.wav");
+
+    expect(await uploadAudio(file)).toEqual(ACCEPTED);
+
+    expect(seen[0].method).toBe("post");
+    expect(seen[0].url).toBe("/upload/audio");
+    expect(seen[0].data).toBeInstanceOf(FormData);
+    // The limit covers sending the file only: the answer does not wait for transcription
+    expect(seen[0].timeout).toBe(300000);
+  });
+
+  it("attaches a recording to a case and returns the 202 answer as it is", async () => {
+    const seen = recordRequests(ACCEPTED, 202);
+
+    expect(await uploadAudioToCase(CASE, new File(["sound"], "statement.wav"))).toEqual(ACCEPTED);
+
+    expect(seen[0].url).toBe(`/upload/audio/${CASE}`);
+  });
+
+  it("reads the processing status of a case", async () => {
+    const body = {
+      case_id: CASE, processing_status: "failed", processing_error_code: "asr_timeout",
+      processing_error_message: "Did not answer in time.", processing_attempts: 1,
+      processing_updated_at: "2026-11-22T10:00:00Z",
+    };
+    const seen = recordRequests(body);
+
+    expect(await getProcessingStatus(CASE)).toEqual(body);
+
+    expect(seen.map((config) => [config.method, config.url])).toEqual([["get", `/cases/${CASE}/processing`]]);
+  });
+
+  it("retries a failed case with POST", async () => {
+    const seen = recordRequests(ACCEPTED, 202);
+
+    expect(await retryProcessing(CASE)).toEqual(ACCEPTED);
+
+    expect(seen.map((config) => [config.method, config.url])).toEqual([["post", `/cases/${CASE}/retry`]]);
+    expect(sentBody(seen[0])).toEqual({});
+  });
+
+  it("encodes the case ID in the new routes", async () => {
+    const seen = recordRequests({});
+    await getProcessingStatus("a/b?c");
+    await retryProcessing("a/b?c");
+    expect(seen.map((config) => config.url)).toEqual(["/cases/a%2Fb%3Fc/processing", "/cases/a%2Fb%3Fc/retry"]);
+  });
+
+  it("still ends the session when a status check is refused with 401", async () => {
+    const handler = vi.fn();
+    setUnauthorizedHandler(handler);
+    useAdapter(() => {
+      throw httpError(401, { detail: "Authentication required." }, { method: "get", url: `/cases/${CASE}/processing` });
+    });
+
+    await expect(getProcessingStatus(CASE)).rejects.toMatchObject({ status: 401 });
+    expect(handler).toHaveBeenCalledTimes(1);
   });
 });
