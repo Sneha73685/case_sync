@@ -628,7 +628,22 @@ function Review() {
                 Transcript
               </h3>
               {canAttachRecording ? (
-                <AttachRecording caseId={caseId} onRefresh={refreshCase} />
+                <AttachRecording
+                  caseId={caseId}
+                  onRefresh={refreshCase}
+                  // Registered without audio and never processed: the case
+                  // language is still the one given at registration, not a
+                  // detected one (the case record is checked too: the live
+                  // status loads later). A case created by an earlier audio
+                  // upload (no registered_at) may hold a detected language.
+                  registeredLanguage={
+                    currentCase?.registered_at &&
+                    processingStatus === null &&
+                    currentCase?.processing_status == null
+                      ? currentCase?.language
+                      : null
+                  }
+                />
               ) : (
                 <p className="text-sm text-gray-600">
                   The recording is stored. Its transcript appears here when transcription has

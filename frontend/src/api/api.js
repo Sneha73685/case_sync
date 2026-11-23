@@ -199,16 +199,44 @@ export const getCurrentOfficer = async () => {
 
 // ============== Audio Upload APIs ==============
 
+// The values the server accepts for declared_language
+export const DECLARED_LANGUAGES = Object.freeze(["hi", "en", "mixed"]);
+
+/**
+ * The multipart body of a recording upload: the file and the officer's
+ * declarations, which the server requires (422 otherwise). Nothing is sent
+ * unless consent was explicitly confirmed and a valid language chosen.
+ *
+ * The "multipart/form-data" header given with these requests only stops
+ * axios from turning the FormData into JSON (the instance default); in the
+ * browser axios removes it, and the browser sets the header with its
+ * boundary.
+ */
+function recordingForm(file, { consent, declaredLanguage } = {}) {
+  if (consent !== true) {
+    throw new Error("Confirm the recording consent before uploading. Nothing was sent.");
+  }
+  if (!DECLARED_LANGUAGES.includes(declaredLanguage)) {
+    throw new Error("Choose the language of the recording before uploading. Nothing was sent.");
+  }
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("consent", "true");
+  formData.append("declared_language", declaredLanguage);
+  return formData;
+}
+
 /**
  * Upload a recording as a new case (audio-first). Answered with HTTP 202 as
  * soon as the recording is stored and queued: transcription and extraction
  * run in the background (follow them with getProcessingStatus).
  * @param {File} file - Audio file to upload
+ * @param {{consent: boolean, declaredLanguage: string}} declarations - consent
+ *   must be true; declaredLanguage one of DECLARED_LANGUAGES
  * @returns {Promise<{success: boolean, message: string, case_id: string, processing_status: string}>}
  */
-export const uploadAudio = async (file) => {
-  const formData = new FormData();
-  formData.append("file", file);
+export const uploadAudio = async (file, declarations) => {
+  const formData = recordingForm(file, declarations);
 
   const response = await api.post("/upload/audio", formData, {
     headers: {
@@ -227,11 +255,11 @@ export const uploadAudio = async (file) => {
  * case already has a recording or is being processed.
  * @param {string} caseId - Case UUID
  * @param {File} file - Audio file to upload
+ * @param {{consent: boolean, declaredLanguage: string}} declarations - As for uploadAudio
  * @returns {Promise} Same shape as uploadAudio
  */
-export const uploadAudioToCase = async (caseId, file) => {
-  const formData = new FormData();
-  formData.append("file", file);
+export const uploadAudioToCase = async (caseId, file, declarations) => {
+  const formData = recordingForm(file, declarations);
 
   const response = await api.post(`/upload/audio/${segment(caseId)}`, formData, {
     headers: {

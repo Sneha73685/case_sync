@@ -15,6 +15,11 @@ import { uploadAudio } from "../api/api";
 // The same file check as attaching a recording to a registered case: the
 // extensions the backend accepts, and its size limit
 import { AUDIO_EXTENSIONS, checkAudioFile } from "../components/AttachRecording";
+import RecordingDeclarations, {
+  MAX_RECORDING_MINUTES,
+  missingForUpload,
+  uploadErrorMessage,
+} from "../components/RecordingDeclarations";
 
 export const QUEUED_NOTICE =
   "Recording uploaded. It is being transcribed in the background, and the information will be " +
@@ -28,6 +33,10 @@ function Upload() {
   // Local state
   const [file, setFile] = useState(null);
   const [dragActive, setDragActive] = useState(false);
+  // The officer's declarations: never assumed. A new case has no
+  // registration, so there is no language to suggest.
+  const [consent, setConsent] = useState(false);
+  const [declaredLanguage, setDeclaredLanguage] = useState("");
   // Only the upload itself is waited for: nothing is transcribed meanwhile
   const [sending, setSending] = useState(false);
   // Set synchronously: a second press before the next render uploads nothing
@@ -46,9 +55,11 @@ function Upload() {
         return;
       }
 
+      // Consent confirmed for one recording does not carry over to another
+      if (file) setConsent(false);
       setFile(selectedFile);
     },
-    [setError],
+    [file, setError],
   );
 
   // Handle drag events
@@ -88,13 +99,20 @@ function Upload() {
 
   // Upload, then open the case page as soon as the server has accepted the
   // recording (202). Transcription and extraction run in the background.
+  const missing = missingForUpload({ file, consent, declaredLanguage });
+  const ready = missing.length === 0;
+
   const handleUpload = async () => {
-    if (!file || uploading.current) return;
+    if (!ready || uploading.current) return;
     uploading.current = true;
     setSending(true);
 
     try {
-      const accepted = await uploadAudio(file);
+      const accepted = await uploadAudio(file, { consent, declaredLanguage });
+      // Only an accepted, queued recording (202) opens a case page
+      if (!accepted?.case_id) {
+        throw new Error("The server did not confirm that the recording was stored.");
+      }
 
       // The case page loads the case again; this is only what is known now
       setCurrentCase({
@@ -107,7 +125,7 @@ function Upload() {
       navigate(`/review/${accepted.case_id}`);
     } catch (error) {
       // Nothing was accepted: the officer stays here and can try again
-      setError(error.message);
+      setError(uploadErrorMessage(error));
     } finally {
       uploading.current = false;
       setSending(false);
@@ -117,6 +135,7 @@ function Upload() {
   // Clear current file
   const handleClear = () => {
     setFile(null);
+    setConsent(false);
     reset();
   };
 
@@ -362,6 +381,9 @@ function Upload() {
                 <p className="text-sm text-gray-400">
                   Supported: {AUDIO_EXTENSIONS.join(", ")} (max 50MB)
                 </p>
+                <p className="text-sm text-gray-400">
+                  Recordings up to {MAX_RECORDING_MINUTES} minutes long
+                </p>
               </div>
             </label>
           )}
@@ -377,15 +399,33 @@ function Upload() {
           </div>
         )}
 
-        {/* Upload Button */}
-        {file && !sending && (
+        <div className="mt-6 border-t border-gray-100 pt-6">
+          <RecordingDeclarations
+            idPrefix="upload"
+            consent={consent}
+            onConsentChange={setConsent}
+            declaredLanguage={declaredLanguage}
+            onLanguageChange={setDeclaredLanguage}
+            disabled={sending}
+          />
+        </div>
+
+        {/* Upload Button: enabled once the recording and both declarations are given */}
+        {!sending && (
           <div className="mt-6 text-center">
             <button
               onClick={handleUpload}
-              className="btn btn-primary px-8 py-3 text-lg"
+              disabled={!ready}
+              aria-describedby={ready ? undefined : "upload-missing"}
+              className="btn btn-primary px-8 py-3 text-lg disabled:opacity-50 disabled:cursor-not-allowed"
             >
               Upload recording
             </button>
+            {!ready && (
+              <p id="upload-missing" className="mt-2 text-sm text-gray-600">
+                Before uploading: {missing.join("; ")}.
+              </p>
+            )}
           </div>
         )}
       </div>
@@ -427,7 +467,7 @@ function Upload() {
       <div className="card bg-blue-50 border-blue-200">
         <h3 className="font-medium text-gray-900 mb-2">How it works</h3>
         <ol className="list-decimal list-inside space-y-2 text-sm text-gray-600">
-          <li>Upload an audio recording of the complaint (Hindi or English); the case page opens at once</li>
+          <li>Upload an audio recording of the complaint (Hindi, English or mixed, up to {MAX_RECORDING_MINUTES} minutes), confirm the complainant&apos;s consent and declare its language; the case page opens at once</li>
           <li>In the background, Deepgram speech recognition transcribes it, then persons, locations and dates are extracted; the case page shows the progress</li>
           <li>On the case page, check and correct the transcript</li>
           <li>Check the extracted information: it is a suggestion, not a finding</li>

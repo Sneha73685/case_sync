@@ -23,6 +23,7 @@ import {
 } from "../api/api";
 import { renderRoute } from "../test/renderRoute";
 import { localDisplay } from "../test/timezone";
+import { CONSENT_STATEMENT } from "../components/RecordingDeclarations";
 
 vi.mock("../api/api", () => ({
   getCaseDetail: vi.fn(),
@@ -97,6 +98,9 @@ const openReview = () => {
 };
 
 const audio = (name = "statement.flac") => new File(["sound"], name, { type: "" });
+const attachButton = () => screen.getByRole("button", { name: "Attach recording" });
+const consentBox = () => screen.getByRole("checkbox", { name: CONSENT_STATEMENT });
+const languageSelect = () => screen.getByRole("combobox", { name: /Language of the recording/ });
 
 // By default the server agrees with the page: no people, and the current
 // transcript version is the one the page shows
@@ -146,6 +150,10 @@ describe("Attach Recording panel", () => {
 
     await user.upload(input, audio("Statement.FLAC"));
     expect(screen.queryByText(/Unsupported file format/)).toBeNull();
+    // Still waits for the consent
+    expect(attachButton().disabled).toBe(true);
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(consentBox());
     expect(screen.getByRole("button", { name: "Attach recording" }).disabled).toBe(false);
   });
 
@@ -159,10 +167,14 @@ describe("Attach Recording panel", () => {
     const { user } = openReview();
 
     await user.upload(await screen.findByLabelText("Complaint recording"), audio());
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(consentBox());
     await user.click(screen.getByRole("button", { name: "Attach recording" }));
 
     expect(await screen.findByText(/Processing the recording: Waiting to start/)).toBeTruthy();
-    expect(uploadAudioToCase).toHaveBeenCalledWith(CASE_ID, expect.any(File));
+    expect(uploadAudioToCase).toHaveBeenCalledWith(
+      CASE_ID, expect.any(File), { consent: true, declaredLanguage: "en" },
+    );
     expect(getCaseDetail).toHaveBeenCalledTimes(2);
     expect(useStore.getState().successMessage).toMatch(/being transcribed in the background/);
     // Never claims that the transcription is done
@@ -182,6 +194,8 @@ describe("Attach Recording panel", () => {
     const { user } = openReview();
 
     await user.upload(await screen.findByLabelText("Complaint recording"), audio());
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(consentBox());
     await user.click(screen.getByRole("button", { name: "Attach recording" }));
 
     expect(await screen.findByText(/Attaching the recording failed: Speech-to-text/)).toBeTruthy();
@@ -204,11 +218,195 @@ describe("Attach Recording panel", () => {
     const { user } = openReview();
 
     await user.upload(await screen.findByLabelText("Complaint recording"), audio());
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(consentBox());
     await user.click(screen.getByRole("button", { name: "Attach recording" }));
 
     expect(await screen.findByText(/Processing the recording: Transcribing/)).toBeTruthy();
     expect(useStore.getState().error).toBeNull();
     expect(useStore.getState().successMessage).toMatch(/The recording was stored/);
+  });
+});
+
+describe("Attach Recording declarations", () => {
+  const openAttach = async (caseOverrides = {}) => {
+    vi.mocked(getCaseDetail).mockResolvedValue(detail(registeredCase(caseOverrides)));
+    const view = openReview();
+    await screen.findByLabelText("Complaint recording");
+    return view;
+  };
+
+  it("shows the consent unchecked by default and the 10-minute limit", async () => {
+    await openAttach();
+    expect(consentBox().checked).toBe(false);
+    expect(document.body.textContent).toMatch(/up to 50MB and 10 minutes/);
+  });
+
+  it("suggests Hindi when Hindi was chosen at registration", async () => {
+    const { user } = await openAttach({ language: "hi" });
+    expect(languageSelect().value).toBe("hi");
+    expect(screen.getByText(/Suggested from the language recorded at registration/)).toBeTruthy();
+
+    // Only the consent is then missing
+    await user.upload(screen.getByLabelText("Complaint recording"), audio());
+    await user.click(consentBox());
+    expect(attachButton().disabled).toBe(false);
+  });
+
+  it.each([
+    // The registration form starts at English and the server defaults to
+    // English, so a stored "en" does not show that anyone chose it
+    ["English, which may be the registration default", "en"],
+    ["an unknown value", "fr"],
+    ["a missing value", null],
+    ["mixed, which is never assumed", "mixed"],
+  ])("requires an explicit choice for %s", async (_name, registered) => {
+    const { user } = await openAttach({ language: registered });
+    expect(languageSelect().value).toBe("");
+    expect(screen.queryByText(/Suggested from the language recorded at registration/)).toBeNull();
+
+    await user.upload(screen.getByLabelText("Complaint recording"), audio());
+    await user.click(consentBox());
+    expect(attachButton().disabled).toBe(true);
+    expect(screen.getByText(/Before attaching: choose the language of the recording\./)).toBeTruthy();
+
+    await user.selectOptions(languageSelect(), "mixed");
+    expect(attachButton().disabled).toBe(false);
+  });
+
+  it("does not suggest a language for a case created by an audio upload", async () => {
+    // No registered_at: the stored language may have been detected
+    await openAttach({ language: "hi", registered_at: null });
+    expect(languageSelect().value).toBe("");
+  });
+
+  it("submits English only after the officer chooses it", async () => {
+    vi.mocked(uploadAudioToCase).mockResolvedValue({
+      success: true, message: "", case_id: CASE_ID, processing_status: "queued",
+    });
+    const { user } = await openAttach({ language: "en" });
+    await user.upload(screen.getByLabelText("Complaint recording"), audio());
+    await user.click(consentBox());
+    expect(attachButton().disabled).toBe(true);
+
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(attachButton());
+    await waitFor(() => expect(uploadAudioToCase).toHaveBeenCalledWith(
+      CASE_ID, expect.any(File), { consent: true, declaredLanguage: "en" },
+    ));
+  });
+
+  it("does not suggest a language once the case was processed", async () => {
+    // The case language may then be the detected one, not the registered one
+    vi.mocked(getCaseDetail).mockResolvedValue(detail(registeredCase({
+      language: "hi", processing_status: "failed", processing_error_code: "audio_missing",
+    })));
+    vi.mocked(getProcessingStatus).mockResolvedValue({
+      case_id: CASE_ID, processing_status: "failed", processing_error_code: "audio_missing",
+      processing_error_message: "The stored recording of this case could not be found.",
+      processing_attempts: 1, processing_updated_at: STAMP,
+    });
+    openReview();
+    await screen.findByLabelText("Complaint recording");
+    expect(languageSelect().value).toBe("");
+  });
+
+  it("cannot attach without consent", async () => {
+    const { user } = await openAttach();
+    await user.upload(screen.getByLabelText("Complaint recording"), audio());
+    await user.selectOptions(languageSelect(), "en");
+
+    expect(attachButton().disabled).toBe(true);
+    expect(screen.getByText(/Before attaching: confirm the recording consent\./)).toBeTruthy();
+    await user.click(attachButton());
+    expect(uploadAudioToCase).not.toHaveBeenCalled();
+  });
+
+  it("submits the language the officer changed it to", async () => {
+    vi.mocked(uploadAudioToCase).mockResolvedValue({
+      success: true, message: "", case_id: CASE_ID, processing_status: "queued",
+    });
+    const { user } = await openAttach({ language: "hi" });
+    await user.upload(screen.getByLabelText("Complaint recording"), audio());
+    await user.selectOptions(languageSelect(), "mixed");
+    await user.click(consentBox());
+    await user.click(attachButton());
+
+    await waitFor(() => expect(uploadAudioToCase).toHaveBeenCalledWith(
+      CASE_ID, expect.any(File), { consent: true, declaredLanguage: "mixed" },
+    ));
+  });
+
+  it.each([
+    [413, "Request failed with status code 413", "The file is too large to upload. Maximum size: 50MB. Nothing was stored."],
+    [422, "The recording is damaged or cannot be read. Nothing was stored.",
+      "The recording was not accepted: The recording is damaged or cannot be read. Nothing was stored."],
+  ])("explains a refused upload (%s) without reporting success", async (status, message, shown) => {
+    vi.mocked(uploadAudioToCase).mockRejectedValue(Object.assign(new Error(message), { status }));
+    const { user } = await openAttach();
+    await user.upload(screen.getByLabelText("Complaint recording"), audio());
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(consentBox());
+    await user.click(attachButton());
+
+    expect(await screen.findByText(`Attaching the recording failed: ${shown}`)).toBeTruthy();
+    expect(useStore.getState().error).toBe(shown);
+    expect(useStore.getState().successMessage).toBeNull();
+  });
+
+  it("reports a refusal, not a stored recording, for a case whose recording was lost", async () => {
+    // Failed with audio_missing before and after the refused attempt
+    const lost = registeredCase({ processing_status: "failed", processing_error_code: "audio_missing" });
+    vi.mocked(getCaseDetail).mockResolvedValue(detail(lost));
+    vi.mocked(getProcessingStatus).mockResolvedValue({
+      case_id: CASE_ID, processing_status: "failed", processing_error_code: "audio_missing",
+      processing_error_message: "The stored recording of this case could not be found.",
+      processing_attempts: 1, processing_updated_at: STAMP,
+    });
+    vi.mocked(uploadAudioToCase).mockRejectedValue(
+      Object.assign(new Error("The file is empty. Nothing was stored."), { status: 422 }),
+    );
+    const { user } = openReview();
+    await user.upload(await screen.findByLabelText("Complaint recording"), audio());
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(consentBox());
+    await user.click(attachButton());
+
+    expect(await screen.findByText(/Attaching the recording failed: The recording was not accepted/)).toBeTruthy();
+    expect(useStore.getState().successMessage).toBeNull();
+  });
+
+  it("does not report success when the session has ended (401)", async () => {
+    vi.mocked(uploadAudioToCase).mockRejectedValue(
+      Object.assign(new Error("Authentication required."), { status: 401 }),
+    );
+    const { user } = await openAttach();
+    await user.upload(screen.getByLabelText("Complaint recording"), audio());
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(consentBox());
+    await user.click(attachButton());
+
+    expect(await screen.findByText("Attaching the recording failed: Authentication required.")).toBeTruthy();
+    expect(useStore.getState().successMessage).toBeNull();
+  });
+
+  it("attaches once however often the button is pressed", async () => {
+    let resolve;
+    vi.mocked(uploadAudioToCase).mockReturnValue(new Promise((res) => { resolve = res; }));
+    const { user } = await openAttach();
+    await user.upload(screen.getByLabelText("Complaint recording"), audio());
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(consentBox());
+    const button = attachButton();
+    const onClick = button[Object.keys(button).find((key) => key.startsWith("__reactProps"))].onClick;
+
+    await act(async () => {
+      onClick();
+      onClick();
+    });
+    expect(screen.getByRole("button", { name: "Uploading the recording…" }).disabled).toBe(true);
+    await act(async () => resolve({ success: true, message: "", case_id: CASE_ID, processing_status: "queued" }));
+    expect(uploadAudioToCase).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1787,6 +1985,8 @@ describe("processing of the recording on the case page", () => {
     await user.click(screen.getByRole("button", { name: "Retry processing" }));
 
     expect(retryProcessing).toHaveBeenCalledWith(CASE_ID);
+    // The stored recording is processed again: nothing is uploaded
+    expect(uploadAudioToCase).not.toHaveBeenCalled();
     expect(await screen.findByText(/Processing the recording: Waiting to start/)).toBeTruthy();
     await advance(2000);
     expect(screen.getByText(/Processing the recording: Transcribing the recording/)).toBeTruthy();

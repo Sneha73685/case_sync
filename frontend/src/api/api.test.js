@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import api, {
+  DECLARED_LANGUAGES,
   PERSON_ORIGINS,
   PERSON_ROLES,
   addPerson,
@@ -32,6 +33,7 @@ import api, {
   updateTranscript,
   uploadAudioToCase,
 } from "./api";
+import { DECLARED_LANGUAGE_OPTIONS } from "../components/RecordingDeclarations";
 
 const PERSONAL = {
   complainant_name: "Ramesh Kumar Singh",
@@ -237,7 +239,7 @@ describe("registration requests", () => {
       return { status: 200, data: { case_id: "c1" }, headers: {}, config };
     });
     const file = new File(["x"], "statement.flac", { type: "audio/flac" });
-    await uploadAudioToCase("c1", file);
+    await uploadAudioToCase("c1", file, { consent: true, declaredLanguage: "hi" });
     expect(seen.method).toBe("post");
     expect(seen.url).toBe("/upload/audio/c1");
     expect(seen.data).toBeInstanceOf(FormData);
@@ -695,6 +697,7 @@ describe("authentication", () => {
 
 describe("background processing", () => {
   const ACCEPTED = { success: true, message: "Recording stored.", case_id: CASE, processing_status: "queued" };
+  const DECLARED = { consent: true, declaredLanguage: "en" };
 
   afterEach(() => setUnauthorizedHandler(null));
 
@@ -702,7 +705,7 @@ describe("background processing", () => {
     const seen = recordRequests(ACCEPTED, 202);
     const file = new File(["sound"], "statement.wav");
 
-    expect(await uploadAudio(file)).toEqual(ACCEPTED);
+    expect(await uploadAudio(file, DECLARED)).toEqual(ACCEPTED);
 
     expect(seen[0].method).toBe("post");
     expect(seen[0].url).toBe("/upload/audio");
@@ -714,7 +717,7 @@ describe("background processing", () => {
   it("attaches a recording to a case and returns the 202 answer as it is", async () => {
     const seen = recordRequests(ACCEPTED, 202);
 
-    expect(await uploadAudioToCase(CASE, new File(["sound"], "statement.wav"))).toEqual(ACCEPTED);
+    expect(await uploadAudioToCase(CASE, new File(["sound"], "statement.wav"), DECLARED)).toEqual(ACCEPTED);
 
     expect(seen[0].url).toBe(`/upload/audio/${CASE}`);
   });
@@ -757,5 +760,75 @@ describe("background processing", () => {
 
     await expect(getProcessingStatus(CASE)).rejects.toMatchObject({ status: 401 });
     expect(handler).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("recording declarations in uploads", () => {
+  const ACCEPTED = { success: true, message: "", case_id: CASE, processing_status: "queued" };
+  const file = () => new File(["sound"], "statement.wav");
+  const uploads = [
+    ["a new recording", (declarations) => uploadAudio(file(), declarations)],
+    ["a recording attached to a case", (declarations) => uploadAudioToCase(CASE, file(), declarations)],
+  ];
+
+  afterEach(() => setUnauthorizedHandler(null));
+
+  it("accepts the same language values as the form offers", () => {
+    expect(DECLARED_LANGUAGES).toEqual(["hi", "en", "mixed"]);
+    expect(DECLARED_LANGUAGE_OPTIONS.map((option) => option.value)).toEqual([...DECLARED_LANGUAGES]);
+  });
+
+  describe.each(uploads)("for %s", (_name, upload) => {
+    it.each(["hi", "en", "mixed"])("sends consent=true and declared_language=%s as form fields", async (language) => {
+      const seen = recordRequests(ACCEPTED, 202);
+
+      expect(await upload({ consent: true, declaredLanguage: language })).toEqual(ACCEPTED);
+
+      const body = seen[0].data;
+      expect(body).toBeInstanceOf(FormData);
+      expect(body.get("file").name).toBe("statement.wav");
+      expect(body.get("consent")).toBe("true");
+      expect(body.get("declared_language")).toBe(language);
+      expect([...body.keys()].sort()).toEqual(["consent", "declared_language", "file"]);
+      // Only a hint that keeps axios from sending JSON; no boundary is set
+      // here (in the browser axios drops it and the browser adds its own)
+      expect(seen[0].headers["Content-Type"]).toBe("multipart/form-data");
+    });
+
+    it.each([
+      ["without consent", { declaredLanguage: "hi" }],
+      ["with consent false", { consent: false, declaredLanguage: "hi" }],
+      ["with consent given as text", { consent: "true", declaredLanguage: "hi" }],
+      ["without a language", { consent: true }],
+      ["with an unknown language", { consent: true, declaredLanguage: "fr" }],
+      ["without declarations", undefined],
+    ])("sends nothing %s", async (_case, declarations) => {
+      const seen = recordRequests(ACCEPTED, 202);
+      await expect(upload(declarations)).rejects.toThrow(/Nothing was sent/);
+      expect(seen).toEqual([]);
+    });
+
+    it.each([
+      [413, { detail: "File too large. Maximum size: 50 MB. Nothing was stored." }],
+      [422, { detail: "The recording is longer than the 10-minute limit. Nothing was stored." }],
+    ])("rejects with the status and the server's message for %s", async (status, data) => {
+      useAdapter((config) => {
+        throw httpError(status, data, config);
+      });
+      await expect(upload({ consent: true, declaredLanguage: "hi" })).rejects.toMatchObject({
+        status, message: data.detail,
+      });
+    });
+
+    it("still ends the session when the upload is refused with 401", async () => {
+      const handler = vi.fn();
+      setUnauthorizedHandler(handler);
+      useAdapter((config) => {
+        throw httpError(401, { detail: "Authentication required." }, config);
+      });
+
+      await expect(upload({ consent: true, declaredLanguage: "en" })).rejects.toMatchObject({ status: 401 });
+      expect(handler).toHaveBeenCalledTimes(1);
+    });
   });
 });
