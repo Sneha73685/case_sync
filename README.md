@@ -10,8 +10,9 @@ This is an undergraduate project under development. Read [Current limitations](#
 
 ## What works today
 
+- **Officer sign-in**: every page and every API route except sign-in requires a signed-in officer. Officers are created by an administrator with `backend/manage_officers.py` (there is no self-registration). Reviews, approvals and rejections record the signed-in officer, never a typed name (see [Authentication](#authentication)).
 - **Case registration**: register a case from a form (police station, complainant, incident details) without audio, then attach the complaint recording to it. Registration details can be corrected until an FIR draft exists.
-- **Audio upload and transcription**: upload a recording (WAV, MP3, M4A, WebM, OGG, FLAC or MP4, up to 50 MB; the interface and the API accept the same seven extensions). It is transcribed by the Deepgram API (model `nova-2`) with automatic Hindi/English detection.
+- **Audio upload and background processing**: upload a recording (WAV, MP3, M4A, WebM, OGG, FLAC or MP4, up to 50 MB; the interface and the API accept the same seven extensions). The upload is checked and stored, and answered at once (HTTP 202); the recording is then transcribed by the Deepgram API (model `nova-2`, automatic Hindi/English detection) and the information extracted, in the background, one case at a time (see [Background processing](#background-processing)). A failed run can be retried.
 - **Entity suggestions**: person names, locations and dates/times are extracted from the transcript. The officer can correct the lists.
 - **People of a case**: on the case page the officer can import the extracted person names, add people by name, rename people they added, assign roles (complainant, victim, accused, suspect, witness, other), confirm a person against the current transcript version, and remove people. These records are kept for the case but are **not used to generate the FIR draft** (see [People and roles](#people-and-roles)).
 - **Template-based FIR draft**: generated in English or Hindi from a fixed template. Values that are absent or unconfirmed are printed as explicit markers such as `[Not found in complaint]` or `[Unresolved - officer to confirm]`.
@@ -45,10 +46,12 @@ case_sync/
 │   ├── alembic.ini, migrations/ # Schema migrations (see migrations/README.md)
 │   ├── adopt_database.py        # Brings an existing database under Alembic
 │   ├── setup_database.py        # Creates a fresh local database (called by setup-casesync.bat)
-│   ├── core/                    # Settings, error handling, UTC time helpers (timeutils.py)
-│   ├── models/models.py         # The six tables
+│   ├── manage_officers.py       # Creates and manages officers (the only way to add one)
+│   ├── core/                    # Settings, error handling, UTC time helpers (timeutils.py),
+│   │                            #   password hashing (security.py), sessions and sign-in (auth.py)
+│   ├── models/models.py         # The application tables, officers and sessions
 │   ├── schemas/schemas.py       # Request and response schemas
-│   ├── routes/                  # upload, ner, fir, review, pdf, people
+│   ├── routes/                  # auth, upload, ner, fir, review, pdf, people
 │   ├── services/
 │   │   ├── whisper_service.py   # Deepgram speech-to-text client (the file name is historical)
 │   │   ├── ner_service.py       # Entity extraction
@@ -68,13 +71,15 @@ case_sync/
 │   └── src/
 │       ├── App.jsx              # Routing and layout
 │       ├── api/api.js           # API client
-│       ├── pages/               # Upload, Register, Dashboard, Review (+ *.test.jsx)
+│       ├── pages/               # Login, Upload, Register, Dashboard, Review (+ *.test.jsx)
 │       ├── components/          # TranscriptPanel, EntitiesPanel, PeoplePanel, registration fields and card,
 │       │                        #   AttachRecording, unsaved-changes guard
 │       ├── utils/registration.js # Registration validation and request bodies (mirrors the backend)
 │       ├── utils/entityProvenance.js # Display of extraction provenance and staleness
 │       ├── utils/timestamps.js  # Parsing and display of server timestamps (see Timestamps)
+│       ├── utils/authRedirect.js # Safe return path after sign-in
 │       ├── store/useStore.js    # Client state
+│       ├── store/useAuth.js     # Signed-in officer and session state
 │       └── test/                # Test setup and helpers (Vitest)
 ├── docs/
 │   ├── architecture/            # Specification, audits, plans; phase3_baseline.md is the current baseline
@@ -90,6 +95,7 @@ case_sync/
 - Python 3.10 or higher
 - Node.js 20 or higher (the frontend test runner, Vitest 4, requires Node 20, 22 or 24+; the Docker build uses Node 20)
 - A Deepgram API key (https://console.deepgram.com/). Without one the application starts, but audio upload is refused with a clear message.
+- FFmpeg, which provides the two executables `ffprobe` (checks every uploaded recording) and `ffmpeg` (converts accepted recordings for transcription). Install it with the system package manager (for example `brew install ffmpeg` on macOS, `apt-get install ffmpeg` on Debian/Ubuntu) so both are on `PATH`, or point `FFPROBE_PATH` and `FFMPEG_PATH` at them. Without them the application starts, but uploads are refused and processing fails (see [Recordings](#recordings-intake-conversion-and-storage)). The Docker image includes them.
 
 ### Backend
 
@@ -111,7 +117,13 @@ Create the database with Alembic (run from `backend/`):
 alembic upgrade head
 ```
 
-This creates the tables and records the schema revision. Start the server:
+This creates the tables and records the schema revision. Create the first officer (you are asked for the password twice; it is never passed on the command line):
+
+```bash
+python manage_officers.py create --badge MH-1234 --name "A. Sharma" --station "Central P.S."
+```
+
+Start the server:
 
 ```bash
 uvicorn main:app --reload --port 8000
@@ -121,8 +133,8 @@ Keep the `.env` file out of version control and do not enable `DEBUG` outside lo
 
 #### Database and migrations
 
-- **SQLite only.** The migrations after the baseline (`0002`–`0008`) are implemented for SQLite only; PostgreSQL cannot currently reach the required revision (see `DATABASE_SETUP.md`).
-- **The server never creates tables and never runs migrations.** At startup it checks, read-only, that the database is at the newest migration revision (currently `0008_approval_time`), and refuses to start otherwise: when the database file does not exist, has no Alembic version table, or is at an older or unknown revision. The message names the revision required and the command to run.
+- **SQLite only.** The migrations after the baseline (`0002`–`0011`) are implemented for SQLite only; PostgreSQL cannot currently reach the required revision (see `DATABASE_SETUP.md`).
+- **The server never creates tables and never runs migrations.** At startup it checks, read-only, that the database is at the newest migration revision (currently `0011_upload_intake`), and refuses to start otherwise: when the database file does not exist, has no Alembic version table, or is at an older or unknown revision. The message names the revision required and the command to run.
 - **After an update that adds a migration**, back up `casesync.db` and run `alembic upgrade head` again from `backend/`.
 - **A database created by an earlier version without Alembic** is adopted with the procedure in [`backend/migrations/README.md`](backend/migrations/README.md), never by deleting it.
 
@@ -140,7 +152,9 @@ npm run dev
 
 - Application: http://localhost:5173
 - Backend API: http://localhost:8000
-- Interactive API documentation: http://localhost:8000/docs
+- Interactive API documentation: http://localhost:8000/docs, served only when `DEBUG=true` (with `DEBUG` off, `/docs`, `/redoc` and `/openapi.json` return 404)
+
+Sign in with a badge ID and password created with `manage_officers.py` (see [Authentication](#authentication)).
 
 The development server forwards `/api` requests to `http://localhost:8000` (`frontend/vite.config.js`). The backend must run on port 8000 for the application to work.
 
@@ -157,8 +171,11 @@ Set `DEEPGRAM_API_KEY` in the environment first. Build the images, then create t
 ```bash
 docker compose build
 docker compose run --rm backend alembic upgrade head
+docker compose run --rm -it backend python manage_officers.py create --badge MH-1234 --name "A. Sharma" --station "Central P.S."
 docker compose up -d
 ```
+
+The officer command needs `-it`: the password is typed at an interactive prompt.
 
 The application is then served on http://localhost (nginx, which forwards `/api/` to the backend) with the API also published on port 8000. The container never migrates by itself: after an update that adds a migration, the backend refuses to start until `docker compose run --rm backend alembic upgrade head` has been run again (back up the volume's `casesync.db` first). A volume whose database was created at startup by an earlier version (tables, but no Alembic version table) must be adopted first, as described in `backend/migrations/README.md`.
 
@@ -171,6 +188,10 @@ Docker volumes (`docker-compose.yml`):
 
 Never mount a volume over `/app` itself: it would hide the code in the image.
 
+The backend image installs the Debian `ffmpeg` package (`backend/Dockerfile`), which provides both `ffprobe` and `ffmpeg` on `PATH`; the build fails if either is missing, so `FFPROBE_PATH` and `FFMPEG_PATH` are left unset. To check a built image: `docker compose run --rm backend sh -c 'ffprobe -version && ffmpeg -version'`. The `backend_data` volume holds `uploads/` and must be on a filesystem that supports hard links (Docker's local volumes do; see [Filesystem requirements](#filesystem-requirements)).
+
+nginx (`frontend/nginx.conf`) accepts request bodies up to `client_max_body_size 51M` on `/api/`: the backend's 50 MiB upload limit plus 1 MiB for the multipart framing. See [Upload size limits](#upload-size-limits) before changing either.
+
 ### Tests
 
 ```bash
@@ -180,6 +201,17 @@ python -m pytest
 ```
 
 The tests use a temporary database and temporary folders, never `casesync.db`, `uploads/` or `pdfs/`, and make no network calls.
+
+**Audio tests need FFmpeg.** The tests that run the real `ffprobe` and `ffmpeg` on generated recordings (in `tests/test_audio_service.py`, `tests/test_upload_intake.py` and `tests/test_audio_conversion_pipeline.py`) are **skipped**, not failed, when the tools are not on `PATH` ("ffmpeg/ffprobe not installed" in `pytest -rs` output). A test run without FFmpeg therefore passes without checking real audio handling. Install FFmpeg first and confirm with `python -m pytest -rs` that none of these tests is reported as skipped.
+
+**Continuous integration (GitHub Actions).** `.github/workflows/backend-ci.yml` runs the complete backend suite on every push to `main` or `phase-3` and on every pull request into them. On Ubuntu 24.04 with Python 3.11 (the version of the production image) it:
+
+1. installs FFmpeg from Ubuntu's packages and checks that `ffmpeg` and `ffprobe` are on `PATH` and run (`-version`), so the audio tests run against the real tools;
+2. installs CPU-only `torch` (as `backend/Dockerfile` does), then `requirements-dev.txt`, which includes `requirements.txt` and the packages needed only for testing;
+3. runs `python -m pytest -rs` in `backend/` with the project's `pytest.ini`, with no tests excluded;
+4. fails if any audio test was skipped because `ffmpeg` or `ffprobe` was not found.
+
+There are no deployment or release steps. Frontend tests are not part of this workflow.
 
 Frontend tests (Vitest, React Testing Library, jsdom). Every API call is mocked, so neither the backend nor speech-to-text is needed:
 
@@ -260,28 +292,142 @@ DRAFT ──review──▶ REVIEWED ──approve──▶ APPROVED (final)
 
 - A draft can be approved only from REVIEWED.
 - **Changing the draft text invalidates the review.** Saving different text, or regenerating the draft, returns a REVIEWED or REJECTED draft to DRAFT and clears the reviewer's name; it must be reviewed again. Saving unchanged text or only notes does not.
-- Returning a draft to DRAFT clears the reviewer's name. Approval keeps it and records the approver (`approved_by`, the officer name typed with the approval) and the server time of the approval (`approved_at`, UTC). Only the transition to APPROVED writes `approved_at`; drafts approved before it was recorded have none ("Not recorded"), and none is inferred from another time.
-- A rejection records the rejecting officer separately (`rejected_by`) and keeps the reviewer's name. The rejecting officer stays recorded after the draft is edited, reviewed again or approved; a later rejection replaces it. The case page shows a rejected draft's rejecting officer as "Rejected by" ("Not recorded" when the rejection named nobody, as for rejections made before this was recorded), and an earlier rejection of a draft that has since been edited, reviewed again or approved as "Previously rejected by". The reviewer and the rejecting officer are always shown separately; the reviewer is never shown as the rejecting officer.
+- **The officer is the signed-in officer.** A review, approval or rejection records the officer of the session that made it: their ID (`reviewed_by_officer_id`, `approved_by_officer_id`, `rejected_by_officer_id`) and their label "Name (BADGE)" in `reviewed_by`, `approved_by` and `rejected_by`. An `officer_name` sent in the request is ignored. Names recorded before sign-in existed are kept unchanged, with no officer ID, and the case page marks them "Not verified (recorded before officer sign-in)".
+- Returning a draft to DRAFT clears the reviewer (name and ID). Approval keeps it and records the approver (`approved_by`) and the server time of the approval (`approved_at`, UTC). Only the transition to APPROVED writes `approved_at`; drafts approved before it was recorded have none ("Not recorded"), and none is inferred from another time.
+- A rejection records the rejecting officer separately (`rejected_by`) and keeps the reviewer's name. The rejecting officer stays recorded after the draft is edited, reviewed again or approved; a later rejection replaces it. The case page shows a rejected draft's rejecting officer as "Rejected by" ("Not recorded" for rejections made before this was recorded), and an earlier rejection of a draft that has since been edited, reviewed again or approved as "Previously rejected by". The reviewer and the rejecting officer are always shown separately; the reviewer is never shown as the rejecting officer.
 - The notes given with a rejection are stored as its rejection reason (`rejection_reason`), separately from the general officer notes, so a later note (for example an approval note) no longer replaces them. Only a rejection writes it: a later rejection replaces it, and one given without a reason leaves it empty. The case page shows it as "Rejection reason" while the draft is rejected ("Not recorded" when none was given) and as "Previous rejection reason" after the draft is edited, reviewed again or approved. Rejections made before this was stored have no recorded reason.
 - **An approved case is final.** No request can change its transcript, entities, people, draft or status, regenerate or delete its stored PDFs, or delete the case; such requests are refused with HTTP 400 and the message "This case is approved and can no longer be changed." Reading the case and downloading its PDF remain possible; downloading a PDF never approves a draft or changes any stored value. Note that downloading the PDF of an approved case still renders and stores a **new** PDF file each time (from the unchanged approved draft text); existing PDF files are never overwritten.
 - Only DRAFT cases can be deleted.
 
-The officer name is typed text, not a verified identity (see limitations).
+Any active officer can review, approve or reject; there are no roles, and the reviewer may also approve (see limitations).
+
+## Authentication
+
+- **Officers** are created, deactivated and given new passwords only with `backend/manage_officers.py`, run from `backend/` against the configured database. There is no registration, password-reset or password-change page or endpoint. Officers are never deleted; deactivating one ends all of their sessions at once. The tool refuses to run unless the database is at the newest migration revision; it never creates or migrates a database.
+
+  ```bash
+  python manage_officers.py create --badge MH-1234 --name "A. Sharma" --station "Central P.S."
+  python manage_officers.py set-password --badge MH-1234   # ends the officer's sessions
+  python manage_officers.py deactivate --badge MH-1234     # ends the officer's sessions
+  python manage_officers.py activate --badge MH-1234
+  python manage_officers.py list                           # never shows passwords or hashes
+  ```
+
+  Passwords are typed twice at an interactive prompt (not echoed): at least 12 characters, not the badge ID. They are never accepted as arguments, environment variables or piped input. Badge IDs are stored in upper case (A-Z, 0-9, `/ . _ -`, at most 32 characters) and matched case-insensitively at sign-in.
+- **Passwords** are stored only as scrypt hashes (N = 2^16, r = 8, p = 1, 16-byte random salt), using the Python standard library, and compared in constant time.
+- **Sessions** are stored in the database. The browser receives a random token in an `HttpOnly`, `SameSite=Strict` cookie with path `/api`; only the token's SHA-256 hash is stored. A session ends at sign-out, after `SESSION_IDLE_MINUTES` (default 30) without a request, `SESSION_MAX_HOURS` (default 12) after sign-in, or when the officer is deactivated.
+- **Failed sign-ins** all receive the same message, whether the badge is unknown, the password wrong, the officer inactive or the account locked; an unknown badge costs the same password check. After 5 consecutive wrong passwords an account is locked for 15 minutes; a successful sign-in resets the count.
+- **Every API route** under `/api` requires a signed-in officer except `POST /api/auth/login`; `/health` and `/` are public. A `POST`, `PUT`, `PATCH` or `DELETE` to `/api` is refused with 403 unless its `Origin` header is one of `CORS_ORIGINS`.
+- **In the browser**, every page except `/login` requires a signed-in officer. The page an officer was sent away from is reopened after sign-in (only paths inside the application are followed). When the server reports that the session has ended, the officer is returned to the sign-in page and the case data held in the page is discarded; unsaved edits on the page are lost.
+- **HTTPS is mandatory outside localhost development.** The password and the session cookie travel in every sign-in and request; over plain HTTP anyone on the network can read them. Behind HTTPS set `SESSION_COOKIE_SECURE=true` so that the cookie is never sent unencrypted, and set `CORS_ORIGINS` to the exact HTTPS origin of the frontend. The provided Docker setup serves plain HTTP on port 80 and is suitable for a single machine only.
+
+## Background processing
+
+A recording is processed in the background after the upload has been answered (HTTP 202), by `backend/services/pipeline.py`:
+
+```
+queued ──▶ transcribing ──▶ extracting ──▶ ready
+                │                │
+                └──────▶ failed ◀┘   (processing_error_code)
+```
+
+- **One case at a time.** One lock in the server process serialises runs; a case waiting for it stays `queued`. This assumes a single server process (one uvicorn worker), as every start script and the Docker setup use.
+- **Transcription** stores transcript version 1 (`ASR_ORIGINAL`, no author: machine output) together with the detected language; an existing version 1 is never replaced. **Extraction** then runs the existing entity extraction automatically and stores the result linked to that version, exactly as "Extract information" does. The results are suggestions for the officer; no FIR draft is generated.
+- **Conversion** comes first, within the `transcribing` stage: the original recording is converted to a 16 kHz mono WAV copy, and that copy is what is sent for transcription (see [Recordings](#recordings-intake-conversion-and-storage)).
+- **Failures** set `failed` with a stable code: `asr_not_configured`, `asr_auth`, `asr_rate_limited`, `asr_provider`, `asr_timeout`, `asr_network`, `asr_empty`, `audio_missing`, `audio_conversion_failed`, `audio_conversion_timeout`, `audio_tools_unavailable`, `extraction_failed`, `interrupted`, `internal`. Each has a fixed message (`GET /api/cases/{id}/processing`); no provider text or exception detail is stored or shown. A failed stage stores nothing of its own, and the recording is kept for a retry.
+- **Retry** (`POST /api/cases/{id}/retry`) resumes where the case stands: extraction if it has version 1, otherwise transcription. A case whose recording was lost before it was transcribed (`audio_missing`) can be given its recording again.
+- **Restart**: the server does not resume interrupted runs. At startup, every case left `queued`, `transcribing` or `extracting` is marked `failed` / `interrupted` (nothing else about it changes), so it can be retried.
+- **While a case is queued or being processed**, the following are refused with 409: deleting the case (both routes), correcting its transcript, extracting or editing/deleting its information, generating or regenerating its FIR draft, and attaching another recording. Reading stays possible.
+
+## Recordings: intake, conversion and storage
+
+Both upload routes (`POST /api/upload/audio` and `POST /api/upload/audio/{case_id}`) check a recording completely before anything is stored or any case is created or changed (`backend/services/audio.py`, `backend/routes/upload.py`). A refused upload stores nothing.
+
+**Every upload must carry:**
+
+- `consent=true`: the officer's confirmation that the complainant consented to the recording. Stored with the signed-in officer and the server time. Missing or any other value: 422.
+- `declared_language`: `hi`, `en` or `mixed`, the officer's statement of the recording's language. Stored separately from the language that speech-to-text detects. Missing or any other value: 422.
+
+**Accepted recordings:**
+
+| Check | Rule | Refusal |
+|---|---|---|
+| Extension | `.wav`, `.mp3`, `.m4a`, `.webm`, `.ogg`, `.flac`, `.mp4` | 400 |
+| Size | At most `MAX_UPLOAD_SIZE` bytes (default 52428800, 50 MiB). Counted while the upload is read, which stops as soon as the limit is passed; the file is never held in memory | 413 |
+| Content | `ffprobe` must read it as the container its extension names (a `.mp3` must really be MP3; `.m4a` and `.mp4` accept the same MP4 container), with an audio stream that is not damaged or truncated | 422 |
+| Duration | More than 0 and at most `MAX_AUDIO_DURATION_SECONDS` (default 600 s, ten minutes), measured from the audio actually present, not only the file header | 422 |
+
+ffprobe runs on local files only, restricted to the accepted containers, so a file cannot make it open other files or network addresses. Each run is limited to 30 seconds (fixed, not configurable); a run that takes longer is refused with 503.
+
+**Storage.** An upload is first written to a private temporary file (`.incoming-<random>.tmp`, owner-only permissions) in `UPLOAD_DIR`. Once accepted, it receives its final name `<case_id><ext>` in the same folder through a hard link, which never replaces an existing file (a second, concurrent upload for the same case is refused with 409), and the temporary name is removed. Its SHA-256 and measured duration are stored on the case.
+
+**Conversion.** Before transcription, the background pipeline converts the original with `ffmpeg` to a 16 kHz, mono, 16-bit PCM WAV copy, `<case_id>.16k.wav`, in `UPLOAD_DIR` (`backend/services/pipeline.py`). Only the first audio stream is used, and the recording's metadata (which may carry device or personal details) is not copied. The copy is written to a temporary file (`.converting-<random>.tmp`) in the same folder, checked to be a complete 16 kHz mono WAV, and only then moved into place; a failed, timed-out or interrupted conversion leaves no partial file. A valid copy at least as new as the original is reused, so a retry does not convert again.
+
+**Retention.** The original recording is never changed, converted in place or removed by processing, including when processing fails; it is kept for a retry. The original and its converted copy are both deleted only when a DRAFT case is deleted, together with its PDFs.
+
+**When ffprobe or ffmpeg is unavailable**, the application still starts, and fails safely without storing anything partial:
+
+- Without a runnable `ffprobe`, every upload is refused with **503** ("The server cannot check audio files at the moment, so the recording was not accepted"). Nothing is stored.
+- Without a runnable `ffmpeg`, uploads are accepted, but processing fails with **`audio_tools_unavailable`**. The original recording is kept; install FFmpeg and use Retry.
+
+**Processing failure codes from conversion** (shown with a fixed message on the case page and by `GET /api/cases/{id}/processing`; the original recording is kept in every case):
+
+| Code | Meaning | What to do |
+|---|---|---|
+| `audio_conversion_failed` | ffmpeg ended with an error, or its output was not a complete 16 kHz mono WAV. Usually a recording that passed the upload check but cannot be decoded completely | Retry once; if it fails again, the recording itself is probably unreadable. The server log has only ffmpeg's exit status (its messages quote the file path and are not logged) |
+| `audio_conversion_timeout` | The conversion took longer than `AUDIO_CONVERSION_TIMEOUT_SECONDS` (default 300) and ffmpeg was stopped | Retry. Converting ten minutes of audio normally takes seconds; repeated timeouts point to an overloaded server or storage |
+| `audio_tools_unavailable` | `ffmpeg` was not found on `PATH`, or `FFMPEG_PATH` does not point at a runnable program | Install FFmpeg or correct `FFMPEG_PATH`, restart the backend if needed, then Retry |
+
+### Upload size limits
+
+Two limits apply, and they must stay aligned:
+
+| Limit | Where | Value | Applies to |
+|---|---|---|---|
+| `MAX_UPLOAD_SIZE` | Backend setting (`backend/core/config.py`; `docker-compose.yml` sets it explicitly) | 52428800 bytes (50 MiB) | The recording file itself. **This is the enforcing limit**: larger files are refused with 413 and a JSON message, and nothing is stored |
+| `client_max_body_size` | nginx, `location /api/` in `frontend/nginx.conf` (Docker setup only) | `51M` (51 MiB) | The whole HTTP request body: the file plus the multipart framing (boundary lines, part headers and the `consent` and `declared_language` fields, together well under 1 KiB) |
+
+The nginx limit is set 1 MiB above `MAX_UPLOAD_SIZE` so that every file the backend accepts passes the proxy, while larger bodies are refused by nginx with its own 413 page before they reach the backend. The frontend also refuses files over 50 MiB before sending them. To change the upload limit, change `MAX_UPLOAD_SIZE` and set `client_max_body_size` to the new value plus 1 MiB; never set the nginx limit below `MAX_UPLOAD_SIZE` plus the framing, or uploads near the limit are refused by nginx. The development setup (Vite proxy) has no proxy limit.
+
+### Filesystem requirements
+
+Uploaded recordings are put in place with a **hard link** (`os.link`), not a copy or a rename: that is the only way to give the accepted file its final name atomically while guaranteeing that an existing recording is never replaced. Generated PDFs are named the same way in `PDF_OUTPUT_DIR`. The temporary file and the final name are always in the same folder, so the link never crosses filesystems as long as that folder is a single directory on one filesystem.
+
+- **Which paths:** `UPLOAD_DIR` (the temporary upload, the recording, the converted copy and its temporary file) and `PDF_OUTPUT_DIR`. In Docker both are under `/app/data`, the `backend_data` volume.
+- **Requirement:** each must be a local directory on a filesystem that supports hard links and atomic rename within a directory: for example ext4, XFS, Btrfs, APFS or NTFS, and Docker's local volumes. Filesystems without hard links (FAT32, exFAT, many SMB/CIFS shares and some FUSE or cloud-storage mounts) do not work.
+- **Symptom when it is not met:** every upload that passes the checks fails with **500**; the server log reports an internal error at the placement step. The temporary file is removed and no case is created or changed, so nothing is half-stored; uploads keep failing until storage is fixed.
+- **Check before deployment:** run a hard-link test in the configured folder as the user the server runs as, for example `cd "$UPLOAD_DIR" && touch .link-test && ln .link-test .link-test2 && rm .link-test .link-test2` (in Docker: `docker compose run --rm backend sh -c 'cd /app/data/uploads && touch .link-test && ln .link-test .link-test2 && rm .link-test .link-test2 && echo ok'`). Also check that the folder is writable and has room for 50 MiB per upload plus its converted copy (about 1.8 MiB per minute of audio, so up to about 18.3 MiB for ten minutes).
+- **Avoiding cross-filesystem problems:** keep `UPLOAD_DIR` a plain directory on one filesystem. Do not mount a different volume or share over only part of it, do not make individual files in it symbolic links to another disk, and if the storage is moved, move the whole folder and point `UPLOAD_DIR` at it.
 
 ## API
 
-All routes are under `/api`. The complete, generated reference is at http://localhost:8000/docs.
+All routes are under `/api` and, except sign-in, require a signed-in officer (401 otherwise). The complete, generated reference is at http://localhost:8000/docs when `DEBUG=true`.
+
+### Authentication
+
+| Method | Route | Purpose |
+|---|---|---|
+| POST | `/api/auth/login` | Sign in (`badge_id`, `password`). Sets the session cookie and returns the officer (`id`, `badge_id`, `name`, `police_station`); 401 with one generic message on any failure |
+| POST | `/api/auth/logout` | End the current session and clear the cookie |
+| GET | `/api/auth/me` | The signed-in officer; 401 without a valid session |
 
 ### Upload and transcript
 
 | Method | Route | Purpose |
 |---|---|---|
-| POST | `/api/upload/audio` | Upload a recording; creates the case and its original transcript (audio-first workflow) |
-| POST | `/api/upload/audio/{case_id}` | Attach the recording of a registered case and transcribe it. 409 if the case already has a recording; 400 if approved |
+| POST | `/api/upload/audio` | Upload a recording; creates the case, queues it and answers **202** with `case_id` and `processing_status` (audio-first workflow). Transcription and extraction run in the background |
+| POST | `/api/upload/audio/{case_id}` | Attach the recording of a registered case; queues it and answers **202**. 409 if the case already has a recording (also for the loser of two simultaneous uploads) or is being processed; 400 if approved |
 | GET | `/api/upload/transcript/{case_id}` | Current transcript (`?version=n` for an earlier one) |
 | GET | `/api/upload/transcript/{case_id}/versions` | Version history |
 | PUT | `/api/upload/transcript/{case_id}` | Store a correction as a new version (form fields `text`, `base_version`) |
 | DELETE | `/api/upload/audio/{case_id}` | Delete a DRAFT case and its files |
+
+### Processing
+
+| Method | Route | Purpose |
+|---|---|---|
+| GET | `/api/cases/{case_id}/processing` | `processing_status` (`queued`, `transcribing`, `extracting`, `ready`, `failed`, or null), `processing_error_code` and its fixed `processing_error_message` (only while failed), `processing_attempts`, `processing_updated_at` |
+| POST | `/api/cases/{case_id}/retry` | Queue a failed case again (**202**): extraction only if it has transcript version 1, otherwise transcription of the stored recording. 409 unless failed; 409 with the `audio_missing` message when there is neither a transcript nor a recording; 400 if approved |
 
 ### Entities
 
@@ -305,7 +451,7 @@ All routes are under `/api`. The complete, generated reference is at http://loca
 
 | Method | Route | Purpose |
 |---|---|---|
-| PUT | `/api/review/status/{case_id}` | Change status (`status`, optional `officer_name`, `notes`) |
+| PUT | `/api/review/status/{case_id}` | Change status (`status`, optional `notes`). The officer recorded is the signed-in officer; an `officer_name` field is ignored |
 | PUT | `/api/review/edit/{case_id}` | Edit the draft text (same review rules as `PUT /api/fir/draft`; differs only in notes: `officer_notes` sent here are appended with a timestamp, whereas `PUT /api/fir/draft` replaces them) |
 | POST | `/api/review/cases` | Register a case without audio (JSON; `complainant_name` and `police_station` required). Returns 201 with the case |
 | PATCH | `/api/review/case/{case_id}` | Change registration fields (only those sent; `null` clears an optional one). 409 once an FIR draft exists; 400 if approved |
@@ -355,7 +501,7 @@ Other 409 responses include attaching a recording to a case that already has one
 
 ### System
 
-`GET /health` reports that the server is running and whether speech-to-text is configured. `GET /` returns the application name, version and links to `/docs` and `/health`.
+`GET /health` reports that the server is running and whether speech-to-text is configured. `GET /` returns the application name, version and links to `/health` and, when `DEBUG` is true, `/docs`. Both are public.
 
 ## Database
 
@@ -370,7 +516,7 @@ SQLite file `backend/casesync.db`. Main tables:
 | `case_people` | People of a case: name, origin (`EXTRACTED` or `OFFICER_ADDED`), the transcript version an extracted person came from, and the officer confirmation (version, time, optional unverified label) |
 | `case_person_roles` | Roles assigned to a person by an officer (one row per role) |
 
-The provenance columns are filled in for extractions and drafts made since provenance was recorded; older rows keep NULL ("not recorded"). Schema changes are made only through Alembic migrations (`backend/migrations/README.md`). The current revision is `0008_approval_time`; the server starts only on a database at that revision.
+The provenance columns are filled in for extractions and drafts made since provenance was recorded; older rows keep NULL ("not recorded"). Schema changes are made only through Alembic migrations (`backend/migrations/README.md`). The current revision is `0011_upload_intake`; the server starts only on a database at that revision.
 
 Uploaded audio is stored in `backend/uploads/` and generated PDFs in `backend/pdfs/`, named after the case ID.
 
@@ -397,12 +543,21 @@ Settings are read from environment variables or from a `.env` file in the folder
 |---|---|
 | `DEEPGRAM_API_KEY` | Required for transcription. Without it the server starts, but audio upload is refused with 503 |
 | `DEEPGRAM_API_URL` | Deepgram endpoint. Default `https://api.deepgram.com/v1/listen` |
+| `DEEPGRAM_TIMEOUT_SECONDS` | Limit on the whole transcription request (connect, send the audio, transcribe, answer). Default 240, kept below the 300 s the browser and nginx wait for an upload; 0 < value ≤ 3600 |
+| `DEEPGRAM_CONNECT_TIMEOUT_SECONDS` | Limit on opening the connection to Deepgram. Default 15; 0 < value ≤ 300 |
 | `DATABASE_URL` | Default `sqlite:///./casesync.db` (relative to the folder the server is started from). Also used by Alembic |
-| `CORS_ORIGINS` | Allowed frontend origins. Default `http://localhost:5173`, `http://localhost:3000` |
+| `CORS_ORIGINS` | Frontend origins allowed by CORS, and the only `Origin` values accepted on state-changing API requests (others get 403). Default `http://localhost:5173` and `http://localhost:5174` (development); Docker sets `http://localhost`. Outside localhost, the exact HTTPS origin of the frontend |
+| `SESSION_IDLE_MINUTES` | Minutes without a request after which a session ends. Default 30 |
+| `SESSION_MAX_HOURS` | Hours after sign-in after which a session ends regardless of activity. Default 12 |
+| `SESSION_COOKIE_SECURE` | Send the session cookie only over HTTPS. Default `false` for localhost development; must be `true` anywhere else, where HTTPS is mandatory |
 | `UPLOAD_DIR`, `PDF_OUTPUT_DIR` | Storage folders. Default `backend/uploads` and `backend/pdfs` (resolved from the code location, not the working directory) |
-| `MAX_UPLOAD_SIZE` | Upload limit in bytes. Default 50 MB |
+| `MAX_UPLOAD_SIZE` | Largest accepted recording file, in bytes. Default `52428800` (50 MiB); larger uploads are refused with 413 and nothing is stored. Behind nginx, keep `client_max_body_size` 1 MiB above it (see [Upload size limits](#upload-size-limits)) |
+| `MAX_AUDIO_DURATION_SECONDS` | Longest accepted recording, in seconds, measured by ffprobe at upload. Default `600` (ten minutes); must be greater than 0. Longer recordings are refused with 422 |
+| `FFPROBE_PATH` | Path of the `ffprobe` executable that checks uploads. Default empty: `ffprobe` is looked up on `PATH` each time an upload is checked. If it is missing, or this path is not a runnable program, uploads are refused with 503; the server still starts |
+| `FFMPEG_PATH` | Path of the `ffmpeg` executable that converts accepted recordings to 16 kHz mono WAV in the background. Default empty: `ffmpeg` is looked up on `PATH` for each conversion. If it is missing, or this path is not a runnable program, processing fails with `audio_tools_unavailable`; the server still starts |
+| `AUDIO_CONVERSION_TIMEOUT_SECONDS` | Upper limit on one conversion, after which ffmpeg is stopped and processing fails with `audio_conversion_timeout`. Default `300`; 0 < value ≤ 3600 |
 | `FIR_LEGAL_REFERENCE_EN`, `FIR_LEGAL_REFERENCE_HI` | Legal provision printed under the FIR title. Unset by default: the draft then shows "[Legal provision - to be confirmed by officer]" |
-| `DEBUG` | Debug-level logging and SQL statement logging; leave off |
+| `DEBUG` | Debug-level logging and SQL statement logging, and serves `/docs`, `/redoc` and `/openapi.json`; leave off |
 | `APP_NAME`, `APP_VERSION` | Shown in `/health`, `/` and the API documentation |
 
 Settings that exist but currently have **no effect**:
@@ -432,7 +587,7 @@ Approved at: <YYYY-MM-DD HH:MM:SS UTC, or "Not recorded">
 ```
 
 - The labels are English in both English and Hindi PDFs (like "Case ID:" and the footer); the approver is printed exactly as stored, in the same Mukta font, so a Devanagari name renders, and as text, never as markup. "Not recorded" is shown when a value is missing; no other field (reviewer, rejecting officer, notes, other times) is ever used in its place.
-- The approver is the officer name typed at approval: unverified free text, not an authenticated identity.
+- The approver is the signed-in officer who approved the draft, printed as "Name (BADGE)". Drafts approved before sign-in existed show the name typed at the time, which is unverified free text.
 - The template's draft notice ("DRAFT - SYSTEM-GENERATED FROM AUDIO TRANSCRIPT. REQUIRES OFFICER VERIFICATION." and its Hindi equivalent) is part of the stored draft text. On an approved draft's PDF a line that is **exactly** one of those two template lines is not printed; a notice an officer edited is printed as written. The stored draft text is never changed.
 - DRAFT, REVIEWED and REJECTED drafts give the draft document as before: notice included, no approval block.
 - Generating a PDF reads the draft and changes nothing: not the status, approver, approval time, `updated_at` or text.
@@ -440,17 +595,17 @@ Approved at: <YYYY-MM-DD HH:MM:SS UTC, or "Not recorded">
 
 ## Current limitations
 
-- **No authentication.** There is no login. Anyone who can reach the server can read, change, approve and delete cases, and the officer name on a review or approval is whatever was typed. Do not expose the application to a network you do not control, and do not use it with real complaint data.
+- **Authentication is minimal.** Officers sign in with a badge ID and password, but there are no roles: every active officer can read, change, review, approve, reject and delete (draft) cases, and the officer who reviewed a draft may also approve it. There is no audit log of who changed what, apart from the officer recorded on a review, approval or rejection. Passwords are managed only from the command line. Transcript-correction authors, person confirmations and the registering officer are still free text, not linked to the signed-in officer. HTTPS is not provided: do not expose the application beyond localhost without it (see [Authentication](#authentication)), and do not use it with real complaint data.
 - **Transcription uses an external provider.** Recordings are sent to Deepgram for transcription. The request opts out of Deepgram's model-improvement programme, but the audio leaves the machine. Transcription accuracy for Hindi and English has not been measured in this project.
 - **Entity extraction is basic.** The model is English only and Hindi relies on patterns, so names and places are often missed, especially in Hindi. Extracted values are suggestions. The extraction does not determine the roles of persons (complainant, accused, witness).
 - **People and roles are not used in the draft.** Officers can record people, roles and confirmations in the People panel, but draft generation does not read them. The draft lists accused, witness and property details as unresolved and shows extracted names as complainant candidates (unless a registered complainant name is used, see below).
 - **Registration reaches the draft only partly.** Generating a draft for a registered case uses its complainant name, complainant address and police station, the only values the generate endpoint accepts. District, incident date, time, place and description, phone, official FIR number and registering officer are not yet used: the draft still shows extraction candidates or "unavailable" for them, and the incident statement comes from the transcript, not from the officer's description. This is planned work, recorded in `docs/architecture/registration_to_fir_mapping.md`.
-- **Registration is not a verified record.** The registering officer is free text, and nobody is authenticated. Registration cannot be changed once an FIR draft exists.
+- **Registration is not a verified record.** The registering officer is free text, not linked to the signed-in officer. Registration cannot be changed once an FIR draft exists.
 - **Older generated text keeps its old times.** Draft texts, officer notes and PDFs produced before the UTC convention (see [Timestamps](#timestamps)) contain server-local times without a timezone label. They are left unchanged.
 - **Hindi PDFs.** Hindi rendering was checked by eye on generated pages of synthetic FIRs (vowel signs, conjuncts, punctuation, mixed Hindi-English text, numbers, wrapping). It has not been reviewed by an independent Hindi reader or tried with real statements.
 - **PDF status.** A PDF can be downloaded at any status and does not show the status, the reviewer or the approver; the template's "DRAFT" notice is part of the draft text. Each download creates a new PDF file, and nothing records which file was produced at which status.
-- **Errors from the speech-to-text provider are not distinguished.** A rejected key, a rate limit, a network failure or a provider timeout all reach the browser as the same HTTP 500 "Audio processing failed due to an internal error." The server log records only the error type and code location, not the provider's response, so the log does not say which of these happened either.
-- **Timeouts.** The browser waits up to 5 minutes for an upload or extraction. If it gives up, the server may still finish and store the result; the case page reloads before reporting a failed attachment, but the outcome can be unclear until the case is reloaded.
+- **Processing is followed by polling.** The case page asks the server for the processing status every 2 seconds while a case is queued or being processed, shows the current stage, and reloads the case when it is ready (text being typed on the page is kept). A failure is shown with its fixed message and a Retry button; the dashboard shows a processing badge beside the review status. The API reports each speech-to-text failure as a stable code (`asr_auth` for HTTP 401/403, `asr_rate_limited` for 429, `asr_provider` for 5xx and any other unexpected status or response, `asr_timeout`, `asr_network`, `asr_empty`, see [Background processing](#background-processing)); the provider's response body is never read, logged or returned. After 5 failed status checks in a row the page stops asking and offers "Check again".
+- **Timeouts.** An upload is answered as soon as the recording is stored; transcription runs in the background, and the Deepgram request is limited to `DEEPGRAM_TIMEOUT_SECONDS` (default 240 s, then `asr_timeout`). A manual "Extract information" still runs within the request, and the browser waits up to 5 minutes for it; if it gives up, the server may still finish and store the result.
 - **Corrections do not update the draft automatically.** After correcting entities or the transcript, the draft changes only when the officer uses "Regenerate FIR draft" on the case page, after a confirmation; this replaces the draft text, including manual edits. A draft made from an earlier transcript version cannot be reviewed or approved until the information has been extracted again and the draft regenerated.
 - **No in-browser recording** in the interface.
 - **Not a legally validated FIR format.** No claim of legal compliance or production-grade security is made.
@@ -460,6 +615,11 @@ Approved at: <YYYY-MM-DD HH:MM:SS UTC, or "Not recorded">
 - **Every request fails in the browser**: the backend is not running on port 8000.
 - **Backend stops at startup with "Database schema check failed"**: the database is missing or not at the newest migration revision; the message says which. Back up `casesync.db` if it exists, then run `alembic upgrade head` in `backend/` (Docker: `docker compose run --rm backend alembic upgrade head`). Start the backend from `backend/`: the default database path is relative to the working directory.
 - **"Speech-to-text is not configured"**: set `DEEPGRAM_API_KEY` in `backend/.env` and restart the backend.
+- **Upload refused with "The server cannot check audio files at the moment"** (503): `ffprobe` is not installed or not on `PATH`, or `FFPROBE_PATH` is wrong. Install FFmpeg (see [Prerequisites](#prerequisites)); `ffprobe -version` must work for the user the server runs as.
+- **Processing fails with `audio_tools_unavailable`**: the same for `ffmpeg` (or `FFMPEG_PATH`). The recording is kept: install FFmpeg, then use Retry on the case page.
+- **Processing fails with `audio_conversion_failed` or `audio_conversion_timeout`**: see [Recordings](#recordings-intake-conversion-and-storage). Retry once; the original recording is never lost.
+- **Every upload fails with 500** while the audio checks pass: the upload folder probably does not support hard links (see [Filesystem requirements](#filesystem-requirements)).
+- **Upload refused with an nginx "413 Request Entity Too Large" page** (Docker): the request is larger than nginx's `client_max_body_size`. If the file is within `MAX_UPLOAD_SIZE`, the two limits are out of step (see [Upload size limits](#upload-size-limits)).
 - **First extraction is slow**: the entity model is downloaded and loaded the first time it is used.
 - **PDF download fails with 503**: run `pip install -r requirements.txt` in the backend environment (the `uharfbuzz` package is missing) or restore `backend/services/fonts/`.
 - **Delete button missing**: only DRAFT cases can be deleted.
