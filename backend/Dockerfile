@@ -5,13 +5,22 @@
 
 FROM python:3.11-slim
 
-# System deps needed by psycopg2-binary and reportlab
+# System deps needed by psycopg2-binary and reportlab, and ffmpeg (C7):
+# the Debian package provides both ffprobe, which checks every uploaded
+# recording (without it uploads are refused with 503), and ffmpeg, which
+# converts accepted recordings to 16 kHz mono WAV before transcription
+# (without it processing fails with audio_tools_unavailable). Both are found
+# on PATH, so FFPROBE_PATH and FFMPEG_PATH stay unset. The build fails if
+# either is missing.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         gcc \
         libffi-dev \
         libssl-dev \
         fonts-dejavu-core \
-    && rm -rf /var/lib/apt/lists/*
+        ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && ffprobe -version > /dev/null \
+    && ffmpeg -version > /dev/null
 
 WORKDIR /app
 

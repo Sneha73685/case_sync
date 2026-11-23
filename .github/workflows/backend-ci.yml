@@ -1,0 +1,92 @@
+# Backend CI: the complete backend test suite (backend/tests, as collected by
+# backend/pytest.ini) on the Python version of the production image
+# (backend/Dockerfile: python:3.11-slim), with FFmpeg installed so that the
+# audio tests run instead of being skipped.
+name: Backend CI
+
+on:
+  push:
+    branches: [main, phase-3]
+  pull_request:
+    branches: [main, phase-3]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Backend tests (Python 3.11, FFmpeg)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+        # Explicit bash runs as "bash --noprofile --norc -eo pipefail", so a
+        # failing pytest is not hidden by "| tee" (the implicit default shell
+        # has no pipefail).
+        shell: bash
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+
+      # ffprobe checks every upload; ffmpeg converts recordings to 16 kHz
+      # mono WAV. Ubuntu's ffmpeg package provides both.
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+
+      # The audio tests skip themselves when shutil.which() cannot find the
+      # tools, so check exactly that, as well as that both executables run.
+      - name: Verify ffmpeg and ffprobe
+        run: |
+          command -v ffmpeg
+          command -v ffprobe
+          ffmpeg -version
+          ffprobe -version
+          python -c "import shutil, sys; missing = [t for t in ('ffmpeg', 'ffprobe') if not shutil.which(t)]; sys.exit('Not on PATH: ' + ', '.join(missing) if missing else 0)"
+
+      # CPU-only torch first, as backend/Dockerfile does: requirements.txt
+      # asks for torch>=2.0.0, which pip would otherwise satisfy with the
+      # much larger CUDA build. Then the declared test dependencies
+      # (requirements-dev.txt: requirements.txt plus the test-only packages).
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements-dev.txt
+          python -m pip list
+
+      # The full suite with the project's pytest.ini. -rs lists the reason of
+      # every skipped test in the output; it does not skip anything.
+      - name: Run the backend test suite
+        run: python -m pytest -rs 2>&1 | tee "$RUNNER_TEMP/pytest-output.txt"
+
+      # Guard against a silent loss of the audio tests: fail if any of them
+      # was skipped because ffmpeg or ffprobe could not be found.
+      - name: Fail if audio tests were skipped
+        if: ${{ !cancelled() }}
+        run: |
+          if [ ! -f "$RUNNER_TEMP/pytest-output.txt" ]; then
+            echo "::error::No test output: the test suite did not run."
+            exit 1
+          fi
+          if grep -E "ffmpeg(/ffprobe)? not installed" "$RUNNER_TEMP/pytest-output.txt"; then
+            echo "::error::Audio tests were skipped because ffmpeg/ffprobe was not found."
+            exit 1
+          fi
+          echo "No audio test was skipped for missing ffmpeg/ffprobe."
