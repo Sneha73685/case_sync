@@ -14,6 +14,7 @@ Everything here is synthetic and runs on the isolated test database.
 import pytest
 
 from conftest import TEST_OFFICER_LABEL, officer_label
+from conftest import INTAKE_FORM
 from models.models import Case, CaseStatusEnum, Entity, FIRDraft, Transcript
 
 # The reviewer of reviewed_case: the officer the default client signs in as.
@@ -111,7 +112,7 @@ PROHIBITED_ON_APPROVED = {
     "registration update": lambda c, i: c.patch(
         f"/api/review/case/{i}", json={"district": "Changed District"}),
     "recording upload to the case": lambda c, i: c.post(
-        f"/api/upload/audio/{i}", files={"file": ("synthetic.wav", b"synthetic audio", "audio/wav")}),
+        f"/api/upload/audio/{i}", data=INTAKE_FORM, files={"file": ("synthetic.wav", b"synthetic audio", "audio/wav")}),
     "processing retry": lambda c, i: c.post(f"/api/cases/{i}/retry"),
 }
 

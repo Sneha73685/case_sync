@@ -26,7 +26,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from migration_support import (
-    APP_TABLES, BACKEND_DIR, BASELINE, OFFICER_TRIGGERS, PEOPLE_TRIGGERS, PROVENANCE, TRANSCRIPT_VERSIONS,
+    APP_TABLES, BACKEND_DIR, BASELINE, INTAKE_TRIGGERS, OFFICER_TRIGGERS, PEOPLE_TRIGGERS, PROVENANCE, TRANSCRIPT_VERSIONS,
     config, connect, objects, revision, schema, without_version_table,
 )
 
@@ -957,7 +957,7 @@ def test_deleting_a_case_with_provenance_removes_it_and_nothing_else(orm):
     assert _case_rows(orm, kept) == kept_before
     assert orm.execute(text("PRAGMA foreign_key_check")).fetchall() == []
     assert {row[0] for row in orm.execute(text(
-        "SELECT name FROM sqlite_master WHERE type = 'trigger'"))} == TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS
+        "SELECT name FROM sqlite_master WHERE type = 'trigger'"))} == TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS
 
     # Provenance was never set to NULL on the way: the session issued no
     # UPDATE at all, and deleted the referring rows before the versions.

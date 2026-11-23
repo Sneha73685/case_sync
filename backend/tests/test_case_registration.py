@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from conftest import TEST_ORIGIN
+from conftest import INTAKE_FORM
 from core.auth import SESSION_COOKIE
 from core.config import settings
 from models.models import Case, CaseStatusEnum, Entity, FIRDraft, LanguageEnum, Transcript
@@ -108,7 +109,7 @@ def asr(monkeypatch):
 
 def upload_to(client, case_id, filename="statement.wav", content=SYNTHETIC_AUDIO):
     return client.post(
-        f"/api/upload/audio/{case_id}", files={"file": (filename, content, "audio/wav")})
+        f"/api/upload/audio/{case_id}", data=INTAKE_FORM, files={"file": (filename, content, "audio/wav")})
 
 
 def complete_and_approve(client, case_id):
@@ -491,7 +492,8 @@ def test_upload_attaches_the_original_transcript_to_the_registered_case(client, 
         1, "ASR_ORIGINAL", None)
     assert (transcript.author_label, transcript.identity_assurance) == (None, None)
     assert transcript.text == "Synthetic recorded statement."
-    assert transcript.audio_filename == "complaint recording.WAV"  # the original name
+    # The client's file name is never stored: the server's own name is
+    assert transcript.audio_filename == f"{case_id}.wav"
     assert transcript.asr_metadata == {
         "engine": "deepgram", "model": "nova-2", "requested_language": None,
         "reported_language": "en-IN", "confidence": 0.9, "duration_seconds": 3.5,
@@ -565,7 +567,8 @@ def test_failed_transcription_keeps_the_case_and_its_recording_for_a_retry(
     assert processing(db, case_id) == ("failed", "internal", 1)
     assert case_data(db, case_id) == before
     stored_file = Path(settings.UPLOAD_DIR) / f"{case_id}.wav"
-    assert upload_files() == files_before | {stored_file.name}
+    # The original and its converted copy, made before transcription failed
+    assert upload_files() == files_before | {stored_file.name, f"{case_id}.16k.wav"}
     assert unrelated.read_bytes() == b"another case's audio"
     unrelated.unlink()
 
@@ -647,7 +650,7 @@ def test_failure_after_the_transcript_is_stored_keeps_it_and_the_recording(
     # The transcript was committed, so it and the file it refers to are kept
     stored_file = Path(settings.UPLOAD_DIR) / f"{case_id}.wav"
     assert stored_file.read_bytes() == SYNTHETIC_AUDIO
-    assert upload_files() == files_before | {stored_file.name}
+    assert upload_files() == files_before | {stored_file.name, f"{case_id}.16k.wav"}
     transcript = db.query(Transcript).filter(Transcript.case_id == UUID(case_id)).one()
     assert transcript.version_number == 1
     assert stored_case(db, case_id).language == LanguageEnum.ENGLISH
@@ -661,7 +664,7 @@ def test_legacy_failure_after_the_transcript_is_stored_keeps_it_and_the_recordin
     _fail_extraction(monkeypatch)
 
     response = client.post("/api/upload/audio",
-                           files={"file": ("synthetic.wav", SYNTHETIC_AUDIO, "audio/wav")})
+                           data=INTAKE_FORM, files={"file": ("synthetic.wav", SYNTHETIC_AUDIO, "audio/wav")})
 
     assert response.status_code == 202
     db.expire_all()
@@ -670,7 +673,7 @@ def test_legacy_failure_after_the_transcript_is_stored_keeps_it_and_the_recordin
     assert processing(db, new_case_id) == ("failed", "extraction_failed", 1)
     stored_file = Path(settings.UPLOAD_DIR) / f"{new_case_id}.wav"
     assert stored_file.read_bytes() == SYNTHETIC_AUDIO
-    assert upload_files() == files_before | {stored_file.name}
+    assert upload_files() == files_before | {stored_file.name, f"{new_case_id}.16k.wav"}
     assert db.query(Transcript).filter(Transcript.case_id == new_case_id).count() == 1
     client.delete(f"/api/review/case/{new_case_id}")
 
@@ -713,15 +716,15 @@ def test_a_file_created_concurrently_is_not_overwritten(client, db, registered, 
 
     case_id = registered["id"]
     target = Path(settings.UPLOAD_DIR) / f"{case_id}.wav"
-    original_validate = upload_routes._validated_audio
+    original_accept = upload_routes._accepted_upload
 
-    async def validate_then_race(file):
-        result = await original_validate(file)
+    async def accept_then_race(file, ffprobe):
+        result = await original_accept(file, ffprobe)
         os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
         target.write_bytes(b"concurrent upload")
         return result
 
-    monkeypatch.setattr(upload_routes, "_validated_audio", validate_then_race)
+    monkeypatch.setattr(upload_routes, "_accepted_upload", accept_then_race)
     before = case_state(db, case_id)
 
     response = upload_to(client, case_id)
@@ -753,7 +756,7 @@ def test_concurrent_uploads_with_different_extensions_store_exactly_one(
     unrelated = upload_dir / f"{uuid4()}.wav"
     unrelated.write_bytes(b"another case's audio")
     files_before = upload_files()
-    original_validate = upload_routes._validated_audio
+    original_accept = upload_routes._accepted_upload
     scheduled = []
 
     async def record_only(case_uuid, audio_filename=None):
@@ -762,16 +765,16 @@ def test_concurrent_uploads_with_different_extensions_store_exactly_one(
     async def scenario():
         validated, checks_passed = [], asyncio.Event()
 
-        async def validate_together(file):
+        async def validate_together(file, ffprobe):
             # Both requests have passed the transcript and file checks here
-            result = await original_validate(file)
-            validated.append(result[0])
+            result = await original_accept(file, ffprobe)
+            validated.append(os.path.splitext(file.filename)[1].lower())
             if len(validated) == 2:
                 checks_passed.set()
             await checks_passed.wait()
             return result
 
-        monkeypatch.setattr(upload_routes, "_validated_audio", validate_together)
+        monkeypatch.setattr(upload_routes, "_accepted_upload", validate_together)
         monkeypatch.setattr(upload_routes, "process_case", record_only)
 
         transport = httpx.ASGITransport(app=app)
@@ -783,7 +786,7 @@ def test_concurrent_uploads_with_different_extensions_store_exactly_one(
             def post(filename):
                 return async_client.post(
                     f"/api/upload/audio/{case_id}",
-                    files={"file": (filename, b"audio from " + filename.encode(), "audio/wav")})
+                    data=INTAKE_FORM, files={"file": (filename, b"audio from " + filename.encode(), "audio/wav")})
 
             responses = await asyncio.wait_for(
                 asyncio.gather(post("statement.wav"), post("statement.mp3")), timeout=10)
@@ -801,7 +804,7 @@ def test_concurrent_uploads_with_different_extensions_store_exactly_one(
     (winner_name,) = remaining
     winner_original = "statement" + Path(winner_name).suffix
     assert (upload_dir / winner_name).read_bytes() == b"audio from " + winner_original.encode()
-    assert scheduled == [(case_id, winner_original)]
+    assert scheduled == [(case_id, None)]  # no client file name is passed on
     assert processing(db, case_id) == ("queued", None, None)
     assert db.query(Transcript).filter(Transcript.case_id == UUID(case_id)).count() == 0
     assert unrelated.read_bytes() == b"another case's audio"
@@ -844,7 +847,7 @@ def test_oversized_file_is_refused(client, db, registered, asr, monkeypatch):
 
     response = upload_to(client, registered["id"])
 
-    assert response.status_code == 400
+    assert response.status_code == 413
     assert response.json()["detail"].startswith("File too large")
     assert case_state(db, registered["id"]) == before
     assert upload_files() == files_before
@@ -854,7 +857,7 @@ def test_legacy_upload_still_creates_a_new_unregistered_case(client, db, asr):
     cases_before = db.query(Case).count()
 
     response = client.post("/api/upload/audio",
-                           files={"file": ("synthetic.wav", SYNTHETIC_AUDIO, "audio/wav")})
+                           data=INTAKE_FORM, files={"file": ("synthetic.wav", SYNTHETIC_AUDIO, "audio/wav")})
 
     assert response.status_code == 202
     assert response.json()["processing_status"] == "queued"
@@ -863,7 +866,7 @@ def test_legacy_upload_still_creates_a_new_unregistered_case(client, db, asr):
     assert all(getattr(case, name) is None for name in REGISTRATION_FIELDS)
     assert case.processing_status == "ready"
     transcript = db.query(Transcript).filter(Transcript.case_id == case.id).one()
-    assert transcript.audio_filename == "synthetic.wav"
+    assert transcript.audio_filename == f"{case.id}.wav"  # never the client's file name
     # Recorded by the processing pipeline for both upload routes
     assert transcript.asr_metadata["detected_language"] == "en"
     client.delete(f"/api/review/case/{case.id}")

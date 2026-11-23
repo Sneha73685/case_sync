@@ -16,6 +16,7 @@ from pathlib import Path
 
 import aiohttp
 import pytest
+from conftest import INTAKE_FORM
 
 from core.config import Settings, settings
 # The module itself (services/__init__.py re-exports the instance under the same name)
@@ -398,7 +399,7 @@ def test_upload_failures_are_recorded_as_their_code_with_a_fixed_message(
     monkeypatch.setattr(whisper_service, "transcribe", failing)
     with caplog.at_level(logging.DEBUG):
         response = client.post("/api/upload/audio",
-                               files={"file": ("statement.wav", b"synthetic audio", "audio/wav")})
+                               data=INTAKE_FORM, files={"file": ("statement.wav", b"synthetic audio", "audio/wav")})
 
     assert response.status_code == 202
     case_id = response.json()["case_id"]
@@ -419,7 +420,7 @@ def test_a_real_timeout_through_the_upload_route_is_asr_timeout(client, fake, db
 
     with caplog.at_level(logging.DEBUG):
         response = client.post("/api/upload/audio",
-                               files={"file": ("statement.wav", b"synthetic audio", "audio/wav")})
+                               data=INTAKE_FORM, files={"file": ("statement.wav", b"synthetic audio", "audio/wav")})
 
     assert response.status_code == 202
     db.expire_all()
@@ -434,7 +435,7 @@ def test_a_real_timeout_through_the_upload_route_is_asr_timeout(client, fake, db
 def test_upload_still_refuses_with_503_when_not_configured(client, monkeypatch):
     monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "")
     response = client.post("/api/upload/audio",
-                           files={"file": ("statement.wav", b"synthetic audio", "audio/wav")})
+                           data=INTAKE_FORM, files={"file": ("statement.wav", b"synthetic audio", "audio/wav")})
     assert response.status_code == 503
 
 

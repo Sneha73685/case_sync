@@ -14,6 +14,7 @@ from uuid import uuid4
 import pytest
 
 from conftest import BACKEND_DIR
+from conftest import INTAKE_FORM
 from core.config import settings
 
 SECRET_MESSAGE = (
@@ -138,7 +139,7 @@ def test_audio_processing_failure_is_generic(client, db, monkeypatch, caplog, de
     with caplog.at_level(logging.DEBUG):
         response = client.post(
             "/api/upload/audio",
-            files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
+            data=INTAKE_FORM, files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
         )
 
     assert_background_failure_disclosed_nothing(client, response, caplog)
@@ -164,7 +165,7 @@ def test_audio_database_failure_is_generic_and_cleans_up(client, monkeypatch, ca
     with caplog.at_level(logging.DEBUG):
         response = client.post(
             "/api/upload/audio",
-            files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
+            data=INTAKE_FORM, files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
         )
 
     assert_background_failure_disclosed_nothing(client, response, caplog)
@@ -398,8 +399,11 @@ def test_no_handler_builds_a_response_from_an_exception_object():
 
     # schema_error_message (database.py) returns the text of a SchemaRevisionError
     # only, built from fixed text, revision IDs and counts; None for anything else.
+    # _intake_http_error (routes/upload.py) answers with an AudioIntakeError's
+    # status, and its message, which is fixed text per class plus sizes or
+    # durations (services/audio.py): never a path, ffprobe output or str(error).
     allowed_wrappers = {"type", "internal_error", "describe_error_location", "_safe_error_response", "_restore",
-                        "schema_error_message"}
+                        "schema_error_message", "_intake_http_error"}
     handlers_seen = 0
     violations = []
 
@@ -469,13 +473,18 @@ def test_expected_client_errors_keep_their_status_codes_and_messages(client, mak
     assert response.status_code == 404
     assert response.json() == {"detail": "Entities not found. Please run entity extraction first."}
 
-    response = client.post("/api/upload/audio", files={"file": ("notes.txt", b"x", "text/plain")})
+    response = client.post("/api/upload/audio", data=INTAKE_FORM, files={"file": ("notes.txt", b"x", "text/plain")})
     assert response.status_code == 400
     assert response.json()["detail"].startswith("Unsupported file format. Allowed:")
 
+    # Speech-to-text not configured: refused (503) before anything is read
+    response = client.post("/api/upload/audio", data=INTAKE_FORM, files={"file": ("a.wav", b"12345", "audio/wav")})
+    assert response.status_code == 503
+
+    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
     monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE", 4)
-    response = client.post("/api/upload/audio", files={"file": ("a.wav", b"12345", "audio/wav")})
-    assert response.status_code == 400 and response.json()["detail"].startswith("File too large")
+    response = client.post("/api/upload/audio", data=INTAKE_FORM, files={"file": ("a.wav", b"12345", "audio/wav")})
+    assert response.status_code == 413 and response.json()["detail"].startswith("File too large")
 
     assert client.put(f"/api/review/status/{case.id}", json={"status": "NOT_A_STATUS"}).status_code == 422
     assert client.post("/api/upload/audio").status_code == 422

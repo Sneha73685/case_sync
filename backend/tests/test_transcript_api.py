@@ -13,6 +13,7 @@ import unicodedata
 from uuid import UUID, uuid4
 
 import pytest
+from conftest import INTAKE_FORM
 from sqlalchemy.exc import IntegrityError
 
 from core.config import settings
@@ -98,7 +99,7 @@ def upload(client, monkeypatch):
         monkeypatch.setattr(whisper_service, "transcribe", fake_transcribe)
         response = client.post(
             "/api/upload/audio",
-            files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
+            data=INTAKE_FORM, files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
         )
         if response.status_code == 202:
             created.append(response.json()["case_id"])
@@ -133,7 +134,7 @@ def test_upload_answers_202_with_the_case_and_its_processing_status(upload, clie
     assert (body["success"], body["processing_status"]) == (True, "queued")
     # What the answer used to carry is stored with the case and its transcript
     row = _stored(db, body["case_id"])[0]
-    assert row[5] == "synthetic.wav"  # the original file name
+    assert row[5] == f"{body['case_id']}.wav"  # the server's name; never the client's
     assert client.get(f"/api/review/case/{body['case_id']}").json()["case"]["language"] == "en"
 
 

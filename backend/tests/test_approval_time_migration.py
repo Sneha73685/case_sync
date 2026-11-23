@@ -21,7 +21,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from migration_support import (
-    APPROVAL_TIME, BACKEND_DIR, HEAD, OFFICER_AUTH, OFFICER_TRIGGERS, REASON, REJECTION, config, connect, objects, revision,
+    APPROVAL_TIME, BACKEND_DIR, HEAD, INTAKE_TRIGGERS, OFFICER_AUTH, OFFICER_TRIGGERS, REASON, REJECTION, config, connect, objects, revision,
     schema, without_version_table,
 )
 
@@ -353,7 +353,7 @@ def test_a_fresh_database_reaches_head_through_the_whole_chain(tmp_path):
 
     assert revision(path) == [HEAD]
     assert _columns(path)[-4] == "approved_at"  # followed by the three 0009 columns
-    assert {name for _kind, name in _triggers(path)} == TRIGGERS | OFFICER_TRIGGERS
+    assert {name for _kind, name in _triggers(path)} == TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS
 
 
 # --- Downgrade ----------------------------------------------------------------------

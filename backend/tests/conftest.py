@@ -111,6 +111,88 @@ TEST_OFFICER_STATION = "Test Station"
 TEST_OFFICER_PASSWORD = "synthetic-test-password-1"
 TEST_OFFICER_LABEL = f"{TEST_OFFICER_NAME} ({TEST_OFFICER_BADGE})"
 
+# The officer's declarations every accepted upload must carry (C7): consent
+# and the declared language of the recording.
+INTAKE_FORM = {"consent": "true", "declared_language": "en"}
+
+# What the stubbed audio check reports for every upload (see
+# _stub_audio_check): a valid 4.2 s mono WAV.
+STUB_PROBE_DURATION = 4.2
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "real_audio_check: run the upload routes' real ffprobe check instead of the stub",
+    )
+    config.addinivalue_line(
+        "markers",
+        "real_audio_conversion: run the pipeline's real ffmpeg conversion instead of the stub",
+    )
+
+
+def write_converted_wav(path, frames=1600):
+    """A valid 16 kHz mono 16-bit WAV of silence (0.1 s by default)."""
+    import wave
+
+    with wave.open(str(path), "wb") as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(16000)
+        writer.writeframes(b"\x00\x00" * frames)
+
+
+@pytest.fixture(autouse=True)
+def conversions(request, monkeypatch):
+    """
+    The synthetic recordings of most tests are not real audio, so the
+    pipeline's ffmpeg conversion (services/pipeline.convert_to_wav) is
+    replaced by a stub that writes a valid 16 kHz mono WAV of silence at the
+    target path. The pipeline's own logic (reuse of a valid copy, the
+    original left untouched, failure codes) still runs. Returns the list of
+    (source, output) conversions made. Tests marked ``real_audio_conversion``
+    use the real ffmpeg.
+    """
+    calls = []
+    if request.node.get_closest_marker("real_audio_conversion"):
+        yield calls
+        return
+
+    from services import pipeline
+
+    async def fake_convert(source, output, **kwargs):
+        if not os.path.isfile(source):
+            raise FileNotFoundError("recording not found")
+        calls.append((source, output))
+        write_converted_wav(output)
+        return output
+
+    monkeypatch.setattr(pipeline, "convert_to_wav", fake_convert)
+    yield calls
+
+
+@pytest.fixture(autouse=True)
+def _stub_audio_check(request, monkeypatch):
+    """
+    Most tests upload synthetic bytes that are not real audio. The upload
+    routes' ffprobe step (routes/upload.py: resolve_ffprobe, probe_audio) is
+    replaced by a stub that accepts them as a 4.2 s WAV, like the faked
+    speech-to-text. Streaming, the size limit, SHA-256 and every other check
+    still run. Tests marked ``real_audio_check`` use the real ffprobe.
+    """
+    if request.node.get_closest_marker("real_audio_check"):
+        yield
+        return
+
+    from routes import upload
+    from services.audio import AudioProbe
+
+    probe = AudioProbe(duration_seconds=STUB_PROBE_DURATION, codec="pcm_s16le",
+                       sample_rate=16000, channels=1, format_name="wav")
+    monkeypatch.setattr(upload, "resolve_ffprobe", lambda: "/stub/ffprobe")
+    monkeypatch.setattr(upload, "probe_audio", lambda path, **kwargs: probe)
+    yield
+
 
 def create_officer(badge, password, name="Synthetic Officer", station="Synthetic Station",
                    active=True):

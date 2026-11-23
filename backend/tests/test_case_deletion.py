@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from conftest import INTAKE_FORM
 from fastapi import HTTPException
 
 from core.config import settings
@@ -173,21 +174,22 @@ def test_uploaded_audio_is_stored_under_its_case_id_and_deleted_with_it(client, 
 
     response = client.post(
         "/api/upload/audio",
-        files={"file": ("complaint recording.WAV", b"synthetic audio bytes", "audio/wav")},
+        data=INTAKE_FORM, files={"file": ("complaint recording.WAV", b"synthetic audio bytes", "audio/wav")},
     )
     assert response.status_code == 202
     case_id = response.json()["case_id"]
 
     stored = Path(settings.UPLOAD_DIR) / f"{case_id}.wav"
-    assert stored.exists()
-    assert find_case_files(case_id) == [str(stored)]
-    # The original filename is still what the database records
+    converted = Path(settings.UPLOAD_DIR) / f"{case_id}.16k.wav"  # made by the pipeline
+    assert stored.exists() and converted.exists()
+    assert find_case_files(case_id) == [str(stored), str(converted)]
+    # The client's file name is never stored: the transcript records the server's name
     from uuid import UUID
     transcript = db.query(Transcript).filter(Transcript.case_id == UUID(case_id)).one()
-    assert transcript.audio_filename == "complaint recording.WAV"
+    assert transcript.audio_filename == f"{case_id}.wav"
 
     assert client.delete(f"/api/review/case/{case_id}").status_code == 200
-    assert not stored.exists()
+    assert not stored.exists() and not converted.exists()
 
 
 def test_a_failed_case_keeps_its_audio_until_it_is_deleted(client, db, monkeypatch):
@@ -210,13 +212,14 @@ def test_a_failed_case_keeps_its_audio_until_it_is_deleted(client, db, monkeypat
 
     response = client.post(
         "/api/upload/audio",
-        files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
+        data=INTAKE_FORM, files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
     )
 
     assert response.status_code == 202
     case_id = response.json()["case_id"]
     stored = Path(settings.UPLOAD_DIR) / f"{case_id}.wav"
-    assert set(os.listdir(settings.UPLOAD_DIR)) == files_before | {stored.name}
+    # The original and its converted copy, made before transcription failed
+    assert set(os.listdir(settings.UPLOAD_DIR)) == files_before | {stored.name, f"{case_id}.16k.wav"}
     db.expire_all()
     assert db.query(Case).count() == cases_before + 1
     case = db.query(Case).filter(Case.id == UUID(case_id)).one()

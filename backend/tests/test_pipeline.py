@@ -113,7 +113,8 @@ def fakes(monkeypatch):
     behaviour = {"transcribe": None, "extract": None, "language": "en"}
 
     async def transcribe(path, language=None):
-        case_id = uuid.UUID(Path(path).stem)
+        # Given the converted copy, <case_id>.16k.wav
+        case_id = uuid.UUID(Path(path).name.split(".")[0])
         record["transcribe"].append(case_id)
         record["status_in_transcribe"].append(status_of(case_id))
         if behaviour["transcribe"] is not None:
@@ -313,7 +314,8 @@ def test_every_stored_code_is_a_stable_code(new_case, fakes):
     assert code in PIPELINE_ERROR_CODES and code == "asr_timeout"
     assert set(PIPELINE_ERROR_CODES) == {
         "asr_not_configured", "asr_auth", "asr_rate_limited", "asr_provider", "asr_timeout",
-        "asr_network", "asr_empty", "audio_missing", "extraction_failed", "interrupted", "internal"}
+        "asr_network", "asr_empty", "audio_conversion_failed", "audio_conversion_timeout",
+        "audio_tools_unavailable", "audio_missing", "extraction_failed", "interrupted", "internal"}
 
 
 def test_a_failure_while_storing_the_transcript_stores_nothing_of_it(new_case, fakes, monkeypatch):

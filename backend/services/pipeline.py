@@ -13,6 +13,14 @@ Background processing of a case's recording (C6).
   transaction per step, so it does not depend on the request or the
   officer's session that started it, and no transaction is held open while
   the speech-to-text request or the extraction runs.
+- Before transcription, the original recording is converted to a 16 kHz
+  mono WAV copy, ``<case_id>.16k.wav`` (services/audio.convert_to_wav),
+  within the ``transcribing`` stage; the speech-to-text service is given
+  that copy. The original is only read, never changed or removed. A valid
+  copy at least as new as the original is reused (a retry does not convert
+  again); a missing, invalid or older one is made again from the original.
+  Nothing of the upload checks (consent, size, duration, SHA-256) is
+  repeated here.
 - Transcription calls the existing services.whisper_service. Its result
   becomes transcript version 1 (ASR_ORIGINAL, no author: machine output),
   stored in the same transaction as the move to ``extracting``. An existing
@@ -41,17 +49,22 @@ At startup, recover_interrupted() marks runs the server did not finish as
 import asyncio
 import logging
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from uuid import UUID
 
 from sqlalchemy import and_, exists, or_, update
 from sqlalchemy.exc import IntegrityError
 
+from core.config import settings
 from core.errors import describe_error_location
 from core.timeutils import utc_now
 from database import SessionLocal
 from models.models import ACTIVE_PROCESSING_STATUSES, Case, ProcessingStatus, Transcript
-from services.case_files import AUDIO_EXTENSIONS, audio_path_for_case
+from services.audio import (
+    AudioConversionError, AudioConversionTimeoutError, ConversionToolsUnavailableError,
+    convert_to_wav, is_valid_converted,
+)
+from services.case_files import AUDIO_EXTENSIONS, audio_path_for_case, converted_audio_path
 from services.case_status import is_approved
 from services.entity_store import ConcurrentExtractionError, TranscriptChangedError, store_extraction
 from services.ner_service import ner_service
@@ -72,7 +85,13 @@ AUDIO_MISSING = "audio_missing"
 EXTRACTION_FAILED = "extraction_failed"
 INTERRUPTED = "interrupted"  # set at startup for a run the server did not finish
 INTERNAL = "internal"
-PIPELINE_ERROR_CODES = ASR_ERROR_CODES + (AUDIO_MISSING, EXTRACTION_FAILED, INTERRUPTED, INTERNAL)
+# Conversion to 16 kHz mono WAV (services/audio.py), before transcription
+AUDIO_CONVERSION_FAILED = AudioConversionError.code
+AUDIO_CONVERSION_TIMEOUT = AudioConversionTimeoutError.code
+AUDIO_TOOLS_UNAVAILABLE = ConversionToolsUnavailableError.code
+CONVERSION_ERROR_CODES = (AUDIO_CONVERSION_FAILED, AUDIO_CONVERSION_TIMEOUT, AUDIO_TOOLS_UNAVAILABLE)
+PIPELINE_ERROR_CODES = ASR_ERROR_CODES + CONVERSION_ERROR_CODES + (
+    AUDIO_MISSING, EXTRACTION_FAILED, INTERRUPTED, INTERNAL)
 
 # The fixed text shown to the officer for each code (never provider or
 # exception text). Every code has one; a test keeps them complete.
@@ -90,6 +109,14 @@ PROCESSING_ERROR_MESSAGES = {
     "asr_empty": "No speech was recognised in the recording.",
     AUDIO_MISSING: "The stored recording of this case could not be found, so it cannot be "
                    "transcribed.",
+    AUDIO_CONVERSION_FAILED: "The recording could not be prepared for transcription; it may be "
+                             "damaged. The original recording is kept. Retry; if it fails "
+                             "again, the recording may not be readable.",
+    AUDIO_CONVERSION_TIMEOUT: "Preparing the recording for transcription took too long. The "
+                              "original recording is kept. Retry.",
+    AUDIO_TOOLS_UNAVAILABLE: "The server cannot prepare recordings for transcription: its audio "
+                             "tools (FFmpeg) are not available. Ask the administrator to install "
+                             "them, then retry.",
     EXTRACTION_FAILED: "The information could not be extracted from the transcript. Retry.",
     INTERRUPTED: "Processing was interrupted because the server stopped. Retry.",
     INTERNAL: "Processing failed because of an internal error. Retry.",
@@ -257,8 +284,12 @@ async def _transcribe(case_id: UUID, audio_filename: Optional[str]) -> Optional[
     if path is None:
         return AUDIO_MISSING
 
+    converted, failure = await _converted_recording(case_id, path)
+    if failure is not None:
+        return failure
+
     try:
-        result = await whisper_service.transcribe(path)
+        result = await whisper_service.transcribe(converted)
     except AsrError as error:
         # The codes are class attributes: only the type is used
         return type(error).code
@@ -294,6 +325,39 @@ async def _transcribe(case_id: UUID, audio_filename: Optional[str]) -> Optional[
             _set_stage(case, ProcessingStatus.EXTRACTING)
             db.commit()
     return None
+
+
+def _reusable_conversion(converted: str, original: str) -> bool:
+    """A complete 16 kHz mono WAV made from this original: valid, and not
+    older than the original (a copy left from an earlier, lost recording is
+    never reused)."""
+    try:
+        if os.path.getmtime(converted) < os.path.getmtime(original):
+            return False
+    except OSError:
+        return False
+    return is_valid_converted(converted)
+
+
+async def _converted_recording(case_id: UUID, original: str) -> Tuple[Optional[str], Optional[str]]:
+    """
+    The 16 kHz mono WAV copy of ``original`` for transcription: reused when a
+    valid one exists, made otherwise. Returns (path, None), or (None, code)
+    with a conversion code or AUDIO_MISSING. ``original`` is never changed.
+    """
+    target = converted_audio_path(case_id)
+    if await asyncio.to_thread(_reusable_conversion, target, original):
+        return target, None
+    try:
+        await convert_to_wav(original, target, ffmpeg_path=settings.FFMPEG_PATH or None,
+                             timeout_seconds=settings.AUDIO_CONVERSION_TIMEOUT_SECONDS)
+    except FileNotFoundError:
+        # The original was removed between the lookup and the conversion
+        return None, AUDIO_MISSING
+    except AudioConversionError as error:
+        # The codes are class attributes: only the type is used
+        return None, type(error).code
+    return target, None
 
 
 def _run_extraction(text: str, language: str) -> Dict[str, Any]:

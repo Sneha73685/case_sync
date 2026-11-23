@@ -45,6 +45,21 @@ class Settings(BaseSettings):
     # File upload settings
     UPLOAD_DIR: str = os.path.join(os.path.dirname(os.path.dirname(__file__)), "uploads")
     MAX_UPLOAD_SIZE: int = 50 * 1024 * 1024  # 50MB
+    # Longest accepted recording, measured by ffprobe at upload
+    # (services/audio.py). Longer recordings are refused with 422.
+    MAX_AUDIO_DURATION_SECONDS: float = Field(600.0, gt=0)
+    # ffprobe executable used to check uploads. Empty: found on PATH when an
+    # upload is checked. The application starts without it; uploads are
+    # then refused with 503 until it is installed.
+    FFPROBE_PATH: str = ""
+    # ffmpeg executable used by the background pipeline to convert accepted
+    # recordings to 16 kHz mono WAV before transcription. Empty: found on
+    # PATH when a conversion runs. The application starts without it; a
+    # recording then fails processing with audio_tools_unavailable.
+    FFMPEG_PATH: str = ""
+    # Upper bound on one conversion; ffmpeg is killed after it
+    # (processing error audio_conversion_timeout).
+    AUDIO_CONVERSION_TIMEOUT_SECONDS: float = Field(300.0, gt=0, le=3600)
     ALLOWED_AUDIO_TYPES: List[str] = [
         "audio/wav", "audio/mpeg", "audio/mp3", "audio/mp4",
         "audio/x-m4a", "audio/webm", "audio/ogg"

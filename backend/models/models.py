@@ -3,7 +3,9 @@ CaseSync Database Models
 SQLAlchemy ORM models for the FIR generation system.
 
 Tables:
-- Case: Main case record with language and status
+- Case: Main case record with language and status, and the upload intake
+  facts of its recording (declared language, consent, hash, duration;
+  0011_upload_intake)
 - Transcript: One immutable version of a case's transcript
 - Entity: Extracted named entities (persons, locations, dates), with the
   transcript version they were extracted from
@@ -20,7 +22,7 @@ Tables:
 import uuid
 from core.timeutils import utc_now
 from sqlalchemy import (
-    Boolean, CheckConstraint, Column, DDL, Date, DateTime, Enum, ForeignKey,
+    Boolean, CheckConstraint, Column, DDL, Date, DateTime, Enum, Float, ForeignKey,
     ForeignKeyConstraint, Index, Integer, JSON, String, Text, Time,
     UniqueConstraint, event
 )
@@ -60,6 +62,22 @@ class ProcessingStatus(str, enum.Enum):
 
 
 PROCESSING_STATUSES = tuple(status.value for status in ProcessingStatus)
+
+
+class DeclaredLanguage(str, enum.Enum):
+    """
+    Language the officer declares for a recording at upload
+    (cases.declared_language, 0011_upload_intake). Stored as text and
+    constrained by the database to exactly these values; NULL means "not
+    recorded". Separate from LanguageEnum: it does not select the FIR
+    template and is never replaced by the detected language.
+    """
+    HINDI = "hi"
+    ENGLISH = "en"
+    MIXED = "mixed"
+
+
+DECLARED_LANGUAGES = tuple(language.value for language in DeclaredLanguage)
 
 # A case in one of these is being processed (or waits for it): nothing that
 # the pipeline reads or writes may be changed meanwhile
@@ -169,6 +187,54 @@ class Case(Base):
     processing_attempts = Column(
         Integer, nullable=True,
         comment="Number of times processing was started; NULL = not recorded"
+    )
+
+    # Upload intake (0011_upload_intake; declared last: SQLite's ADD COLUMN
+    # appends them). Written by the upload, never inferred: NULL for every
+    # case that existed before the migration and for every case without an
+    # accepted recording. The CHECKs are column constraints with the same
+    # names and expressions as the migration, so that create_all() writes
+    # the same column definitions.
+    declared_language = Column(
+        String(8),
+        CheckConstraint(
+            "declared_language IN (" + ", ".join(f"'{v}'" for v in DECLARED_LANGUAGES) + ")",
+            name="ck_cases_declared_language_valid",
+        ),
+        nullable=True,
+        comment="hi, en or mixed, as declared by the officer at upload; NULL = not recorded"
+    )
+    recording_consent_at = Column(
+        DateTime, nullable=True,
+        comment="Server time (UTC) the officer confirmed recording consent"
+    )
+    # The signed-in officer, set by the server from the session, never from
+    # the request. Must name an existing officer (triggers
+    # cases_consent_officer_reference_*, below), and is set together with
+    # recording_consent_at or not at all.
+    recording_consent_by = Column(
+        UUID(as_uuid=True),
+        CheckConstraint(
+            "(recording_consent_by IS NULL) = (recording_consent_at IS NULL)",
+            name="ck_cases_recording_consent_paired",
+        ),
+        nullable=True,
+        comment="Signed-in officer who confirmed recording consent; NULL = not recorded"
+    )
+    audio_sha256 = Column(
+        String(64),
+        CheckConstraint(
+            "length(audio_sha256) = 64 AND audio_sha256 NOT GLOB '*[^0-9a-f]*'",
+            name="ck_cases_audio_sha256_valid",
+        ),
+        nullable=True,
+        comment="SHA-256 (lower-case hex) of the original upload as accepted"
+    )
+    audio_duration_seconds = Column(
+        Float,
+        CheckConstraint("audio_duration_seconds > 0", name="ck_cases_audio_duration_positive"),
+        nullable=True,
+        comment="Duration of the original upload measured by ffprobe, in seconds"
     )
 
     # Relationships
@@ -1081,3 +1147,32 @@ OFFICER_TRIGGERS = {
 for _trigger in (FIR_DRAFT_TRIGGER_OFFICER_REFERENCE_INSERT, FIR_DRAFT_TRIGGER_OFFICER_REFERENCE_UPDATE):
     event.listen(FIRDraft.__table__, "after_create", DDL(_trigger).execute_if(dialect="sqlite"))
 event.listen(Officer.__table__, "after_create", DDL(OFFICER_TRIGGER_NO_DELETE).execute_if(dialect="sqlite"))
+
+
+# Migration 0011_upload_intake creates the same triggers; a test keeps the
+# definitions identical. They do the work of a foreign key on
+# cases.recording_consent_by.
+_CONSENT_REFERENCE_CONDITION = """\
+WHEN NEW.recording_consent_by IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM officers WHERE id = NEW.recording_consent_by)
+BEGIN
+    SELECT RAISE(ABORT, 'recording consent must name an existing officer');
+END"""
+
+CASE_TRIGGER_CONSENT_INSERT = """\
+CREATE TRIGGER cases_consent_officer_reference_insert
+BEFORE INSERT ON cases
+""" + _CONSENT_REFERENCE_CONDITION
+
+CASE_TRIGGER_CONSENT_UPDATE = """\
+CREATE TRIGGER cases_consent_officer_reference_update
+BEFORE UPDATE OF recording_consent_by ON cases
+""" + _CONSENT_REFERENCE_CONDITION
+
+CASE_TRIGGERS = {
+    "cases_consent_officer_reference_insert": CASE_TRIGGER_CONSENT_INSERT,
+    "cases_consent_officer_reference_update": CASE_TRIGGER_CONSENT_UPDATE,
+}
+
+for _trigger in CASE_TRIGGERS.values():
+    event.listen(Case.__table__, "after_create", DDL(_trigger).execute_if(dialect="sqlite"))

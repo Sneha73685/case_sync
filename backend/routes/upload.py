@@ -6,14 +6,21 @@ services/pipeline.py), transcript versions and case deletion.
 
 import logging
 import os
-import shutil
 from uuid import UUID, uuid4
 from typing import Optional, Tuple
 from fastapi import APIRouter, BackgroundTasks, UploadFile, File, HTTPException, Depends, Form, Query
+from sqlalchemy import update
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
+from core.auth import current_officer
+from core.timeutils import utc_now
 from database import get_db
-from models.models import Case, LanguageEnum, ProcessingStatus
+from models.models import DECLARED_LANGUAGES, Case, LanguageEnum, Officer, ProcessingStatus
+from services.audio import (
+    AudioIntakeError, AudioProbe, StoredUpload, discard, find_ffprobe, probe_audio,
+    save_upload_stream,
+)
 from schemas.schemas import (
     CaseResponse, ProcessingAcceptedResponse, TranscriptResponse, TranscriptVersionListResponse
 )
@@ -24,7 +31,9 @@ from services.transcript_versions import (
     list_transcript_versions, transcript_response,
 )
 from services.whisper_service import whisper_service, DeepgramNotConfiguredError
-from services.case_files import AUDIO_EXTENSIONS, audio_path_for_case, delete_case_and_files
+from services.case_files import (
+    AUDIO_EXTENSIONS, audio_path_for_case, converted_audio_path, delete_case_and_files,
+)
 from services.case_status import (
     APPROVED_CASE_MESSAGE, ensure_not_approved, ensure_not_processing,
 )
@@ -48,40 +57,57 @@ CASE_HAS_RECORDING_MESSAGE = (
 )
 
 
-async def _validated_audio(file: UploadFile) -> Tuple[str, bytes]:
+# ── Upload intake (C7) ──────────────────────────────────────────────────────
+
+CONSENT_REQUIRED_MESSAGE = (
+    "Confirm that the complainant consented to the recording (consent=true). "
+    "Nothing was stored."
+)
+DECLARED_LANGUAGE_MESSAGE = (
+    "Declare the language of the recording: hi (Hindi), en (English) or mixed. "
+    "Nothing was stored."
+)
+ALLOWED_EXTENSIONS = list(AUDIO_EXTENSIONS)
+
+
+def _intake_http_error(error: AudioIntakeError) -> HTTPException:
+    """The API answer for a refused upload: the error's status and its safe
+    message only. Only the stable code is logged; never a path or ffprobe output."""
+    logger.info("Audio upload refused: %s", error.code)
+    return HTTPException(status_code=error.status_code, detail=error.message)
+
+
+def _declared_language(consent: Optional[str], declared_language: Optional[str]) -> str:
     """
-    Checks shared by both upload routes, run before anything is stored:
-    filename, extension, size, and that speech-to-text is configured.
-    Returns the lower-case extension and the file content.
+    The officer's declarations, required before anything is stored: consent
+    must be explicitly "true", and the language exactly hi, en or mixed.
+    Returns the declared language. 422 otherwise.
     """
-    # Validate file type
+    if (consent or "").strip().lower() != "true":
+        raise HTTPException(status_code=422, detail=CONSENT_REQUIRED_MESSAGE)
+    if declared_language not in DECLARED_LANGUAGES:
+        raise HTTPException(status_code=422, detail=DECLARED_LANGUAGE_MESSAGE)
+    return declared_language
+
+
+def _checked_extension(file: UploadFile) -> str:
+    """The lower-case extension of an allowed audio file name, or 400. The
+    name is used for nothing else: it is never stored. The extension is not
+    proof of audio; the content is checked with ffprobe."""
     if not file.filename:
         raise HTTPException(status_code=400, detail="No filename provided")
 
-    # Check file extension
     file_ext = os.path.splitext(file.filename)[1].lower()
-    allowed_extensions = ['.wav', '.mp3', '.m4a', '.webm', '.ogg', '.flac', '.mp4']
-
-    if file_ext not in allowed_extensions:
+    if file_ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported file format. Allowed: {', '.join(allowed_extensions)}"
+            detail=f"Unsupported file format. Allowed: {', '.join(ALLOWED_EXTENSIONS)}"
         )
+    return file_ext
 
-    # Check file size (read content to check)
-    file_content = await file.read()
-    file_size = len(file_content)
 
-    if file_size > settings.MAX_UPLOAD_SIZE:
-        raise HTTPException(
-            status_code=400,
-            detail=f"File too large. Maximum size: {settings.MAX_UPLOAD_SIZE // (1024*1024)}MB"
-        )
-
-    # Reset file pointer
-    await file.seek(0)
-
-    # Fail clearly (before storing anything) if speech-to-text is not configured
+def _ensure_transcription_configured() -> None:
+    """Fail clearly (before storing anything) if speech-to-text is not configured."""
     try:
         whisper_service.ensure_configured()
     except DeepgramNotConfiguredError:
@@ -92,58 +118,154 @@ async def _validated_audio(file: UploadFile) -> Tuple[str, bytes]:
             detail="Speech-to-text is not configured on the server, so audio cannot be transcribed."
         )
 
-    return file_ext, file_content
+
+def resolve_ffprobe() -> str:
+    """The ffprobe executable (FFPROBE_PATH, else found on PATH), or 503.
+    Looked up per upload, never at startup: the application starts without it."""
+    try:
+        return settings.FFPROBE_PATH or find_ffprobe()
+    except AudioIntakeError as error:
+        raise _intake_http_error(error)
+
+
+async def _accepted_upload(file: UploadFile, ffprobe: str) -> Tuple[StoredUpload, AudioProbe]:
+    """
+    Stream the upload into a private temporary file in UPLOAD_DIR (size
+    limit, SHA-256) and check it with ffprobe (real audio in the container
+    its extension states, 0 < duration <= MAX_AUDIO_DURATION_SECONDS). On
+    success the caller owns the temporary file; on any refusal or error it
+    has already been removed.
+    """
+    extension = os.path.splitext(file.filename or "")[1].lower()
+    try:
+        stored = await save_upload_stream(file, settings.UPLOAD_DIR,
+                                          max_bytes=settings.MAX_UPLOAD_SIZE)
+    except AudioIntakeError as error:
+        raise _intake_http_error(error)
+    except Exception as error:
+        raise internal_error(logger, "Audio upload", error)
+
+    try:
+        probe = await run_in_threadpool(
+            probe_audio, stored.path,
+            max_duration_seconds=settings.MAX_AUDIO_DURATION_SECONDS, ffprobe_path=ffprobe,
+            extension=extension)
+    except AudioIntakeError as error:
+        discard(stored.path)
+        raise _intake_http_error(error)
+    except Exception as error:
+        discard(stored.path)
+        raise internal_error(logger, "Audio upload", error)
+    except BaseException:
+        # Cancellation: still never leave the temporary file behind
+        discard(stored.path)
+        raise
+    return stored, probe
+
+
+def _place(temporary: str, final: str) -> None:
+    """
+    Give the accepted upload its case-specific name without ever replacing a
+    file: a hard link fails with FileExistsError if ``final`` exists (a
+    concurrent upload got there first). The temporary name is removed by the
+    caller.
+    """
+    os.link(temporary, final)
+
+
+def _intake_values(declared_language: str, officer_id: UUID, stored: StoredUpload,
+                   probe: AudioProbe) -> dict:
+    """The upload intake facts stored on the case (0011_upload_intake)."""
+    return {
+        "declared_language": declared_language,
+        "recording_consent_at": utc_now(),
+        "recording_consent_by": officer_id,  # from the session, never the request
+        "audio_sha256": stored.sha256,
+        "audio_duration_seconds": probe.duration_seconds,
+    }
 
 
 @router.post("/audio", response_model=ProcessingAcceptedResponse, status_code=202)
 async def upload_audio(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(..., description="Audio file to transcribe"),
-    db: Session = Depends(get_db)
+    consent: Optional[str] = Form(
+        None, description="Must be true: the officer confirms the complainant consented to the recording"),
+    declared_language: Optional[str] = Form(
+        None, description="Language of the recording as declared by the officer: hi, en or mixed"),
+    db: Session = Depends(get_db),
+    officer: Officer = Depends(current_officer),
 ):
     """
     Upload a recording and create a NEW case for it (the audio-first
     workflow). To add the recording of a registered case, use
     POST /api/upload/audio/{case_id}.
 
-    Accepts audio files in formats: wav, mp3, m4a, webm, ogg, flac, mp4.
+    Required form fields besides ``file``: ``consent`` (true) and
+    ``declared_language`` (hi, en or mixed). The officer who confirmed the
+    consent is the signed-in officer.
 
-    The file is checked and stored, the case is created with processing
-    status ``queued``, and **202** is returned at once with ``case_id`` and
+    Accepts audio files in formats: wav, mp3, m4a, webm, ogg, flac, mp4. The
+    file is streamed to a temporary file (never held in memory whole),
+    hashed (SHA-256) and checked with ffprobe: it must be readable audio of
+    more than 0 s and at most MAX_AUDIO_DURATION_SECONDS. The client's file
+    name is never stored.
+
+    The case is then created with processing status ``queued`` and the
+    intake facts (declared language, consent time and officer, SHA-256,
+    duration), and **202** is returned at once with ``case_id`` and
     ``processing_status``. Transcription (transcript version 1) and
-    information extraction then run in the background
-    (services/pipeline.py); follow them with GET
-    /api/cases/{case_id}/processing. The case language is provisional
-    (English) until the language detected from the recording replaces it.
+    information extraction run in the background (services/pipeline.py);
+    follow them with GET /api/cases/{case_id}/processing. The case language
+    is provisional (English) until the language detected from the recording
+    replaces it; the declared language is kept separately.
 
-    Refused before anything is stored: an unsupported or missing file name
-    (400), a file over the size limit (400), speech-to-text not configured
-    (503).
+    Refused before a case is created, leaving no file behind, in this order:
+    missing consent or an invalid declared language (422); a missing or
+    unsupported file name (400); speech-to-text not configured (503);
+    ffprobe not available (503); a file over the size limit (413); an empty,
+    damaged, truncated, non-audio or over-long file, or one whose content is
+    not the format its extension states (422); an audio check that does not
+    finish in time (503).
+
+    Conversion to 16 kHz mono WAV happens later, in the background, before
+    transcription.
     """
-    file_ext, file_content = await _validated_audio(file)
+    language = _declared_language(consent, declared_language)
+    file_ext = _checked_extension(file)
+    _ensure_transcription_configured()
+    ffprobe = resolve_ffprobe()
+    officer_id = officer.id
+
+    stored, probe = await _accepted_upload(file, ffprobe)
 
     # The stored audio is named after the case ID so that deleting a case can
     # locate exactly its own recording (the schema has no stored-path column).
     case_id = uuid4()
     file_path = audio_path_for_case(case_id, file_ext)
-
+    placed = committed = False
     try:
-        os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-        with open(file_path, "wb") as buffer:
-            buffer.write(file_content)
+        _place(stored.path, file_path)
+        placed = True
 
-        new_case = Case(id=case_id, language=LanguageEnum.ENGLISH)
+        new_case = Case(id=case_id, language=LanguageEnum.ENGLISH,
+                        **_intake_values(language, officer_id, stored, probe))
         mark_queued(new_case)
         db.add(new_case)
         db.commit()
+        committed = True
     except Exception as e:
-        db.rollback()
-        # Nothing refers to the file: it is removed with the failed case
-        if os.path.exists(file_path):
-            os.remove(file_path)
         raise internal_error(logger, "Audio processing", e)
+    finally:
+        discard(stored.path)
+        if not committed:
+            db.rollback()
+            # Nothing refers to the file: it is removed with the failed case
+            if placed:
+                discard(file_path)
 
-    background_tasks.add_task(process_case, case_id, audio_filename=file.filename)
+    # No file name is passed: the transcript records the server's own name
+    background_tasks.add_task(process_case, case_id)
     return ProcessingAcceptedResponse(
         message=PROCESSING_ACCEPTED_MESSAGE,
         case_id=case_id,
@@ -156,19 +278,27 @@ async def upload_audio_to_case(
     case_id: str,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(..., description="Audio file to transcribe"),
-    db: Session = Depends(get_db)
+    consent: Optional[str] = Form(
+        None, description="Must be true: the officer confirms the complainant consented to the recording"),
+    declared_language: Optional[str] = Form(
+        None, description="Language of the recording as declared by the officer: hi, en or mixed"),
+    db: Session = Depends(get_db),
+    officer: Officer = Depends(current_officer),
 ):
     """
     Add the recording of an existing case (one registered without audio).
 
-    The file is checked and stored, the case is queued, and **202** is
-    returned at once with ``case_id`` and ``processing_status``. The
-    recording is then transcribed as the case's original transcript
-    (version 1) and the information extracted, in the background; the
-    language detected from the recording replaces the provisional language
-    entered at registration.
+    Takes the same form fields and applies the same checks as POST
+    /api/upload/audio. The accepted file is stored, the case is queued with
+    the intake facts (declared language, consent time and officer, SHA-256,
+    duration), and **202** is returned at once with ``case_id`` and
+    ``processing_status``. The recording is then transcribed as the case's
+    original transcript (version 1) and the information extracted, in the
+    background; the language detected from the recording replaces the
+    provisional language entered at registration.
 
     Refused, storing nothing:
+    - 400 for a malformed case ID;
     - 404 when the case does not exist;
     - 400 when the case is approved;
     - 409 while the case is being processed;
@@ -176,11 +306,12 @@ async def upload_audio_to_case(
       when a concurrent upload for the same case got there first. A case has
       one recording: a second one cannot become version 2, which is
       reserved for human corrections;
-    - the same file and configuration errors as POST /api/upload/audio.
+    - then the same declaration, file and configuration errors as POST
+      /api/upload/audio (422, 400, 503, 413).
 
     A case whose earlier recording was lost before it was transcribed
     (processing failed with ``audio_missing``) can be given its recording
-    again.
+    again; its intake facts then describe the new recording.
     """
     case_uuid = _case_uuid(case_id)
 
@@ -196,48 +327,59 @@ async def upload_audio_to_case(
     if any(os.path.exists(audio_path_for_case(case_uuid, ext)) for ext in AUDIO_EXTENSIONS):
         raise HTTPException(status_code=409, detail=CASE_HAS_RECORDING_MESSAGE)
 
-    file_ext, file_content = await _validated_audio(file)
-    file_path = audio_path_for_case(case_uuid, file_ext)
+    language = _declared_language(consent, declared_language)
+    file_ext = _checked_extension(file)
+    _ensure_transcription_configured()
+    ffprobe = resolve_ffprobe()
+    officer_id = officer.id
 
-    # End the read transaction: the claim below is a new, short write
+    # End the read transaction: nothing is held while the upload is checked
     db.rollback()
 
-    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+    stored, probe = await _accepted_upload(file, ffprobe)
+    file_path = audio_path_for_case(case_uuid, file_ext)
+
     try:
-        # "x": create the file, never replace one. A concurrent upload for
-        # the same case with the same extension that got here first wins.
-        with open(file_path, "xb") as buffer:
-            buffer.write(file_content)
+        # Never replaces a file. A concurrent upload for the same case with
+        # the same extension that got here first wins; its file is not touched.
+        _place(stored.path, file_path)
     except FileExistsError:
         raise HTTPException(status_code=409, detail=CASE_HAS_RECORDING_MESSAGE)
     except Exception as e:
-        # The file may exist partly; it was created by this request.
-        if os.path.exists(file_path):
-            os.remove(file_path)
+        # A failed link creates nothing at file_path
         raise internal_error(logger, "Audio processing", e)
+    finally:
+        discard(stored.path)
 
     try:
         # One conditional UPDATE queues the case only if it still has no
         # recording and no processing: of two concurrent uploads (with
-        # different extensions, so both files were written) exactly one wins.
+        # different extensions, so both files were placed) exactly one wins.
+        # The winner's intake facts are written in the same transaction.
         claimed = claim_for_new_recording(db, case_uuid)
         if claimed:
+            # A converted copy left from an earlier, lost recording describes
+            # other audio: remove it before this recording can be processed.
+            discard(converted_audio_path(case_uuid))
+            db.execute(
+                update(Case).where(Case.id == case_uuid)
+                .values(**_intake_values(language, officer_id, stored, probe))
+            )
             db.commit()
         else:
             db.rollback()
     except Exception as e:
         db.rollback()
-        if os.path.exists(file_path):
-            os.remove(file_path)
+        discard(file_path)
         raise internal_error(logger, "Audio processing", e)
 
     if not claimed:
         # Only this request's file is removed; the winner's stays.
-        if os.path.exists(file_path):
-            os.remove(file_path)
+        discard(file_path)
         raise HTTPException(status_code=409, detail=CASE_HAS_RECORDING_MESSAGE)
 
-    background_tasks.add_task(process_case, case_uuid, audio_filename=file.filename)
+    # No file name is passed: the transcript records the server's own name
+    background_tasks.add_task(process_case, case_uuid)
     return ProcessingAcceptedResponse(
         message=PROCESSING_ACCEPTED_MESSAGE,
         case_id=case_uuid,

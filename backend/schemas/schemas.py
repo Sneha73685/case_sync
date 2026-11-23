@@ -56,6 +56,17 @@ class ProcessingStatus(str, Enum):
     FAILED = "failed"
 
 
+class DeclaredLanguage(str, Enum):
+    """
+    Language declared by the officer at upload (mirrors
+    models.DeclaredLanguage; a test keeps the two identical). Separate from
+    LanguageEnum, the detected language that selects the FIR template.
+    """
+    HINDI = "hi"
+    ENGLISH = "en"
+    MIXED = "mixed"
+
+
 # ============== Case Schemas ==============
 
 class CaseBase(BaseModel):
@@ -104,6 +115,22 @@ class CaseResponse(CaseBase):
         None, description="Server time (UTC) of the latest processing status change")
     processing_attempts: Optional[int] = Field(
         None, description="Number of times processing was started; null = not recorded")
+
+    # Upload intake (0011_upload_intake). Set by the server when a recording
+    # is accepted; null for every case without one, including all cases
+    # created before these facts were recorded. Read-only.
+    declared_language: Optional[DeclaredLanguage] = Field(
+        None, description="hi, en or mixed, as declared by the officer at upload; "
+                          "null = not recorded. Independent of the detected language")
+    recording_consent_at: Optional[UtcDatetime] = Field(
+        None, description="Server time (UTC) the officer confirmed recording consent; "
+                          "null = not recorded")
+    recording_consent_by: Optional[UUID] = Field(
+        None, description="Signed-in officer who confirmed recording consent; null = not recorded")
+    audio_sha256: Optional[str] = Field(
+        None, description="SHA-256 (lower-case hex) of the original upload as accepted")
+    audio_duration_seconds: Optional[float] = Field(
+        None, description="Duration of the original upload in seconds, measured at upload")
 
 
 class CaseListItem(CaseResponse):

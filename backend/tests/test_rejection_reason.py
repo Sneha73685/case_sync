@@ -29,6 +29,7 @@ import pytest
 from sqlalchemy.engine import make_url
 
 from conftest import TEST_OFFICER_LABEL, officer_label
+from conftest import INTAKE_FORM
 
 from core.config import settings
 
@@ -87,7 +88,7 @@ def reviewed_case(client, speech):
     assert registered.status_code == 201
     case_id = registered.json()["id"]
     upload = client.post(f"/api/upload/audio/{case_id}",
-                         files={"file": ("statement.wav", SYNTHETIC_AUDIO, "audio/wav")})
+                         data=INTAKE_FORM, files={"file": ("statement.wav", SYNTHETIC_AUDIO, "audio/wav")})
     # 202: queued; the test client returns once the background processing
     # (transcription and extraction) has finished
     assert upload.status_code == 202

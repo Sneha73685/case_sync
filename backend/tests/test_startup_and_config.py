@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 from conftest import BACKEND_DIR, REPO_DIR
+from conftest import INTAKE_FORM
 
 
 def test_app_imports_and_serves_health_without_deepgram_credentials(tmp_path):
@@ -90,7 +91,7 @@ def test_upload_without_key_returns_503_and_stores_nothing(client, caplog):
     with caplog.at_level(logging.DEBUG):
         response = client.post(
             "/api/upload/audio",
-            files={"file": ("synthetic.wav", b"not real audio", "audio/wav")},
+            data=INTAKE_FORM, files={"file": ("synthetic.wav", b"not real audio", "audio/wav")},
         )
     assert response.status_code == 503
     # Clear for the user, without internal configuration details ...

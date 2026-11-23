@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from conftest import TEST_ORIGIN
+from conftest import INTAKE_FORM
 from core.config import settings
 from models.models import Case, CaseStatusEnum, Entity, FIRDraft, Transcript
 from services.case_status import PROCESSING_IN_PROGRESS_MESSAGE
@@ -98,7 +99,7 @@ def status(client, case_id):
 
 def test_the_audio_first_upload_answers_202_and_schedules_processing(client, db, speech, scheduled):
     response = client.post("/api/upload/audio",
-                           files={"file": ("complaint recording.WAV", AUDIO, "audio/wav")})
+                           data=INTAKE_FORM, files={"file": ("complaint recording.WAV", AUDIO, "audio/wav")})
 
     assert response.status_code == 202
     body = response.json()
@@ -112,7 +113,7 @@ def test_the_audio_first_upload_answers_202_and_schedules_processing(client, db,
     assert case.processing_updated_at is not None
     assert speech == []
     # Scheduled once, with the original file name
-    assert scheduled == [(uuid.UUID(case_id), "complaint recording.WAV")]
+    assert scheduled == [(uuid.UUID(case_id), None)]  # no client file name is passed on
     set_processing(db, case_id, None)
     client.delete(f"/api/review/case/{case_id}")
 
@@ -121,7 +122,7 @@ def test_the_attach_upload_answers_202_and_schedules_processing(client, db, spee
     case_id = register(client)
 
     response = client.post(f"/api/upload/audio/{case_id}",
-                           files={"file": ("statement.mp3", AUDIO, "audio/mpeg")})
+                           data=INTAKE_FORM, files={"file": ("statement.mp3", AUDIO, "audio/mpeg")})
 
     assert response.status_code == 202
     assert response.json()["case_id"] == case_id
@@ -129,7 +130,7 @@ def test_the_attach_upload_answers_202_and_schedules_processing(client, db, spee
     assert audio_file(case_id, ".mp3").read_bytes() == AUDIO
     assert stored(db, case_id).processing_status == "queued"
     assert speech == []
-    assert scheduled == [(uuid.UUID(case_id), "statement.mp3")]
+    assert scheduled == [(uuid.UUID(case_id), None)]
     set_processing(db, case_id, None)
     client.delete(f"/api/review/case/{case_id}")
 
@@ -139,11 +140,11 @@ def test_the_scheduled_run_takes_the_case_to_ready(client, db, speech, route):
     """The test client returns after the background task has run."""
     if route == "audio-first":
         case_id = client.post("/api/upload/audio",
-                              files={"file": ("statement.wav", AUDIO, "audio/wav")}).json()["case_id"]
+                              data=INTAKE_FORM, files={"file": ("statement.wav", AUDIO, "audio/wav")}).json()["case_id"]
     else:
         case_id = register(client)
         assert client.post(f"/api/upload/audio/{case_id}",
-                           files={"file": ("statement.wav", AUDIO, "audio/wav")}).status_code == 202
+                           data=INTAKE_FORM, files={"file": ("statement.wav", AUDIO, "audio/wav")}).status_code == 202
 
     body = status(client, case_id)
     assert (body["processing_status"], body["processing_error_code"], body["processing_attempts"]) == (
@@ -155,15 +156,15 @@ def test_the_scheduled_run_takes_the_case_to_ready(client, db, speech, route):
 
 def test_upload_validation_stays_synchronous(client, db, speech, scheduled, monkeypatch):
     case_id = register(client)
-    bad = client.post(f"/api/upload/audio/{case_id}", files={"file": ("notes.txt", b"x", "text/plain")})
+    bad = client.post(f"/api/upload/audio/{case_id}", data=INTAKE_FORM, files={"file": ("notes.txt", b"x", "text/plain")})
     assert bad.status_code == 400
     monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE", 4)
-    big = client.post("/api/upload/audio", files={"file": ("statement.wav", AUDIO, "audio/wav")})
-    assert big.status_code == 400
+    big = client.post("/api/upload/audio", data=INTAKE_FORM, files={"file": ("statement.wav", AUDIO, "audio/wav")})
+    assert big.status_code == 413
     monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "")
     monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE", 50 * 1024 * 1024)
     unconfigured = client.post(f"/api/upload/audio/{case_id}",
-                               files={"file": ("statement.wav", AUDIO, "audio/wav")})
+                               data=INTAKE_FORM, files={"file": ("statement.wav", AUDIO, "audio/wav")})
     assert unconfigured.status_code == 503
     assert scheduled == []
     assert stored(db, case_id).processing_status is None
@@ -257,7 +258,7 @@ def test_retry_after_a_transcription_failure_transcribes_again(client, db, speec
     whisper_service.transcribe = failing
     try:
         assert client.post(f"/api/upload/audio/{case_id}",
-                           files={"file": ("statement.wav", AUDIO, "audio/wav")}).status_code == 202
+                           data=INTAKE_FORM, files={"file": ("statement.wav", AUDIO, "audio/wav")}).status_code == 202
     finally:
         whisper_service.transcribe = original
     assert status(client, case_id)["processing_error_code"] == "asr_timeout"
@@ -269,7 +270,7 @@ def test_retry_after_a_transcription_failure_transcribes_again(client, db, speec
     body = status(client, case_id)
     assert (body["processing_status"], body["processing_error_code"], body["processing_attempts"]) == (
         "ready", None, 2)
-    assert speech == [f"{case_id}.wav"]
+    assert speech == [f"{case_id}.16k.wav"]  # transcribed from the converted copy
     # The retry has no original file name: the stored file's name is recorded
     assert client.get(f"/api/upload/transcript/{case_id}").json()["audio_filename"] == f"{case_id}.wav"
     client.delete(f"/api/review/case/{case_id}")
@@ -344,7 +345,7 @@ def test_retry_without_a_transcript_or_a_recording_is_audio_missing(client, db, 
     # Its recording can now be attached again: the request passes every case
     # check and stops only at the speech-to-text configuration (unset in this test)
     assert client.post(f"/api/upload/audio/{case_id}",
-                       files={"file": ("statement.wav", AUDIO, "audio/wav")}).status_code == 503
+                       data=INTAKE_FORM, files={"file": ("statement.wav", AUDIO, "audio/wav")}).status_code == 503
     client.delete(f"/api/review/case/{case_id}")
 
 
@@ -353,10 +354,10 @@ def test_a_case_whose_recording_went_missing_can_receive_it_again(client, db, sp
     set_processing(db, case_id, "failed", "audio_missing", attempts=1)
 
     response = client.post(f"/api/upload/audio/{case_id}",
-                           files={"file": ("statement.wav", AUDIO, "audio/wav")})
+                           data=INTAKE_FORM, files={"file": ("statement.wav", AUDIO, "audio/wav")})
 
     assert response.status_code == 202
-    assert scheduled == [(uuid.UUID(case_id), "statement.wav")]
+    assert scheduled == [(uuid.UUID(case_id), None)]
     set_processing(db, case_id, None)
     client.delete(f"/api/review/case/{case_id}")
 
@@ -368,7 +369,7 @@ def test_a_failed_case_with_its_recording_cannot_receive_another(client, db, spe
     set_processing(db, case_id, "failed", "asr_timeout", attempts=1)
 
     response = client.post(f"/api/upload/audio/{case_id}",
-                           files={"file": ("other.mp3", AUDIO, "audio/mpeg")})
+                           data=INTAKE_FORM, files={"file": ("other.mp3", AUDIO, "audio/mpeg")})
 
     assert response.status_code == 409 and "already has a recording" in response.json()["detail"]
     assert scheduled == [] and not audio_file(case_id, ".mp3").exists()
@@ -504,7 +505,7 @@ GUARDED = {
     "FIR generation": lambda c, i: c.post(f"/api/fir/generate/{i}"),
     "FIR regeneration": lambda c, i: c.post(f"/api/fir/regenerate/{i}"),
     "attaching another recording": lambda c, i: c.post(
-        f"/api/upload/audio/{i}", files={"file": ("other.wav", AUDIO, "audio/wav")}),
+        f"/api/upload/audio/{i}", data=INTAKE_FORM, files={"file": ("other.wav", AUDIO, "audio/wav")}),
 }
 
 

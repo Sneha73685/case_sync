@@ -7,6 +7,12 @@ The database schema has no column for stored file paths, so the link is the
 filename itself:
 
 - Uploaded audio is stored as ``<case_id><ext>`` inside UPLOAD_DIR.
+- Its 16 kHz mono WAV copy, made by the background pipeline for
+  transcription, is ``<case_id>.16k.wav`` in the same folder. That name is
+  never one of the ``<case_id><ext>`` names, so it is never taken for the
+  original recording.
+- Temporary uploads (``.incoming-*``) and conversions in progress
+  (``.converting-*``) are never matched: they belong to no case.
 - Generated PDFs are named ``FIR_<full case_id>_<timestamp>_<token>.pdf``,
   where the token is 32 random hex characters that make every generated file
   name unique. PDFs written before the token was introduced are named
@@ -45,9 +51,18 @@ AUDIO_EXTENSIONS = ('.wav', '.mp3', '.m4a', '.webm', '.ogg', '.flac', '.mp4')
 STAGED_SUFFIX = '.deleting'
 
 
+# Suffix of the converted copy of a case's recording (C7)
+CONVERTED_SUFFIX = '.16k.wav'
+
+
 def audio_path_for_case(case_id: UUID, extension: str) -> str:
     """Path where the uploaded audio of a case is stored."""
     return os.path.join(settings.UPLOAD_DIR, f"{case_id}{extension.lower()}")
+
+
+def converted_audio_path(case_id: UUID) -> str:
+    """Path of the 16 kHz mono WAV copy of a case's recording (services/pipeline.py)."""
+    return os.path.join(settings.UPLOAD_DIR, f"{UUID(str(case_id))}{CONVERTED_SUFFIX}")
 
 
 # Prefix/suffix of the file a PDF is written to while it is being generated
@@ -117,8 +132,8 @@ def find_legacy_pdf_candidates(case_id: UUID) -> List[str]:
 
 def find_case_files(case_id: UUID) -> List[str]:
     """
-    Return the existing files that belong to a case (audio and generated PDFs).
-    Missing files are simply not listed.
+    Return the existing files that belong to a case (the original audio, its
+    converted copy and generated PDFs). Missing files are simply not listed.
     """
     case_id = UUID(str(case_id))
     files = []
@@ -127,6 +142,10 @@ def find_case_files(case_id: UUID) -> List[str]:
         path = audio_path_for_case(case_id, ext)
         if os.path.isfile(path):
             files.append(path)
+
+    converted = converted_audio_path(case_id)
+    if os.path.isfile(converted):
+        files.append(converted)
 
     return files + find_case_pdfs(case_id)
 
@@ -138,8 +157,9 @@ def _find_stale_staged_files(case_id: UUID) -> List[str]:
     """
     stale = []
 
-    for ext in AUDIO_EXTENSIONS:
-        path = audio_path_for_case(case_id, ext) + STAGED_SUFFIX
+    audio_paths = [audio_path_for_case(case_id, ext) for ext in AUDIO_EXTENSIONS]
+    for path in audio_paths + [converted_audio_path(case_id)]:
+        path += STAGED_SUFFIX
         if os.path.isfile(path):
             stale.append(path)
 

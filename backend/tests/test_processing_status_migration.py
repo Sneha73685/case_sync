@@ -20,7 +20,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from migration_support import (
-    BACKEND_DIR, HEAD, OFFICER_AUTH, PROCESSING_STATUS, config, connect, objects, revision, schema,
+    BACKEND_DIR, HEAD, OFFICER_AUTH, PROCESSING_STATUS, UPLOAD_INTAKE, config, connect, objects, revision, schema,
     without_version_table,
 )
 
@@ -140,13 +140,15 @@ def at_0010(at_0009):
 
 # --- Revision ------------------------------------------------------------------------
 
-def test_revision_follows_0009_is_head_and_fits_the_version_table():
+def test_revision_follows_0009_and_fits_the_version_table():
     module = _migration_module()
     script = ScriptDirectory.from_config(Config(str(BACKEND_DIR / "alembic.ini")))
 
-    assert module.revision == PROCESSING_STATUS == HEAD == "0010_processing_status"
+    assert module.revision == PROCESSING_STATUS == "0010_processing_status"
     assert module.down_revision == script.get_revision(OFFICER_AUTH).revision
-    assert script.get_heads() == [PROCESSING_STATUS]
+    # 0011_upload_intake follows it (test_upload_intake_migration.py)
+    assert script.get_revision(UPLOAD_INTAKE).down_revision == PROCESSING_STATUS
+    assert script.get_heads() == [HEAD]
     assert len(module.revision) <= 32  # alembic_version.version_num is VARCHAR(32)
 
 
@@ -214,6 +216,7 @@ def test_upgrade_keeps_foreign_keys_and_triggers_working(at_0010):
 
 
 def test_repeated_upgrade_to_head_changes_nothing(at_0010):
+    command.upgrade(config(at_0010), "head")
     before = schema(at_0010), _all_rows(at_0010)
 
     command.upgrade(config(at_0010), "head")
@@ -241,8 +244,10 @@ def test_a_fresh_database_reaches_head_through_the_whole_chain(tmp_path):
 
     command.upgrade(config(path), "head")
 
-    assert revision(path) == [PROCESSING_STATUS]
-    assert _case_columns(path)[-4:] == COLUMNS
+    assert revision(path) == [HEAD]
+    columns = _case_columns(path)
+    start = columns.index(COLUMNS[0])
+    assert columns[start:start + 4] == COLUMNS  # followed by the 0011 columns
 
 
 # --- Values --------------------------------------------------------------------------
@@ -299,6 +304,9 @@ def test_the_review_status_is_independent(at_0010):
 def test_model_matches_the_migrated_cases_table(at_0010, tmp_path):
     from database import Base
     from models import models  # noqa: F401
+
+    # The model describes the newest schema: compare after the later revisions
+    command.upgrade(config(at_0010), "head")
 
     reference = tmp_path / "reference.db"
     engine = connect(reference)
