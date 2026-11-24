@@ -1,0 +1,22 @@
+# Benchmark environment for scripts/measure_asr.py (C3, ADR-001).
+# Separate from backend/requirements.txt: this is a measurement tool, not an
+# application dependency. Versions are the ones the 2026-11-23 run used
+# (Python 3.12.13, macOS 27.2.1, Apple M5).
+#
+#   uv venv --python 3.12 .asr-bench && VIRTUAL_ENV=.asr-bench uv pip install -r scripts/requirements-measure-asr.txt
+#
+# mlx / mlx-whisper are Apple Silicon only.
+faster-whisper==1.2.1
+ctranslate2==4.9.1
+mlx==0.32.4
+mlx-metal==0.32.4
+mlx-whisper==0.4.3
+huggingface-hub==2.4.0
+tokenizers==0.23.3
+# faster-whisper 1.2.1's decode_audio() passes metadata_errors= to av.open(),
+# which PyAV 19 rejects; measure_asr.py therefore decodes the 16 kHz WAV
+# itself and never calls decode_audio(). No PyAV < 15 wheel was available.
+av==19.0.2
+onnxruntime==1.32.0
+numpy==2.5.5
+jiwer==4.0.0

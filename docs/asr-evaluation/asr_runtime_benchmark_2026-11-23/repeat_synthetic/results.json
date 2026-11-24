@@ -1,0 +1,218 @@
+{
+ "environment": {
+  "date": "2026-11-23",
+  "machine": {
+   "chip": "Apple M5",
+   "memory_bytes": 25769803776,
+   "performance_cores": "4",
+   "efficiency_cores": "6",
+   "macos": "27.2.1",
+   "arch": "arm64"
+  },
+  "python": "3.12.13",
+  "packages": {
+   "faster-whisper": "1.2.1",
+   "ctranslate2": "4.9.1",
+   "mlx": "0.32.4",
+   "mlx-metal": "0.32.4",
+   "mlx-whisper": "0.4.3",
+   "huggingface-hub": "2.4.0",
+   "tokenizers": "0.23.3",
+   "av": "19.0.2",
+   "onnxruntime": "1.32.0",
+   "numpy": "2.5.5",
+   "jiwer": "4.0.0",
+   "psutil": "7.2.2"
+  },
+  "ffmpeg": "ffmpeg version 8.1.2 Copyright (c) 2000-2026 the FFmpeg developers",
+  "git": {
+   "commit": "6bd999e675c71ff004b6b221b79a0d8dec7ce4a4",
+   "branch": "phase-3",
+   "working_tree_dirty": true
+  },
+  "hf_hub_offline_during_measurement": true
+ },
+ "time_limit_seconds": 180.0,
+ "configs": {
+  "fw-large-v3-turbo-int8": {
+   "label": "Faster-Whisper large-v3-turbo, int8, CPU",
+   "engine": "faster-whisper",
+   "device": "cpu",
+   "compute_type": "int8",
+   "cpu_threads": 4,
+   "transcribe_settings": {
+    "task": "transcribe",
+    "beam_size": 5,
+    "vad_filter": true,
+    "word_timestamps": true,
+    "condition_on_previous_text": false
+   },
+   "model": {
+    "repo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    "revision": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
+    "files_bytes": {
+     "model.bin": 1617884929,
+     "vocabulary.json": 1068114,
+     "config.json": 2263,
+     "tokenizer.json": 2710337,
+     "README.md": 1445,
+     ".gitattributes": 1519,
+     "preprocessor_config.json": 340
+    },
+    "weights_bytes": 1617884929
+   },
+   "import_seconds": 0.13,
+   "load_seconds": 0.73,
+   "worker_wall_seconds": 64.6,
+   "memory": {
+    "footprint_after_load_bytes": 2022427288,
+    "footprint_lifetime_max_bytes": 2288110208,
+    "max_rss_bytes": 2313043968,
+    "mlx_peak_bytes_max": null
+   },
+   "word_timestamps_available": true,
+   "three_minute_check": null,
+   "clips": [
+    {
+     "clip": "SYN-HI-LEKHA",
+     "kind": "synthetic",
+     "condition": "Hindi, synthetic (macOS Lekha)",
+     "language_forced": "hi",
+     "duration_seconds": 123.307,
+     "transcribe_seconds": 63.57,
+     "rtf": 0.516,
+     "engine_language": "hi",
+     "timestamps": {
+      "segments": 17,
+      "empty_segments": 0,
+      "segment_start_le_end": true,
+      "segment_starts_monotonic": true,
+      "segment_overlaps": 0,
+      "max_segment_end_seconds": 123.2,
+      "within_duration": true,
+      "words": 381,
+      "words_with_timestamps": 381,
+      "word_starts_monotonic": true
+     },
+     "script": {
+      "devanagari": 1.0,
+      "latin": 0.0,
+      "arabic": 0.0,
+      "other": 0.0
+     },
+     "characters": 1731,
+     "max_3gram_repeat": 2,
+     "max_segment_compression_ratio": 2.402,
+     "segments_no_speech_gt_0_6_and_logprob_lt_minus_1": 0,
+     "text_sha256": "98c33ac9403a3fe9e2196ff729698370d353a9526e0afaa3da232f432aa03cce",
+     "footprint_lifetime_max_after_bytes": 2288110208,
+     "duration_after_vad_seconds": 123.307,
+     "accuracy_vs_reference": {
+      "wer": 0.1755,
+      "cer": 0.0635,
+      "wer_nukta_folded": 0.1277,
+      "cer_nukta_folded": 0.0506,
+      "normalisation": "NFC, lower-case, Unicode P*/S* removed, whitespace collapsed"
+     }
+    }
+   ]
+  },
+  "mlx-large-v3-turbo": {
+   "label": "mlx-whisper large-v3-turbo, float16, Metal",
+   "engine": "mlx-whisper",
+   "device": "metal",
+   "compute_type": "float16",
+   "cpu_threads": null,
+   "transcribe_settings": {
+    "task": "transcribe",
+    "word_timestamps": true,
+    "condition_on_previous_text": false
+   },
+   "model": {
+    "repo": "mlx-community/whisper-large-v3-turbo",
+    "revision": "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
+    "files_bytes": {
+     "weights.safetensors": 1613977612,
+     "config.json": 268,
+     "README.md": 359,
+     ".gitattributes": 1519
+    },
+    "weights_bytes": 1613977612
+   },
+   "import_seconds": 0.58,
+   "load_seconds": 0.23,
+   "worker_wall_seconds": 10.9,
+   "memory": {
+    "footprint_after_load_bytes": 1742292984,
+    "footprint_lifetime_max_bytes": 3253471680,
+    "max_rss_bytes": 1980989440,
+    "mlx_peak_bytes_max": 2199203122
+   },
+   "word_timestamps_available": true,
+   "three_minute_check": null,
+   "clips": [
+    {
+     "clip": "SYN-HI-LEKHA",
+     "kind": "synthetic",
+     "condition": "Hindi, synthetic (macOS Lekha)",
+     "language_forced": "hi",
+     "duration_seconds": 123.307,
+     "transcribe_seconds": 9.83,
+     "rtf": 0.08,
+     "engine_language": "hi",
+     "timestamps": {
+      "segments": 6,
+      "empty_segments": 0,
+      "segment_start_le_end": true,
+      "segment_starts_monotonic": true,
+      "segment_overlaps": 0,
+      "max_segment_end_seconds": 123.04,
+      "within_duration": true,
+      "words": 224,
+      "words_with_timestamps": 224,
+      "word_starts_monotonic": true
+     },
+     "script": {
+      "devanagari": 1.0,
+      "latin": 0.0,
+      "arabic": 0.0,
+      "other": 0.0
+     },
+     "characters": 1021,
+     "max_3gram_repeat": 1,
+     "max_segment_compression_ratio": 2.355,
+     "segments_no_speech_gt_0_6_and_logprob_lt_minus_1": 0,
+     "text_sha256": "d170efce3d6ea1c7464cdb2397848d86c76de77c5609202be60800cf943e0fee",
+     "footprint_lifetime_max_after_bytes": 3253471680,
+     "mlx_peak_bytes": 2199203122,
+     "accuracy_vs_reference": {
+      "wer": 0.5213,
+      "cer": 0.4489,
+      "wer_nukta_folded": 0.5027,
+      "cer_nukta_folded": 0.4421,
+      "normalisation": "NFC, lower-case, Unicode P*/S* removed, whitespace collapsed"
+     }
+    }
+   ]
+  }
+ },
+ "failures": {},
+ "clips": [
+  {
+   "id": "SYN-HI-LEKHA",
+   "kind": "synthetic",
+   "language": "hi",
+   "condition": "Hindi, synthetic (macOS Lekha)",
+   "duration_seconds": 123.307,
+   "sha256": "1d55c43ee7ad4207106a57d77b2a7df34f12c03a4d0f9ca31517a4b13442a815"
+  }
+ ],
+ "engine_agreement_cer": [
+  {
+   "clip": "SYN-HI-LEKHA",
+   "a": "fw-large-v3-turbo-int8",
+   "b": "mlx-large-v3-turbo",
+   "cer_a_vs_b": 0.4197
+  }
+ ]
+}
