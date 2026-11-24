@@ -44,7 +44,9 @@ from services.case_files import (
 from services.case_status import (
     APPROVED_CASE_MESSAGE, ensure_not_approved, ensure_not_processing,
 )
-from services.pipeline import claim_for_new_recording, mark_queued, process_case
+from services.pipeline import (
+    claim_for_new_recording, mark_queued, process_case, stored_audio_path,
+)
 from core.config import settings
 from core.errors import internal_error
 
@@ -594,6 +596,10 @@ async def get_transcript_segments(
     true): times are the recording's, offsets point into the correction's
     text, and nothing is stored. A legacy transcript, or a version 1
     without stored segments, returns an empty list.
+
+    ``has_recording`` says whether the case's recording is in storage, so
+    the workspace offers playback only when GET /api/cases/{case_id}/audio
+    can serve it. No path or file name is returned.
     """
     case_uuid = _case_uuid(case_id)
     current = get_current_transcript(db, case_uuid)
@@ -611,6 +617,9 @@ async def get_transcript_segments(
         current_version=current.version_number,
         origin=selected.origin,
         derived=selected.origin == "HUMAN_CORRECTION",
+        # Whether the recording is actually in storage (a legacy transcript can
+        # name an audio file that was never kept); only the boolean is exposed
+        has_recording=stored_audio_path(case_uuid) is not None,
         segments=[
             TranscriptSegmentResponse(
                 index=s.index, start_seconds=s.start, end_seconds=s.end,

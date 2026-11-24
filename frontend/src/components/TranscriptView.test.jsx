@@ -56,7 +56,7 @@ const segmentsOf = (number) => [
 const segmentsResponse = (number, current = 2) => ({
   case_id: CASE_ID, version_number: number, current_version: current,
   origin: number === 1 ? "ASR_ORIGINAL" : "HUMAN_CORRECTION",
-  derived: number !== 1, segments: segmentsOf(number),
+  derived: number !== 1, has_recording: true, segments: segmentsOf(number),
 });
 
 const notStale = {
@@ -233,6 +233,38 @@ describe("seeking", () => {
     expect(screen.getByLabelText("Complaint recording").getAttribute("src")).toBe(
       `/api/cases/${CASE_ID}/audio`,
     );
+  });
+});
+
+describe("recording availability", () => {
+  it("shows the player when the server reports a stored recording", async () => {
+    renderView();
+    await segmentList();
+    expect(screen.getByTestId("audio-player")).toBeTruthy();
+  });
+
+  it("hides the player, and requests no audio, when the recording is not stored", async () => {
+    // A legacy transcript that names an audio file the server does not have
+    vi.mocked(getTranscriptVersions).mockResolvedValue({
+      ...history(1),
+      versions: [version(1, { is_current: true, origin: "LEGACY_UNVERSIONED", audio_filename: "legacy.m4a" })],
+    });
+    vi.mocked(getTranscriptSegments).mockResolvedValue({
+      ...segmentsResponse(1, 1), origin: "LEGACY_UNVERSIONED", has_recording: false,
+    });
+    const { container } = renderView({
+      transcript: version(1, {
+        is_current: true, origin: "LEGACY_UNVERSIONED", audio_filename: "legacy.m4a",
+      }),
+    });
+    await segmentList();
+
+    expect(screen.queryByTestId("audio-player")).toBeNull();
+    // No <audio> element, so the browser never requests the recording
+    expect(container.querySelector("audio")).toBeNull();
+    expect(container.querySelector(`[src="/api/cases/${CASE_ID}/audio"]`)).toBeNull();
+    // The transcript itself stays usable
+    expect(screen.getByTestId("segment-0")).toBeTruthy();
   });
 });
 

@@ -231,7 +231,14 @@ function TranscriptView({
   const playing = segmentAt(segments, playhead);
   const activeIndex = playing ? playing.index : clickedIndex;
 
-  const hasRecording = !!transcript?.audio_filename;
+  // Offered only when the server says the recording is in storage: a legacy
+  // transcript can name an audio file that was never kept, and the player
+  // would only request it to get a 404. The recording belongs to the case,
+  // so any loaded version's answer holds, and switching versions keeps the
+  // player in place.
+  const hasRecording = Object.values(segmentsByVersion).some(
+    (state) => state.status === "ready" && state.data.has_recording === true,
+  );
 
   const seekTo = (segment) => {
     setClickedIndex(segment.index);

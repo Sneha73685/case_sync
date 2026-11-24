@@ -104,6 +104,42 @@ def test_segments_of_unknown_case_or_version(client, segmented, make_case):
     assert _segments(client, plain.id, 1)["segments"] == []
 
 
+def test_has_recording_is_true_when_the_recording_is_stored(client, segmented):
+    assert _segments(client, segmented, 1)["has_recording"] is True
+    # The same for a correction: the recording belongs to the case
+    assert _revise(client, segmented, base_version=1, reason="Synthetic reason",
+                   segment_edits=[{"index": 2, "text": "Then I walked home."}]).status_code == 201
+    assert _segments(client, segmented, 2)["has_recording"] is True
+    assert _segments(client, segmented, 1)["has_recording"] is True
+
+
+def test_legacy_transcript_naming_an_audio_file_without_a_stored_recording(client, db):
+    """
+    A legacy transcript can carry an audio file name although no recording is in
+    storage: has_recording is false (the audio endpoint answers 404 for it), and
+    neither the stored file name nor any storage path is disclosed.
+    """
+    legacy = Case(language=LanguageEnum.ENGLISH)
+    legacy.transcripts.append(Transcript(
+        version_number=1, origin=TranscriptOrigin.LEGACY_UNVERSIONED,
+        text="Synthetic legacy transcript.", audio_filename="synthetic legacy recording.m4a",
+    ))
+    db.add(legacy)
+    db.commit()
+    try:
+        response = client.get(f"/api/upload/transcript/{legacy.id}/segments")
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert (body["origin"], body["has_recording"], body["segments"]) == (
+            "LEGACY_UNVERSIONED", False, [])
+        assert "synthetic legacy recording" not in response.text
+        assert settings.UPLOAD_DIR not in response.text
+        assert client.get(f"/api/cases/{legacy.id}/audio").status_code == 404
+    finally:
+        with SessionLocal() as session:
+            delete_case_and_files(session, session.get(Case, legacy.id))
+
+
 # --- creating a revision -------------------------------------------------------
 
 def test_segment_edit_creates_version_2_linked_to_version_1(client, db, segmented):

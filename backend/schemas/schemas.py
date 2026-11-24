@@ -369,6 +369,9 @@ class TranscriptSegmentsResponse(BaseModel):
     current_version: int
     origin: str
     derived: bool
+    has_recording: bool = Field(
+        ..., description="Whether the case's recording is in storage and can be played. "
+                         "A transcript's audio file name alone does not mean it is.")
     segments: List[TranscriptSegmentResponse]
 
 
