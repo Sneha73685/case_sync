@@ -7,6 +7,11 @@ Isolation guarantees (established before any application module is imported):
 - No real data: the database, upload and PDF directories all point into a
   temporary folder. The real casesync.db / uploads/ are never opened.
 - No network: aiohttp sessions and the NER model download are blocked.
+- No speech model: the local ASR adapter looks for its model in an empty
+  cache folder under the temporary folder, and the Hugging Face Hub is
+  offline, so no test loads or downloads a model. Tests that transcribe
+  install the fake adapter (tests/asr_fakes.py). The real-model test is
+  marked ``slow`` and runs only with --run-slow (tests/test_asr_real_model.py).
 """
 
 import os
@@ -22,6 +27,10 @@ os.environ["DEEPGRAM_API_KEY"] = ""
 os.environ["DATABASE_URL"] = f"sqlite:///{TEST_ROOT / 'test.db'}"
 os.environ["UPLOAD_DIR"] = str(TEST_ROOT / "uploads")
 os.environ["PDF_OUTPUT_DIR"] = str(TEST_ROOT / "pdfs")
+os.environ["ASR_MODEL_CACHE_DIR"] = str(TEST_ROOT / "empty-model-cache")
+os.environ["ASR_ENGINE"] = "faster_whisper"
+os.environ["ENABLE_EXTERNAL_ASR"] = "false"
+os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ.pop("DEBUG", None)
 sys.path.insert(0, str(BACKEND_DIR))
 
@@ -56,6 +65,8 @@ def _isolation(monkeypatch):
     assert Path(settings.PDF_OUTPUT_DIR).is_relative_to(TEST_ROOT)
     assert str(TEST_ROOT) in settings.DATABASE_URL
     assert settings.DEEPGRAM_API_KEY == ""
+    assert Path(settings.ASR_MODEL_CACHE_DIR).is_relative_to(TEST_ROOT)
+    assert settings.ENABLE_EXTERNAL_ASR is False
 
     monkeypatch.setattr(aiohttp, "ClientSession", _NetworkBlocked)
     # Regex-only extraction: never download/load the transformer model
@@ -120,7 +131,27 @@ INTAKE_FORM = {"consent": "true", "declared_language": "en"}
 STUB_PROBE_DURATION = 4.2
 
 
+def pytest_addoption(parser):
+    parser.addoption(
+        "--run-slow", action="store_true", default=False,
+        help="also run tests marked slow (the real local ASR model; needs it cached)",
+    )
+
+
+def pytest_collection_modifyitems(config, items):
+    if config.getoption("--run-slow"):
+        return
+    skip = pytest.mark.skip(reason="slow: run with --run-slow (real ASR model, see tests/test_asr_real_model.py)")
+    for item in items:
+        if "slow" in item.keywords:
+            item.add_marker(skip)
+
+
 def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "slow: needs the real local ASR model (cached); skipped unless --run-slow",
+    )
     config.addinivalue_line(
         "markers",
         "real_audio_check: run the upload routes' real ffprobe check instead of the stub",

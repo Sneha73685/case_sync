@@ -26,8 +26,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from migration_support import (
-    APP_TABLES, BACKEND_DIR, BASELINE, INTAKE_TRIGGERS, OFFICER_TRIGGERS, PEOPLE_TRIGGERS, PROVENANCE, TRANSCRIPT_VERSIONS,
-    config, connect, objects, revision, schema, without_version_table,
+    APP_TABLES, BACKEND_DIR, BASELINE, INTAKE_TRIGGERS, SEGMENT_TRIGGERS, OFFICER_TRIGGERS, PEOPLE_TRIGGERS, PROVENANCE, TRANSCRIPT_VERSIONS,
+    config, connect, grant_deletion_permit, objects, revision, schema, without_version_table,
 )
 
 NOW = "2026-01-01 00:00:00"
@@ -547,7 +547,8 @@ def test_a_referenced_transcript_version_cannot_be_deleted(conn, table):
     """
     Version 2 of case A has no later correction, so only the provenance
     reference can be what stops its deletion; once the reference is gone the
-    same delete succeeds.
+    same delete succeeds. Both deletes run under case A's deletion permit
+    (0012_transcript_segments), so the version guard is not what is tested.
     """
     info = conn.info
     if table == "entities":
@@ -559,6 +560,7 @@ def test_a_referenced_transcript_version_cannot_be_deleted(conn, table):
                      {"source": info["a2"], "id": info["draft_a"]})
     conn.commit()
 
+    grant_deletion_permit(conn, info["a"])
     message = _rejected(conn, "DELETE FROM transcripts WHERE id = :id", {"id": info["a2"]})
 
     assert "FOREIGN KEY constraint failed" in message
@@ -568,6 +570,7 @@ def test_a_referenced_transcript_version_cannot_be_deleted(conn, table):
     assert _provenance(conn, table, row_id)[0] == info["a2"]
 
     conn.execute(text(f"DELETE FROM {table} WHERE id = :id"), {"id": row_id})
+    grant_deletion_permit(conn, info["a"])
     conn.execute(text("DELETE FROM transcripts WHERE id = :id"), {"id": info["a2"]})
     conn.commit()
     assert conn.execute(text("SELECT COUNT(*) FROM transcripts WHERE id = :id"),
@@ -797,7 +800,8 @@ def test_provenance_relationships_are_one_directional_many_to_one():
     # no reverse collection: Transcript does not point at entities or drafts
     targets = {relation.mapper.class_ for relation in Transcript.__mapper__.relationships}
     assert Entity not in targets and FIRDraft not in targets
-    assert {relation.key for relation in Transcript.__mapper__.relationships} == {"case", "parent"}
+    # (segments, 0012_transcript_segments: the version's own timed segments)
+    assert {relation.key for relation in Transcript.__mapper__.relationships} == {"case", "parent", "segments"}
 
 
 class _Statements:
@@ -957,7 +961,7 @@ def test_deleting_a_case_with_provenance_removes_it_and_nothing_else(orm):
     assert _case_rows(orm, kept) == kept_before
     assert orm.execute(text("PRAGMA foreign_key_check")).fetchall() == []
     assert {row[0] for row in orm.execute(text(
-        "SELECT name FROM sqlite_master WHERE type = 'trigger'"))} == TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS
+        "SELECT name FROM sqlite_master WHERE type = 'trigger'"))} == TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS | SEGMENT_TRIGGERS
 
     # Provenance was never set to NULL on the way: the session issued no
     # UPDATE at all, and deleted the referring rows before the versions.
@@ -992,7 +996,8 @@ def test_deleting_one_referenced_version_through_the_model_is_refused(orm, carri
     """
     Version 2 is the newest, so no later correction protects it: only the
     provenance reference does. The refusal must come from that foreign key,
-    not from the session first setting the reference to NULL.
+    not from the session first setting the reference to NULL. The case's
+    deletion permit is granted, so the version guard (0012) is not what refuses.
     """
     from models.models import Transcript
 
@@ -1001,6 +1006,7 @@ def test_deleting_one_referenced_version_through_the_model_is_refused(orm, carri
                         draft_source=2 if carrier == "draft" else None)
     before = _case_rows(orm, case_id)
     orm.expire_all()
+    grant_deletion_permit(orm, case_id)
 
     statements = orm.info["statements"]
     statements.log.clear()

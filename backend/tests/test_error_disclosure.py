@@ -130,10 +130,8 @@ def assert_background_failure_disclosed_nothing(client, response, caplog):
 
 def test_audio_processing_failure_is_generic(client, db, monkeypatch, caplog, debug):
     from models.models import Case
-    from services.whisper_service import whisper_service
-
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
-    monkeypatch.setattr(whisper_service, "transcribe", async_boom)
+    from asr_fakes import install_fake_asr
+    install_fake_asr(monkeypatch, async_boom)
     cases_before = db.query(Case).count()
 
     with caplog.at_level(logging.DEBUG):
@@ -153,13 +151,11 @@ def test_audio_processing_failure_is_generic(client, db, monkeypatch, caplog, de
 def test_audio_database_failure_is_generic_and_cleans_up(client, monkeypatch, caplog, debug):
     """Failure after transcription (while storing it) - upstream text must not leak either."""
     import services.pipeline as pipeline
-    from services.whisper_service import whisper_service
+    from asr_fakes import install_fake_asr
 
     async def fake_transcribe(path, language=None):
         return {"text": "Zubeida Marfatia synthetic transcript", "language": "en", "duration": 1.0}
-
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
-    monkeypatch.setattr(whisper_service, "transcribe", fake_transcribe)
+    install_fake_asr(monkeypatch, fake_transcribe)
     monkeypatch.setattr(pipeline, "new_original_transcript", boom)
 
     with caplog.at_level(logging.DEBUG):
@@ -395,7 +391,7 @@ def test_no_handler_builds_a_response_from_an_exception_object():
     """
     sources = [BACKEND_DIR / "main.py", BACKEND_DIR / "database.py"]
     for folder in ("core", "routes", "services"):
-        sources += sorted((BACKEND_DIR / folder).glob("*.py"))
+        sources += sorted((BACKEND_DIR / folder).rglob("*.py"))
 
     # schema_error_message (database.py) returns the text of a SchemaRevisionError
     # only, built from fixed text, revision IDs and counts; None for anything else.
@@ -427,9 +423,10 @@ def test_no_handler_builds_a_response_from_an_exception_object():
                     violations.append(f"{path.name}:{node.lineno} exception used via {consumer}")
 
     assert handlers_seen >= 8  # the scan really covered the handlers
-    # The only tolerated uses are in the speech service, which re-raises
-    # internal exceptions (never responses) that the upload route then hides.
-    tolerated = [v for v in violations if v.startswith("whisper_service.py")]
+    # The only tolerated uses are in the Deepgram adapter (formerly
+    # whisper_service.py), which re-raises internal exceptions (never
+    # responses) that the pipeline then reduces to a code.
+    tolerated = [v for v in violations if v.startswith("deepgram.py")]
     assert violations == tolerated, violations
 
 
@@ -480,8 +477,8 @@ def test_expected_client_errors_keep_their_status_codes_and_messages(client, mak
     # Speech-to-text not configured: refused (503) before anything is read
     response = client.post("/api/upload/audio", data=INTAKE_FORM, files={"file": ("a.wav", b"12345", "audio/wav")})
     assert response.status_code == 503
-
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
+    from asr_fakes import install_fake_asr
+    install_fake_asr(monkeypatch)
     monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE", 4)
     response = client.post("/api/upload/audio", data=INTAKE_FORM, files={"file": ("a.wav", b"12345", "audio/wav")})
     assert response.status_code == 413 and response.json()["detail"].startswith("File too large")

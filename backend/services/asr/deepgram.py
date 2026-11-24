@@ -1,23 +1,25 @@
 """
-Deepgram Speech-to-Text Service
-Handles audio transcription using Deepgram's AI Speech API.
-Supports Hindi and English languages with high accuracy.
+Deepgram adapter: the optional external speech-to-text engine (C8).
 
-Production Implementation:
-- Uses Deepgram REST API for cloud-based transcription
-- Automatic language detection
-- Real-time processing with professional accuracy
-- Returns transcript text and detected language
+Disabled by default. It runs only when ASR_ENGINE=deepgram *and*
+ENABLE_EXTERNAL_ASR=true *and* DEEPGRAM_API_KEY is set (services/asr/__init__.py).
+Use it only for synthetic data, or for recordings whose consent covers an
+external provider; never for the local-only evaluation recordings (ADR-001).
+
+DeepgramService is the former services/whisper_service.py, moved unchanged
+apart from the request language and the sanitised utterances it now returns.
+DeepgramAdapter wraps it in the AsrAdapter contract.
 
 Errors: every failure of the speech-to-text step is raised as one of the
-typed ``AsrError`` subclasses below, each with a stable ``code`` and a fixed
-message. Messages never contain the API key, request headers, the provider's
-response body or the audio; the original exception is not chained. The
-request has an explicit timeout (DEEPGRAM_TIMEOUT_SECONDS,
+typed ``AsrError`` subclasses (services/asr/errors.py), each with a stable
+``code`` and a fixed message. Messages never contain the API key, request
+headers, the provider's response body or the audio; the original exception
+is not chained. The request has an explicit timeout (DEEPGRAM_TIMEOUT_SECONDS,
 DEEPGRAM_CONNECT_TIMEOUT_SECONDS).
 """
 
 import logging
+import math
 import os
 import aiohttp
 import json
@@ -25,100 +27,15 @@ from typing import Dict, Any, Optional
 from pathlib import Path
 
 from core.config import settings
+from services.asr.assembly import RawSegment, RawWord, assemble_transcription
+from services.asr.base import AsrAdapter, AsrTranscription
+from services.asr.errors import (  # noqa: F401  (re-exported for callers and tests)
+    ASR_ERROR_CLASSES, ASR_ERROR_CODES, AsrAuthError, AsrEmptyError, AsrError, AsrNetworkError,
+    AsrNotConfiguredError, AsrProviderError, AsrRateLimitedError, AsrTimeoutError,
+    DeepgramNotConfiguredError, error_for_status,
+)
 
 logger = logging.getLogger(__name__)
-
-
-class AsrError(Exception):
-    """
-    A failure of the speech-to-text step. Subclasses fix ``code`` (stable,
-    machine-readable; stored later as cases.processing_error_code),
-    ``retryable`` (whether trying again unchanged may succeed) and the
-    message. Diagnostics carry only an HTTP status code and the type name of
-    an underlying exception, never its message.
-    """
-    code = "asr_provider"
-    retryable = True
-    message = "Speech-to-text failed."
-
-    def __init__(self, *, http_status: Optional[int] = None, cause: Optional[str] = None):
-        super().__init__(self.message)
-        self.http_status = http_status if isinstance(http_status, int) else None
-        # Only a type name (e.g. "ClientConnectorError"): never a message
-        self.cause = cause if isinstance(cause, str) and cause.isidentifier() else None
-
-
-class AsrNotConfiguredError(AsrError, RuntimeError):
-    """No Deepgram API key is configured. The message names the setting, never a value."""
-    code = "asr_not_configured"
-    retryable = False
-    message = (
-        "Speech-to-text is not configured: set DEEPGRAM_API_KEY in the "
-        "backend environment to enable audio transcription."
-    )
-
-
-class AsrAuthError(AsrError):
-    """The provider refused the credentials (HTTP 401 or 403)."""
-    code = "asr_auth"
-    retryable = False
-    message = "The speech-to-text provider refused the server's credentials."
-
-
-class AsrRateLimitedError(AsrError):
-    """The provider is limiting requests (HTTP 429)."""
-    code = "asr_rate_limited"
-    retryable = True
-    message = "The speech-to-text provider is limiting requests. Try again later."
-
-
-class AsrProviderError(AsrError):
-    """The provider answered with an error status (5xx, or any other non-200) or an unusable response."""
-    code = "asr_provider"
-    retryable = True
-    message = "The speech-to-text provider returned an error or an unexpected response."
-
-
-class AsrTimeoutError(AsrError):
-    """The provider did not answer within the configured timeout."""
-    code = "asr_timeout"
-    retryable = True
-    message = "The speech-to-text provider did not answer in time."
-
-
-class AsrNetworkError(AsrError):
-    """The provider could not be reached, or the connection failed."""
-    code = "asr_network"
-    retryable = True
-    message = "The speech-to-text provider could not be reached."
-
-
-class AsrEmptyError(AsrError):
-    """The provider answered, but with no transcript text for the recording."""
-    code = "asr_empty"
-    retryable = False
-    message = "The speech-to-text provider returned no transcript for this recording."
-
-
-# Every code, in the order of the classes above
-ASR_ERROR_CLASSES = (
-    AsrNotConfiguredError, AsrAuthError, AsrRateLimitedError, AsrProviderError,
-    AsrTimeoutError, AsrNetworkError, AsrEmptyError,
-)
-ASR_ERROR_CODES = tuple(cls.code for cls in ASR_ERROR_CLASSES)
-
-# Kept for existing callers (routes/upload.py) and tests.
-DeepgramNotConfiguredError = AsrNotConfiguredError
-
-
-def error_for_status(status: int) -> AsrError:
-    """The typed error for a non-200 HTTP status from the provider."""
-    if status in (401, 403):
-        return AsrAuthError(http_status=status)
-    if status == 429:
-        return AsrRateLimitedError(http_status=status)
-    # 5xx, and any other unexpected status (400, 404, 413, a redirect, ...)
-    return AsrProviderError(http_status=status)
 
 
 class DeepgramService:
@@ -347,6 +264,9 @@ class DeepgramService:
             'service': 'deepgram',
             # The engine's own language report, before it is reduced to hi/en
             'reported_language': metadata.get('detected_language'),
+            # Timed utterances and words (requested with utterances=true),
+            # copied field by field; anything of an unexpected type is dropped
+            'utterances': _sanitised_utterances(results.get('utterances')),
         }
 
     def _detect_language_from_response(self, response: Dict[str, Any], text: str) -> str:
@@ -421,11 +341,86 @@ class DeepgramService:
         }
 
 
-# Create service instance with new name for backward compatibility
-class WhisperService(DeepgramService):
-    """Backward compatibility alias for DeepgramService."""
-    pass
+def _seconds(value) -> Optional[float]:
+    """A finite number as float; None for anything else (bool, text, NaN, infinity)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) else None
 
 
-# Singleton instance (construction needs no credentials and makes no API calls)
-whisper_service = WhisperService()
+def _sanitised_utterances(utterances) -> list:
+    """Only start, end, transcript and the words' text, start, end and confidence."""
+    if not isinstance(utterances, list):
+        return []
+    kept = []
+    for utterance in utterances:
+        if not isinstance(utterance, dict) or not isinstance(utterance.get('transcript'), str):
+            continue
+        start, end = _seconds(utterance.get('start')), _seconds(utterance.get('end'))
+        if start is None or end is None:
+            continue
+        words = []
+        for word in utterance.get('words') or []:
+            if not isinstance(word, dict):
+                continue
+            text = word.get('punctuated_word') or word.get('word')
+            w_start, w_end = _seconds(word.get('start')), _seconds(word.get('end'))
+            if isinstance(text, str) and w_start is not None and w_end is not None:
+                words.append({'text': text, 'start': w_start, 'end': w_end,
+                              'confidence': _seconds(word.get('confidence'))})
+        kept.append({'transcript': utterance['transcript'], 'start': start, 'end': end,
+                     'words': words})
+    return kept
+
+
+# Construction needs no credentials and makes no API calls
+deepgram_service = DeepgramService()
+
+
+class DeepgramAdapter(AsrAdapter):
+    """
+    The AsrAdapter contract over DeepgramService. Off unless
+    ENABLE_EXTERNAL_ASR is true; then it also needs DEEPGRAM_API_KEY.
+    """
+
+    engine = "deepgram"
+
+    def __init__(self, service: Optional[DeepgramService] = None):
+        self.service = service or deepgram_service
+
+    def is_ready(self) -> bool:
+        return bool(settings.ENABLE_EXTERNAL_ASR) and self.service.is_configured()
+
+    def ensure_ready(self) -> None:
+        if not self.is_ready():
+            raise AsrNotConfiguredError()
+
+    async def transcribe(self, audio_path: str, *, language: str) -> AsrTranscription:
+        self.ensure_ready()
+        result = await self.service.transcribe(audio_path, language=language)
+        # A missing, zero, negative or non-numeric duration is not used: it is
+        # taken from the utterances instead (or a minimal positive value)
+        duration = _seconds(result.get('duration'))
+        if duration is not None and duration <= 0:
+            duration = None
+        utterances = result.get('utterances') or []
+        if utterances:
+            raw = [RawSegment(
+                text=u['transcript'], start=u['start'], end=u['end'],
+                # Deepgram words carry no leading space: the engine's spacing is a single space
+                words=[RawWord(text=(' ' if i else '') + w['text'], start=w['start'], end=w['end'],
+                               probability=w['confidence']) for i, w in enumerate(u['words'])],
+            ) for u in utterances]
+        else:
+            # No timed utterances: one segment over the whole recording, without words
+            raw = [RawSegment(text=result['text'], start=0.0, end=duration or 0.0)]
+        if duration is None:
+            duration = max([segment.end for segment in raw] + [0.0]) or 0.001
+        return assemble_transcription(
+            raw, duration_seconds=duration, language=language, engine=self.engine,
+            model=result.get('model') or 'nova-2', model_revision=None,
+            decoding={}, reported_language=result.get('reported_language'),
+            confidence=_seconds(result.get('confidence')),
+            request_options=result.get('request_options'),
+        )

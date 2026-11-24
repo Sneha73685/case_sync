@@ -16,7 +16,7 @@ import sys
 # Add backend to path
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
-from services.whisper_service import whisper_service
+from services.asr.deepgram import deepgram_service as whisper_service  # the optional Deepgram adapter (C8)
 from core.config import settings
 
 

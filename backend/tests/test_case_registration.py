@@ -90,7 +90,7 @@ def registered(client):
 @pytest.fixture()
 def asr(monkeypatch):
     """Configure a fake speech service. Returns the dict it will answer with."""
-    from services.whisper_service import whisper_service
+    from asr_fakes import install_fake_asr
 
     result = {
         "text": "Synthetic recorded statement.", "language": "en", "confidence": 0.9,
@@ -101,15 +101,14 @@ def asr(monkeypatch):
     async def fake_transcribe(path, language=None):
         assert Path(path).exists()
         return dict(result)
-
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
-    monkeypatch.setattr(whisper_service, "transcribe", fake_transcribe)
+    install_fake_asr(monkeypatch, fake_transcribe)
     return result
 
 
-def upload_to(client, case_id, filename="statement.wav", content=SYNTHETIC_AUDIO):
+def upload_to(client, case_id, filename="statement.wav", content=SYNTHETIC_AUDIO, declared_language="en"):
     return client.post(
-        f"/api/upload/audio/{case_id}", data=INTAKE_FORM, files={"file": (filename, content, "audio/wav")})
+        f"/api/upload/audio/{case_id}", data={**INTAKE_FORM, "declared_language": declared_language},
+        files={"file": (filename, content, "audio/wav")})
 
 
 def complete_and_approve(client, case_id):
@@ -473,7 +472,7 @@ def test_a_case_created_from_audio_can_receive_registration_before_a_draft(clien
 
 def test_upload_attaches_the_original_transcript_to_the_registered_case(client, db, registered, asr):
     case_id = registered["id"]
-    asr["language"] = "en"  # registered as Hindi, detected as English
+    # registered as Hindi, recording declared English (upload_to's default)
     cases_before = db.query(Case).count()
 
     response = upload_to(client, case_id, filename="complaint recording.WAV")
@@ -494,11 +493,18 @@ def test_upload_attaches_the_original_transcript_to_the_registered_case(client, 
     assert transcript.text == "Synthetic recorded statement."
     # The client's file name is never stored: the server's own name is
     assert transcript.audio_filename == f"{case_id}.wav"
-    assert transcript.asr_metadata == {
-        "engine": "deepgram", "model": "nova-2", "requested_language": None,
-        "reported_language": "en-IN", "confidence": 0.9, "duration_seconds": 3.5,
-        "word_count": 3, "detected_language": "en",
+    from asr_fakes import FAKE_DECODING
+    metadata = dict(transcript.asr_metadata)
+    guards = metadata.pop("guards")
+    assert metadata == {
+        "engine": "fake", "model": "fake-asr", "model_revision": "fake-revision-1",
+        "requested_language": "en", "duration_seconds": 3.5, "word_count": 3,
+        "segment_count": 1, "decoding": FAKE_DECODING, "detected_language": "en",
+        "declared_language": "en", "language_source": "declared",
     }
+    assert guards["segments_from_engine"] == 1 and guards["segments_flagged"] == 0
+    (segment,) = transcript.segments
+    assert (segment.text, segment.char_start, segment.char_end) == (transcript.text, 0, len(transcript.text))
     # The information was extracted from it, as a suggestion for the officer
     entity = db.query(Entity).filter(Entity.case_id == UUID(case_id)).one()
     assert entity.source_transcript_id == transcript.id
@@ -518,18 +524,17 @@ def test_upload_attaches_the_original_transcript_to_the_registered_case(client, 
     assert listed[case_id]["processing_status"] == "ready"
 
 
-def test_detected_hindi_replaces_the_provisional_language(client, db, asr):
+def test_declared_hindi_replaces_the_provisional_language(client, db, asr):
     case_id = register(client).json()["id"]  # English by default
-    asr["language"] = "hi"
 
-    assert upload_to(client, case_id).status_code == 202
+    assert upload_to(client, case_id, declared_language="hi").status_code == 202
 
     assert stored_case(db, case_id).language == LanguageEnum.HINDI
     client.delete(f"/api/review/case/{case_id}")
 
 
 def test_upload_without_speech_configuration_leaves_the_case_intact(client, db, registered):
-    """DEEPGRAM_API_KEY is empty in the test environment."""
+    """The local ASR model is not installed in the test environment (empty model cache)."""
     before = case_state(db, registered["id"])
     files_before = upload_files()
 
@@ -548,12 +553,12 @@ def test_failed_transcription_keeps_the_case_and_its_recording_for_a_retry(
     error), the registration is untouched, nothing is stored for the
     transcript, and the recording is kept so that the case can be retried.
     """
-    from services.whisper_service import whisper_service
+    from asr_fakes import install_fake_asr
 
     async def failing_transcribe(path, language=None):
         raise Exception("synthetic transcription failure for Asha Verma")
 
-    monkeypatch.setattr(whisper_service, "transcribe", failing_transcribe)
+    install_fake_asr(monkeypatch, failing_transcribe)
     os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
     unrelated = Path(settings.UPLOAD_DIR) / f"{uuid4()}.wav"
     unrelated.write_bytes(b"another case's audio")
@@ -574,7 +579,7 @@ def test_failed_transcription_keeps_the_case_and_its_recording_for_a_retry(
 
     # A retry transcribes the kept recording; a second recording is still refused
     assert upload_to(client, case_id).status_code == 409
-    monkeypatch.setattr(whisper_service, "transcribe", _fake(asr))
+    install_fake_asr(monkeypatch, _fake(asr))
     assert client.post(f"/api/cases/{case_id}/retry").status_code == 202
     assert processing(db, case_id) == ("ready", None, 2)
     assert db.query(Transcript).filter(Transcript.case_id == UUID(case_id)).count() == 1

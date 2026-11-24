@@ -6,7 +6,7 @@ Environment variables can override default values.
 
 from pydantic import Field
 from pydantic_settings import BaseSettings
-from typing import List, Optional
+from typing import List, Literal, Optional
 import os
 
 
@@ -65,12 +65,29 @@ class Settings(BaseSettings):
         "audio/x-m4a", "audio/webm", "audio/ogg"
     ]
 
-    # Deepgram API settings
+    # Speech-to-text engine (C8, docs/architecture/adr/001_asr_runtime.md).
+    # "faster_whisper": local Faster-Whisper large-v3-turbo, int8, CPU; the
+    # default, fully offline. "deepgram": the optional external adapter,
+    # used only when ENABLE_EXTERNAL_ASR is also true (and DEEPGRAM_API_KEY
+    # is set); otherwise uploads are refused as not configured.
+    ASR_ENGINE: Literal["faster_whisper", "deepgram"] = "faster_whisper"
+    ENABLE_EXTERNAL_ASR: bool = False
+    # The local model: pinned repository and commit, read from the local
+    # Hugging Face cache only (never downloaded at run time). Empty
+    # ASR_MODEL_CACHE_DIR = the default Hugging Face cache
+    # (~/.cache/huggingface/hub, or HF_HUB_CACHE / HF_HOME).
+    ASR_MODEL_REPO: str = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
+    ASR_MODEL_REVISION: str = "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+    ASR_MODEL_CACHE_DIR: str = ""
+    # CTranslate2 CPU threads: 4 = the M5's performance cores (ADR-001)
+    ASR_CPU_THREADS: int = Field(4, ge=1, le=64)
+
+    # Deepgram API settings (the optional external adapter, off by default)
     # Optional at startup: the app must boot without it. Transcription
     # raises a clear error when invoked without a configured key.
     DEEPGRAM_API_KEY: str = ""
     DEEPGRAM_API_URL: str = "https://api.deepgram.com/v1/listen"
-    # Explicit limits on the Deepgram request (services/whisper_service.py).
+    # Explicit limits on the Deepgram request (services/asr/deepgram.py).
     # The total covers connecting, sending the audio, transcription and the
     # answer. Its default stays below the 300 s that the browser and nginx
     # wait for an upload, so the server reports a timeout (asr_timeout)

@@ -7,6 +7,8 @@ Tables:
   facts of its recording (declared language, consent, hash, duration;
   0011_upload_intake)
 - Transcript: One immutable version of a case's transcript
+- TranscriptSegment: One timed segment of an ASR_ORIGINAL version, with its
+  words and character offsets into that version's text (0012_transcript_segments)
 - Entity: Extracted named entities (persons, locations, dates), with the
   transcript version they were extracted from
 - FIRDraft: Generated FIR content with review status, with the transcript
@@ -438,6 +440,24 @@ class Transcript(Base):
     # its parent, which ON DELETE RESTRICT requires.
     parent = relationship("Transcript", remote_side=[id])
 
+    # The timed segments of an ASR_ORIGINAL version (0012_transcript_segments),
+    # inserted with it and never changed or deleted on their own. Deleting the
+    # version deletes them in the database (ON DELETE CASCADE) only.
+    # - No "delete"/"delete-orphan" cascade: the ORM never issues a DELETE
+    #   for a segment (transcript_segments_reject_delete would refuse it).
+    # - passive_deletes="all": deleting a version never loads, deletes or
+    #   un-links its segments in the ORM, even when they are loaded; the
+    #   database cascade does it.
+    # Removing a segment from this list would un-link it (an UPDATE): the
+    # segment's before_update guard and the update trigger refuse that.
+    segments = relationship(
+        "TranscriptSegment",
+        back_populates="transcript",
+        order_by="TranscriptSegment.segment_index",
+        cascade="save-update, merge",
+        passive_deletes="all",
+    )
+
     def __repr__(self):
         return (
             f"<Transcript(id={self.id}, case_id={self.case_id}, "
@@ -507,6 +527,199 @@ for _trigger in TRANSCRIPT_TRIGGERS:
         DDL(_trigger).execute_if(dialect="sqlite"),
     )
 
+
+
+class ImmutableTranscriptSegmentError(RuntimeError):
+    """Raised when code tries to change a stored transcript segment."""
+
+
+class TranscriptSegment(Base):
+    """
+    One timed segment of an ASR_ORIGINAL transcript version (C8).
+
+    ``text`` is exactly ``transcript.text[char_start:char_end]`` (Python
+    string indexes, i.e. Unicode code points). ``words_json`` lists the
+    segment's words in order: {text, start, end, char_start, char_end,
+    probability}, with char offsets into the same transcript text and times
+    in seconds of the recording. ``flags`` are the ASR guard flags
+    (services/asr/assembly.py); NULL when there are none.
+
+    Segments are written once, with their version, and never changed or
+    deleted while it exists: an ORM guard and database triggers reject any
+    change, any DELETE while the version exists (deleting the version, e.g.
+    with its case, removes them by ON DELETE CASCADE), an insert beyond the
+    version's recorded segment count (asr_metadata.segment_count), an insert
+    for a version that is not ASR_ORIGINAL, and a segment whose text is not
+    the version's text at its offsets.
+    """
+    __tablename__ = "transcript_segments"
+    __table_args__ = (
+        UniqueConstraint("transcript_id", "segment_index",
+                         name="uq_transcript_segments_transcript_id_segment_index"),
+        CheckConstraint("segment_index >= 0",
+                        name="ck_transcript_segments_index_non_negative"),
+        CheckConstraint("start_seconds >= 0 AND end_seconds >= start_seconds",
+                        name="ck_transcript_segments_times_ordered"),
+        CheckConstraint("char_start >= 0 AND char_end > char_start",
+                        name="ck_transcript_segments_offsets_ordered"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    transcript_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("transcripts.id", name="fk_transcript_segments_transcript_id",
+                   ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+        comment="The ASR_ORIGINAL transcript version this segment belongs to"
+    )
+    segment_index = Column(Integer, nullable=False, comment="0, 1, 2 ... in time order")
+    start_seconds = Column(Float, nullable=False, comment="Segment start in the recording")
+    end_seconds = Column(Float, nullable=False, comment="Segment end in the recording")
+    char_start = Column(Integer, nullable=False,
+                        comment="Start offset of the segment in the transcript text")
+    char_end = Column(Integer, nullable=False,
+                      comment="End offset (exclusive) of the segment in the transcript text")
+    text = Column(Text, nullable=False, comment="transcript text[char_start:char_end]")
+    words_json = Column(JSON, nullable=False,
+                        comment="Words with times and character offsets, in order")
+    avg_logprob = Column(Float, nullable=True, comment="Engine's average log probability")
+    no_speech_prob = Column(Float, nullable=True, comment="Engine's no-speech probability")
+    compression_ratio = Column(Float, nullable=True, comment="Engine's compression ratio")
+    flags = Column(JSON(none_as_null=True), nullable=True,
+                   comment="ASR guard flags; NULL when there are none")
+
+    transcript = relationship("Transcript", back_populates="segments")
+
+    def __repr__(self):
+        return (f"<TranscriptSegment(transcript_id={self.transcript_id}, "
+                f"index={self.segment_index})>")
+
+
+@event.listens_for(TranscriptSegment, "before_update")
+def _reject_segment_update(_mapper, _connection, target):
+    """Application-level immutability: a stored segment is never changed."""
+    if object_session(target).is_modified(target, include_collections=False):
+        raise ImmutableTranscriptSegmentError(
+            "Transcript segments are immutable; they belong to an immutable version."
+        )
+
+
+# Database-level safeguards (SQLite). Migration 0012_transcript_segments
+# creates the same triggers; a test keeps the definitions identical.
+SEGMENT_TRIGGER_NO_UPDATE = """\
+CREATE TRIGGER transcript_segments_reject_update
+BEFORE UPDATE ON transcript_segments
+BEGIN
+    SELECT RAISE(ABORT, 'transcript segments are immutable');
+END"""
+
+SEGMENT_TRIGGER_NO_REPLACE = """\
+CREATE TRIGGER transcript_segments_reject_replace
+BEFORE INSERT ON transcript_segments
+WHEN EXISTS (
+    SELECT 1 FROM transcript_segments AS existing
+    WHERE existing.id = NEW.id
+       OR (existing.transcript_id = NEW.transcript_id
+           AND existing.segment_index = NEW.segment_index)
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'transcript segments are immutable: an existing segment cannot be replaced');
+END"""
+
+SEGMENT_TRIGGER_MATCHES_VERSION = """\
+CREATE TRIGGER transcript_segments_match_version
+BEFORE INSERT ON transcript_segments
+WHEN NOT EXISTS (
+    SELECT 1 FROM transcripts AS version
+    WHERE version.id = NEW.transcript_id
+      AND version.origin = 'ASR_ORIGINAL'
+      AND NEW.segment_index < COALESCE(json_extract(version.asr_metadata, '$.segment_count'), 0)
+      AND substr(version.text, NEW.char_start + 1, NEW.char_end - NEW.char_start) = NEW.text
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'a transcript segment must belong to an ASR_ORIGINAL version, within its segment count, and match its text');
+END"""
+
+# A segment may only disappear with its version: SQLite runs the ON DELETE
+# CASCADE of transcript_segments after the version row is gone, so the
+# cascade passes this trigger while a direct DELETE (or delete followed by a
+# re-insert with other times or words) is refused.
+SEGMENT_TRIGGER_NO_DELETE = """\
+CREATE TRIGGER transcript_segments_reject_delete
+BEFORE DELETE ON transcript_segments
+WHEN EXISTS (
+    SELECT 1 FROM transcripts AS version
+    WHERE version.id = OLD.transcript_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'transcript segments are immutable: a segment of a stored version cannot be deleted');
+END"""
+
+SEGMENT_TRIGGERS = (
+    SEGMENT_TRIGGER_NO_UPDATE,
+    SEGMENT_TRIGGER_NO_REPLACE,
+    SEGMENT_TRIGGER_MATCHES_VERSION,
+    SEGMENT_TRIGGER_NO_DELETE,
+)
+
+for _trigger in SEGMENT_TRIGGERS:
+    event.listen(
+        TranscriptSegment.__table__,
+        "after_create",
+        DDL(_trigger).execute_if(dialect="sqlite"),
+    )
+
+
+class TranscriptDeletionPermit(Base):
+    """
+    Permission to delete the transcript versions of one case, granted only
+    by the deletion of that case (services/case_files.delete_case_and_files),
+    in the same transaction as the case's DELETE (0012_transcript_segments).
+
+    A transcript version cannot be deleted while its case exists
+    (transcripts_reject_delete), unless its case holds a permit. Deleting a
+    case needs one: the ORM deletes the versions newest first (the parent
+    reference is ON DELETE RESTRICT, so the database cascade alone cannot
+    remove a chain of corrections) before the case row. The permit is
+    removed with its case (ON DELETE CASCADE); a failed deletion rolls it
+    back. Nothing else writes it.
+    """
+    __tablename__ = "transcript_deletion_permits"
+
+    case_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("cases.id", name="fk_transcript_deletion_permits_case_id",
+                   ondelete="CASCADE"),
+        primary_key=True,
+        comment="The case being deleted in this transaction"
+    )
+
+
+# A version may be deleted only once its case is gone (the ON DELETE CASCADE
+# from cases runs after the case row is deleted), or while its case is being
+# deleted (a permit). Migration 0012_transcript_segments creates the same
+# trigger; a test keeps the definitions identical.
+TRANSCRIPT_TRIGGER_NO_DELETE = """\
+CREATE TRIGGER transcripts_reject_delete
+BEFORE DELETE ON transcripts
+WHEN EXISTS (
+    SELECT 1 FROM cases AS owner
+    WHERE owner.id = OLD.case_id
+ )
+ AND NOT EXISTS (
+    SELECT 1 FROM transcript_deletion_permits AS permit
+    WHERE permit.case_id = OLD.case_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'transcript versions are immutable: a version cannot be deleted while its case exists');
+END"""
+
+event.listen(
+    Transcript.__table__,
+    "after_create",
+    DDL(TRANSCRIPT_TRIGGER_NO_DELETE).execute_if(dialect="sqlite"),
+)
 
 class Entity(Base):
     """

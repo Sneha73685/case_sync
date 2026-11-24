@@ -37,16 +37,14 @@ def asr_result(language="en"):
 @pytest.fixture()
 def speech(monkeypatch):
     """A configured, fake speech service. Returns the list of transcribed paths."""
-    from services.whisper_service import whisper_service
+    from asr_fakes import install_fake_asr
 
     calls = []
 
     async def fake_transcribe(path, language=None):
         calls.append(Path(path).name)
         return asr_result()
-
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
-    monkeypatch.setattr(whisper_service, "transcribe", fake_transcribe)
+    install_fake_asr(monkeypatch, fake_transcribe)
     return calls
 
 
@@ -161,7 +159,8 @@ def test_upload_validation_stays_synchronous(client, db, speech, scheduled, monk
     monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE", 4)
     big = client.post("/api/upload/audio", data=INTAKE_FORM, files={"file": ("statement.wav", AUDIO, "audio/wav")})
     assert big.status_code == 413
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "")
+    from asr_fakes import install_fake_asr
+    install_fake_asr(monkeypatch, ready=False)  # the model is not installed
     monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE", 50 * 1024 * 1024)
     unconfigured = client.post(f"/api/upload/audio/{case_id}",
                                data=INTAKE_FORM, files={"file": ("statement.wav", AUDIO, "audio/wav")})
@@ -245,23 +244,25 @@ def test_case_detail_and_list_carry_the_same_processing_fields(client, db):
 
 # ============================================================ retry
 
-def test_retry_after_a_transcription_failure_transcribes_again(client, db, speech):
-    from services.whisper_service import whisper_service
+def test_retry_after_a_transcription_failure_transcribes_again(client, db, speech, monkeypatch):
+    from asr_fakes import install_fake_asr
+    from services.asr.errors import AsrEngineError
 
     case_id = register(client)
-    original = whisper_service.transcribe
 
     async def failing(path, language=None):
-        from services.whisper_service import AsrTimeoutError
-        raise AsrTimeoutError()
+        raise AsrEngineError()
 
-    whisper_service.transcribe = failing
-    try:
-        assert client.post(f"/api/upload/audio/{case_id}",
-                           data=INTAKE_FORM, files={"file": ("statement.wav", AUDIO, "audio/wav")}).status_code == 202
-    finally:
-        whisper_service.transcribe = original
-    assert status(client, case_id)["processing_error_code"] == "asr_timeout"
+    install_fake_asr(monkeypatch, failing)
+    assert client.post(f"/api/upload/audio/{case_id}",
+                       data=INTAKE_FORM, files={"file": ("statement.wav", AUDIO, "audio/wav")}).status_code == 202
+    assert status(client, case_id)["processing_error_code"] == "asr_engine"
+
+    async def working(path, language=None):
+        speech.append(Path(path).name)
+        return asr_result()
+
+    install_fake_asr(monkeypatch, working)
 
     response = client.post(f"/api/cases/{case_id}/retry")
 

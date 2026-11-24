@@ -1,0 +1,22 @@
+# Local speech-to-text engine (C8; decision and versions in
+# docs/architecture/adr/001_asr_runtime.md).
+#
+#   pip install -r requirements.txt -r requirements-asr.txt
+#
+# Kept apart from requirements.txt for now (that file has pending D4 changes);
+# to be folded into it once those are committed. Without these packages the
+# app still starts: uploads are refused with 503 until the local engine and
+# its model are installed. The tests never need them: they use a fake
+# adapter, and the real-model test (tests/test_asr_real_model.py) is opt-in.
+#
+# The model itself (about 1.6 GB) is not a Python package. Install it once,
+# while online, into the Hugging Face cache (docs/architecture/local_asr_adapter.md,
+# "Installing the local engine and model"); the app then only ever reads it from
+# the cache (local_files_only).
+faster-whisper==1.2.1
+ctranslate2==4.9.1
+# faster-whisper's own audio decoder (decode_audio) is never called: in 1.2.1
+# it passes metadata_errors= to av.open(), which PyAV >= 15 rejects. The
+# adapter reads the pipeline's 16 kHz WAV itself (services/asr/local_whisper.py).
+# huggingface-hub (model cache lookup) and numpy (samples) are installed with
+# faster-whisper and transformers.

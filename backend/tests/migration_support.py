@@ -22,7 +22,8 @@ APPROVAL_TIME = "0008_approval_time"
 OFFICER_AUTH = "0009_officer_auth"
 PROCESSING_STATUS = "0010_processing_status"
 UPLOAD_INTAKE = "0011_upload_intake"
-HEAD = UPLOAD_INTAKE  # the newest revision; update when one is added
+TRANSCRIPT_SEGMENTS = "0012_transcript_segments"
+HEAD = TRANSCRIPT_SEGMENTS  # the newest revision; update when one is added
 APP_TABLES = {"cases", "transcripts", "entities", "fir_drafts"}  # the baseline tables
 PEOPLE_TABLES = {"case_people", "case_person_roles"}  # added by 0005_case_people
 PEOPLE_TRIGGERS = {"case_people_reject_provenance_update"}  # added by 0005_case_people
@@ -35,6 +36,17 @@ OFFICER_TRIGGERS = {  # added by 0009_officer_auth
 INTAKE_TRIGGERS = {  # added by 0011_upload_intake
     "cases_consent_officer_reference_insert",
     "cases_consent_officer_reference_update",
+}
+SEGMENT_TABLES = {  # added by 0012_transcript_segments
+    "transcript_segments",
+    "transcript_deletion_permits",
+}
+SEGMENT_TRIGGERS = {  # added by 0012_transcript_segments
+    "transcript_segments_reject_update",
+    "transcript_segments_reject_replace",
+    "transcript_segments_match_version",
+    "transcript_segments_reject_delete",
+    "transcripts_reject_delete",  # on transcripts: no version deleted while its case exists
 }
 
 # The schema every installation had before migrations were introduced:
@@ -174,6 +186,18 @@ def without_version_table(snapshot: dict) -> dict:
         "tables": {k: v for k, v in snapshot["tables"].items() if k != "alembic_version"},
         "objects": {k: v for k, v in snapshot["objects"].items() if "alembic_version" not in k[1]},
     }
+
+
+def grant_deletion_permit(conn, case_id) -> None:
+    """
+    What deleting a case does first (services/case_files.delete_case_and_files):
+    the permit that lets this case's transcript versions be deleted in the
+    current transaction (0012_transcript_segments, transcripts_reject_delete).
+    ``case_id`` as stored: a 32-character hex string, or a UUID.
+    """
+    stored = case_id if isinstance(case_id, str) else case_id.hex
+    conn.execute(text("INSERT INTO transcript_deletion_permits (case_id) VALUES (:id)"),
+                 {"id": stored})
 
 
 def revision(path: Path):

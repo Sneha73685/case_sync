@@ -38,9 +38,11 @@ from typing import Any, Dict, List
 from uuid import UUID
 
 from fastapi import HTTPException
+from sqlalchemy import insert
 from sqlalchemy.orm import Session
 
 from core.config import settings
+from models.models import TranscriptDeletionPermit
 
 logger = logging.getLogger(__name__)
 
@@ -191,6 +193,11 @@ def delete_case_and_files(db: Session, case: Any) -> Dict[str, int]:
     Delete a case (rows cascade to transcript, entities and FIR draft) and the
     files that belong to it.
 
+    The case's transcript versions may be deleted only while their case is
+    being deleted: a deletion permit (TranscriptDeletionPermit) is granted
+    in the same transaction, just before the case's DELETE, and is removed
+    with the case (ON DELETE CASCADE) or rolled back with a failed deletion.
+
     Order of operations keeps the outcome predictable:
       1. Stage the case's files by renaming them. If that fails, nothing has
          changed and the request fails.
@@ -222,6 +229,7 @@ def delete_case_and_files(db: Session, case: Any) -> Dict[str, int]:
         )
 
     try:
+        db.execute(insert(TranscriptDeletionPermit.__table__).values(case_id=case_id))
         db.delete(case)
         db.commit()
     except Exception as e:

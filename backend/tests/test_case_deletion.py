@@ -164,13 +164,11 @@ def test_file_failure_leaves_database_and_files_unchanged(db, make_case, monkeyp
 
 
 def test_uploaded_audio_is_stored_under_its_case_id_and_deleted_with_it(client, db, monkeypatch):
-    from services.whisper_service import whisper_service
+    from asr_fakes import install_fake_asr
 
     async def fake_transcribe(path, language=None):
         return {"text": "Synthetic transcript.", "language": "en", "duration": 1.0}
-
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
-    monkeypatch.setattr(whisper_service, "transcribe", fake_transcribe)
+    install_fake_asr(monkeypatch, fake_transcribe)
 
     response = client.post(
         "/api/upload/audio",
@@ -200,13 +198,11 @@ def test_a_failed_case_keeps_its_audio_until_it_is_deleted(client, db, monkeypat
     """
     from uuid import UUID
 
-    from services.whisper_service import whisper_service
+    from asr_fakes import install_fake_asr
 
     async def failing_transcribe(path, language=None):
         raise Exception("synthetic transcription failure")
-
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
-    monkeypatch.setattr(whisper_service, "transcribe", failing_transcribe)
+    install_fake_asr(monkeypatch, failing_transcribe)
     files_before = set(os.listdir(settings.UPLOAD_DIR))
     cases_before = db.query(Case).count()
 

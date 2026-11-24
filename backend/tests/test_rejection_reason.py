@@ -64,7 +64,7 @@ def _acting_officers(officer_client):
 @pytest.fixture()
 def speech(monkeypatch):
     """A fake speech service; no network."""
-    from services.whisper_service import whisper_service
+    from asr_fakes import install_fake_asr
 
     result = {
         "text": STATEMENT, "language": "en", "confidence": 0.9, "duration": 4.0,
@@ -75,9 +75,7 @@ def speech(monkeypatch):
     async def fake_transcribe(path, language=None):
         assert Path(path).exists()
         return dict(result)
-
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
-    monkeypatch.setattr(whisper_service, "transcribe", fake_transcribe)
+    install_fake_asr(monkeypatch, fake_transcribe)
     return result
 
 

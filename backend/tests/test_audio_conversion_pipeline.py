@@ -37,7 +37,8 @@ from services.pipeline import (
     AUDIO_CONVERSION_FAILED, AUDIO_CONVERSION_TIMEOUT, AUDIO_MISSING, AUDIO_TOOLS_UNAVAILABLE,
     PROCESSING_ERROR_MESSAGES, mark_queued, process_case, stored_audio_path,
 )
-from services.whisper_service import AsrTimeoutError, whisper_service
+from asr_fakes import install_fake_asr
+from services.asr.errors import AsrTimeoutError
 
 ORIGINAL = b"synthetic original recording bytes"
 STATEMENT = "My name is Asha Verma. It happened near Lakeview Market."
@@ -100,7 +101,7 @@ def fakes(monkeypatch):
         return {"person_names": [], "locations": [], "dates": [], "incident": text,
                 "raw_entities": []}
 
-    monkeypatch.setattr(whisper_service, "transcribe", transcribe)
+    install_fake_asr(monkeypatch, transcribe)
     monkeypatch.setattr(ner_service, "extract_entities", extract)
     return seen
 
@@ -425,5 +426,4 @@ def test_attaching_a_new_recording_discards_a_copy_left_from_a_lost_one(client, 
 
 @pytest.fixture()
 def speech_ready(monkeypatch, fakes):
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
     return fakes

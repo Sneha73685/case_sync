@@ -54,17 +54,17 @@ class FakeSession:
 
 
 def test_mip_opt_out_enabled_in_request_parameters():
-    from services.whisper_service import whisper_service
+    from services.asr.deepgram import deepgram_service
 
     for language in (None, "en", "hi"):
-        assert whisper_service._build_params(language)["mip_opt_out"] == "true"
+        assert deepgram_service._build_params(language)["mip_opt_out"] == "true"
 
 
 def test_transcribe_sends_opt_out_and_logs_no_sensitive_data(monkeypatch, caplog, tmp_path):
     from core.config import settings
     import sys
-    import services.whisper_service  # noqa: F401
-    module = sys.modules["services.whisper_service"]
+    import services.asr.deepgram  # noqa: F401
+    module = sys.modules["services.asr.deepgram"]
 
     monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", FAKE_KEY)
     monkeypatch.setattr(module.aiohttp, "ClientSession", FakeSession)
@@ -74,7 +74,7 @@ def test_transcribe_sends_opt_out_and_logs_no_sensitive_data(monkeypatch, caplog
     audio.write_bytes(b"RIFF synthetic bytes, not a recording")
 
     with caplog.at_level(logging.DEBUG):
-        result = asyncio.run(module.whisper_service.transcribe(str(audio)))
+        result = asyncio.run(module.deepgram_service.transcribe(str(audio)))
 
     assert result["text"] == SECRET_TRANSCRIPT
     assert len(FakeSession.calls) == 1

@@ -21,10 +21,14 @@ Background processing of a case's recording (C6).
   again); a missing, invalid or older one is made again from the original.
   Nothing of the upload checks (consent, size, duration, SHA-256) is
   repeated here.
-- Transcription calls the existing services.whisper_service. Its result
-  becomes transcript version 1 (ASR_ORIGINAL, no author: machine output),
-  stored in the same transaction as the move to ``extracting``. An existing
-  version 1 is never replaced.
+- Transcription calls the configured ASR adapter (services/asr,
+  get_asr_adapter(): local Faster-Whisper by default, C8) with the language
+  forced from the case's declaration (hi -> hi, en -> en, mixed -> hi; a
+  case recorded before declarations existed uses its stored language). Its
+  result becomes transcript version 1 (ASR_ORIGINAL, no author: machine
+  output) with its timed segments and words, stored in the same
+  transaction as the move to ``extracting``. An existing version 1 is never
+  replaced.
 - Extraction calls the existing services.ner_service in a worker thread
   (the model blocks), and stores the result through
   services.entity_store.store_extraction, linked to the transcript version
@@ -69,10 +73,11 @@ from services.case_status import is_approved
 from services.entity_store import ConcurrentExtractionError, TranscriptChangedError, store_extraction
 from services.ner_service import ner_service
 from services.transcript_versions import (
-    detected_case_language, get_current_transcript, get_first_transcript_version,
+    case_language_for, get_current_transcript, get_first_transcript_version,
     new_original_transcript,
 )
-from services.whisper_service import ASR_ERROR_CODES, AsrError, whisper_service
+from services import asr
+from services.asr import ASR_ERROR_CODES, AsrError, asr_language_for
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +112,10 @@ PROCESSING_ERROR_MESSAGES = {
     "asr_network": "The speech-to-text service could not be reached. Check the server's "
                    "connection, then retry.",
     "asr_empty": "No speech was recognised in the recording.",
+    "asr_model_unavailable": "The speech-to-text model is not installed on the server. Ask the "
+                             "administrator to install it, then retry.",
+    "asr_engine": "The speech-to-text engine failed while transcribing. Retry; if it fails "
+                  "again, the recording may not be readable.",
     AUDIO_MISSING: "The stored recording of this case could not be found, so it cannot be "
                    "transcribed.",
     AUDIO_CONVERSION_FAILED: "The recording could not be prepared for transcription; it may be "
@@ -258,6 +267,8 @@ async def _process(case_id: UUID, audio_filename: Optional[str]) -> Optional[str
             return None
         needs_transcript = get_first_transcript_version(db, case_id) is None
         stage = ProcessingStatus.TRANSCRIBING if needs_transcript else ProcessingStatus.EXTRACTING
+        declared = case.declared_language
+        stored_language = case.language.value if case.language is not None else None
         case.processing_status = stage.value
         case.processing_error_code = None
         case.processing_updated_at = utc_now()
@@ -267,7 +278,7 @@ async def _process(case_id: UUID, audio_filename: Optional[str]) -> Optional[str
     # 2. Transcription, only without a version 1. Each stage returns the
     # code of its failure, or None.
     if needs_transcript:
-        failure = await _transcribe(case_id, audio_filename)
+        failure = await _transcribe(case_id, audio_filename, declared, stored_language)
         if failure is not None:
             return _record_failure(case_id, failure)
 
@@ -278,7 +289,20 @@ async def _process(case_id: UUID, audio_filename: Optional[str]) -> Optional[str
     return ProcessingStatus.READY.value
 
 
-async def _transcribe(case_id: UUID, audio_filename: Optional[str]) -> Optional[str]:
+def transcription_language(declared: Optional[str], stored_language: Optional[str]) -> Tuple[str, str]:
+    """
+    The language the engine is forced to, and where it came from: the
+    officer's declaration (hi -> hi, en -> en, mixed -> hi), or, for a case
+    recorded before declarations existed (NULL), the case's stored language
+    (hi/en). Never auto-detected.
+    """
+    if declared is not None:
+        return asr_language_for(declared), "declared"
+    return ("hi" if stored_language == "hi" else "en"), "case_language"
+
+
+async def _transcribe(case_id: UUID, audio_filename: Optional[str], declared: Optional[str],
+                      stored_language: Optional[str]) -> Optional[str]:
     """Store version 1 and move to "extracting"; or return the failure code, storing nothing."""
     path = stored_audio_path(case_id)
     if path is None:
@@ -288,8 +312,9 @@ async def _transcribe(case_id: UUID, audio_filename: Optional[str]) -> Optional[
     if failure is not None:
         return failure
 
+    language, language_source = transcription_language(declared, stored_language)
     try:
-        result = await whisper_service.transcribe(converted)
+        result = await asr.get_asr_adapter().transcribe(converted, language=language)
     except AsrError as error:
         # The codes are class attributes: only the type is used
         return type(error).code
@@ -303,8 +328,10 @@ async def _transcribe(case_id: UUID, audio_filename: Optional[str]) -> Optional[
         if case is None:
             raise _CaseGone()
         if get_first_transcript_version(db, case_id) is None:
-            db.add(new_original_transcript(case_id, result, audio_filename or os.path.basename(path)))
-            case.language = detected_case_language(result)
+            db.add(new_original_transcript(
+                case_id, result, audio_filename or os.path.basename(path),
+                declared_language=declared, language_source=language_source))
+            case.language = case_language_for(result)
         else:
             # Stored meanwhile by someone else: never replaced. This result
             # is discarded and extraction reads the stored transcript.

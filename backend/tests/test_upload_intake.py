@@ -38,7 +38,7 @@ INTAKE_COLUMNS = ("declared_language", "recording_consent_at", "recording_consen
 @pytest.fixture()
 def speech(monkeypatch):
     """A configured, fake speech service; returns the transcribed file names."""
-    from services.whisper_service import whisper_service
+    from asr_fakes import install_fake_asr
 
     calls = []
 
@@ -47,9 +47,7 @@ def speech(monkeypatch):
         return {"text": "Synthetic intake statement.", "language": "en", "confidence": 0.9,
                 "duration": 3.0, "word_count": 3, "service": "deepgram", "model": "nova-2",
                 "reported_language": "en", "requested_language": None}
-
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
-    monkeypatch.setattr(whisper_service, "transcribe", fake_transcribe)
+    install_fake_asr(monkeypatch, fake_transcribe)
     return calls
 
 

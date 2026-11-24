@@ -3,6 +3,7 @@
 from .models import (
     Case,
     Transcript,
+    TranscriptSegment,
     Entity,
     FIRDraft,
     LanguageEnum,
@@ -12,6 +13,7 @@ from .models import (
 __all__ = [
     "Case",
     "Transcript",
+    "TranscriptSegment",
     "Entity",
     "FIRDraft",
     "LanguageEnum",

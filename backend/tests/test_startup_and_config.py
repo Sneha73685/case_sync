@@ -76,11 +76,11 @@ def test_health_endpoint_without_credentials(client):
 def test_transcription_without_key_fails_with_clear_error():
     import asyncio
     import pytest
-    from services.whisper_service import DeepgramNotConfiguredError, whisper_service
+    from services.asr.deepgram import DeepgramNotConfiguredError, deepgram_service
 
-    assert whisper_service.is_configured() is False
+    assert deepgram_service.is_configured() is False
     with pytest.raises(DeepgramNotConfiguredError, match="DEEPGRAM_API_KEY"):
-        asyncio.run(whisper_service.transcribe("synthetic.wav"))
+        asyncio.run(deepgram_service.transcribe("synthetic.wav"))
 
 
 def test_upload_without_key_returns_503_and_stores_nothing(client, caplog):
@@ -98,9 +98,10 @@ def test_upload_without_key_returns_503_and_stores_nothing(client, caplog):
     assert response.json()["detail"] == (
         "Speech-to-text is not configured on the server, so audio cannot be transcribed."
     )
-    assert "DEEPGRAM_API_KEY" not in response.text
-    # ... which stay in the server log for the operator
-    assert "DEEPGRAM_API_KEY is not configured" in caplog.text
+    assert "DEEPGRAM_API_KEY" not in response.text and "model" not in response.text
+    # ... which stay in the server log for the operator (the default engine
+    # is local; the test environment's model cache is empty)
+    assert "the local speech-to-text model is not installed" in caplog.text
     assert set(os.listdir(settings.UPLOAD_DIR)) == before
 
 

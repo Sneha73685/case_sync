@@ -24,7 +24,7 @@ from database import (
 
 # Import routers
 from routes import auth, cases, upload, ner, fir, review, pdf, people
-from services.whisper_service import whisper_service
+from services import asr
 
 logging.basicConfig(
     level=logging.DEBUG if settings.DEBUG else logging.INFO,
@@ -303,8 +303,8 @@ async def health_check():
         "status": "healthy",
         "app_name": settings.APP_NAME,
         "version": settings.APP_VERSION,
-        "speech_service": "deepgram_api",
-        "speech_service_configured": whisper_service.is_configured()
+        "speech_service": asr.get_asr_adapter().engine,
+        "speech_service_configured": asr.get_asr_adapter().is_ready()
     }
 
 

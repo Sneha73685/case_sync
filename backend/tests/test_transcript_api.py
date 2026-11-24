@@ -80,7 +80,7 @@ def legacy_case(db):
 @pytest.fixture()
 def upload(client, monkeypatch):
     """Upload synthetic audio through the real route with a fake speech service."""
-    from services.whisper_service import whisper_service
+    from asr_fakes import install_fake_asr
 
     created = []
 
@@ -94,9 +94,7 @@ def upload(client, monkeypatch):
                                     "diarize": "false", "utterances": "true", "mip_opt_out": "true",
                                     "detect_language": "true"},
             }
-
-        monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
-        monkeypatch.setattr(whisper_service, "transcribe", fake_transcribe)
+        install_fake_asr(monkeypatch, fake_transcribe)
         response = client.post(
             "/api/upload/audio",
             data=INTAKE_FORM, files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
@@ -147,30 +145,35 @@ def test_original_has_no_author_and_no_identity_assurance(upload, db):
 
 
 def test_upload_stores_the_allowlisted_asr_metadata(upload, db):
+    from asr_fakes import FAKE_DECODING
+
     metadata = _stored(db, upload().json()["case_id"])[0][7]
 
+    guards = metadata.pop("guards")
     assert metadata == {
-        "engine": "deepgram", "model": "nova-2", "requested_language": None,
-        "reported_language": "en-IN", "confidence": 0.93, "duration_seconds": 4.2, "word_count": 11,
-        "request_options": {"smart_format": "true", "punctuate": "true", "diarize": "false",
-                            "utterances": "true", "mip_opt_out": "true", "detect_language": "true"},
-        # recorded by the processing pipeline for every upload (hi/en)
-        "detected_language": "en",
+        "engine": "fake", "model": "fake-asr", "model_revision": "fake-revision-1",
+        "requested_language": "en", "duration_seconds": 4.2, "word_count": 11, "segment_count": 2,
+        "decoding": FAKE_DECODING,
+        # recorded by the processing pipeline for every upload
+        "detected_language": "en", "declared_language": "en", "language_source": "declared",
     }
+    assert set(guards) >= {"repetition_min_run", "segments_from_engine", "segments_flagged"}
+    assert ORIGINAL not in str(metadata) and ORIGINAL not in str(guards)
 
 
-def test_upload_with_a_minimal_service_result_still_works(upload, db):
+def test_a_minimal_service_result_keeps_only_what_it_has():
     """Keys the service does not return are simply absent."""
-    response = upload({"text": ORIGINAL, "language": "en", "duration": 1.0})
+    from services.transcript_versions import build_asr_metadata
 
-    assert response.status_code == 202
-    assert _stored(db, response.json()["case_id"])[0][7] == {"duration_seconds": 1.0,
-                                                             "detected_language": "en"}
+    assert build_asr_metadata({"text": ORIGINAL, "language": "en", "duration": 1.0}) == {
+        "duration_seconds": 1.0}
 
 
-def test_asr_metadata_never_stores_anything_off_the_allowlist(upload, db):
+def test_asr_metadata_never_stores_anything_off_the_allowlist():
+    from services.transcript_versions import build_asr_metadata
+
     secret = "dg-synthetic-secret-value"
-    response = upload({
+    metadata = build_asr_metadata({
         "text": ORIGINAL, "language": "en", "duration": 2.0, "service": "deepgram",
         # everything below must be dropped
         "api_key": secret, "Authorization": f"Token {secret}", "headers": {"Authorization": secret},
@@ -181,11 +184,18 @@ def test_asr_metadata_never_stores_anything_off_the_allowlist(upload, db):
         "model": "m" * 101,                        # too long
         "request_options": {"punctuate": "true", "callback": f"https://example.invalid/{secret}",
                             "keywords": ORIGINAL, "language": "x" * 21, "diarize": 5},
+        "segments": [{"text": ORIGINAL}],          # segments are rows, never metadata
+        "duration": float("nan"),                  # not JSON
+        "decoding": {"beam_size": 5, "initial_prompt": ORIGINAL, "hotwords": secret,
+                     "temperature": [0.0, float("inf")], "vad_filter": True},
+        "engine_versions": {"faster-whisper": "1.2.1", "secret-package": secret},
+        "guards": {"segments_flagged": 1, "note": secret, "timestamps_adjusted": float("inf")},
     })
 
-    metadata = _stored(db, response.json()["case_id"])[0][7]
-    assert metadata == {"engine": "deepgram", "duration_seconds": 2.0, "request_options": {"punctuate": "true"},
-                        "detected_language": "en"}
+    assert metadata == {"engine": "deepgram", "request_options": {"punctuate": "true"},
+                        "decoding": {"beam_size": 5, "vad_filter": True},
+                        "engine_versions": {"faster-whisper": "1.2.1"},
+                        "guards": {"segments_flagged": 1}}
     assert secret not in str(metadata) and "Asha" not in str(metadata)
 
 
@@ -200,7 +210,7 @@ def test_speech_service_reports_execution_metadata_without_credentials(monkeypat
     """The additive keys of the real service result, with a fake HTTP session."""
     import asyncio
     import aiohttp
-    from services.whisper_service import whisper_service
+    from services.asr.deepgram import deepgram_service
 
     payload = {
         "metadata": {"duration": 4.2, "detected_language": "hi"},
@@ -226,7 +236,7 @@ def test_speech_service_reports_execution_metadata_without_credentials(monkeypat
     audio = tmp_path / "synthetic.wav"
     audio.write_bytes(b"synthetic audio bytes")
 
-    result = asyncio.run(whisper_service.transcribe(str(audio), language="hi"))
+    result = asyncio.run(deepgram_service.transcribe(str(audio), language="hi"))
 
     assert result["model"] == "nova-2"
     assert result["requested_language"] == "hi" and result["reported_language"] == "hi"
@@ -707,16 +717,14 @@ def test_history_of_an_uncorrected_case_has_one_entry(client, case):
     assert history["versions"][0]["is_current"] is True
 
 
-def test_history_exposes_only_allowlisted_asr_metadata(upload, client):
-    secret = "dg-synthetic-secret-value"
-    case_id = upload({"text": ORIGINAL, "language": "en", "duration": 2.0, "service": "deepgram",
-                      "api_key": secret, "raw_response": {"anything": secret}}).json()["case_id"]
+def test_history_exposes_only_the_stored_allowlisted_asr_metadata(upload, client, db):
+    case_id = upload().json()["case_id"]
 
     history = client.get(f"{_url(case_id)}/versions")
 
-    assert secret not in history.text and "raw_response" not in history.text
-    assert history.json()["versions"][0]["asr_metadata"] == {"engine": "deepgram", "duration_seconds": 2.0,
-                                                             "detected_language": "en"}
+    stored = _stored(db, case_id)[0][7]
+    assert history.json()["versions"][0]["asr_metadata"] == stored
+    assert "words_json" not in history.text and "raw_response" not in history.text
 
 
 def test_history_is_not_changed_by_reading_it(client, db, case):

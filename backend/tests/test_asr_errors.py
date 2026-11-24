@@ -1,6 +1,8 @@
 """
-Typed speech-to-text errors and the explicit request timeout
-(services/whisper_service.py).
+Typed speech-to-text errors (services/asr/errors.py) and the Deepgram
+adapter's explicit request timeout (services/asr/deepgram.py, formerly
+services/whisper_service.py). Route-level tests select the Deepgram adapter
+explicitly (ASR_ENGINE=deepgram, ENABLE_EXTERNAL_ASR=true): it is off by default.
 
 The HTTP session is always a fake: no request leaves the test process, and
 the API key is synthetic. Every provider body below deliberately contains
@@ -19,12 +21,13 @@ import pytest
 from conftest import INTAKE_FORM
 
 from core.config import Settings, settings
-# The module itself (services/__init__.py re-exports the instance under the same name)
-asr_module = importlib.import_module("services.whisper_service")
-from services.whisper_service import (
+# The Deepgram adapter module (the optional external engine)
+asr_module = importlib.import_module("services.asr.deepgram")
+from asr_fakes import install_fake_asr
+from services.asr.deepgram import (
     ASR_ERROR_CLASSES, ASR_ERROR_CODES, AsrAuthError, AsrEmptyError, AsrError, AsrNetworkError,
     AsrNotConfiguredError, AsrProviderError, AsrRateLimitedError, AsrTimeoutError,
-    DeepgramNotConfiguredError, error_for_status, whisper_service,
+    DeepgramNotConfiguredError, error_for_status, deepgram_service as whisper_service,
 )
 
 KEY = "dg-synthetic-secret-key-0123456789"
@@ -105,8 +108,13 @@ def audio(tmp_path):
 
 @pytest.fixture()
 def fake(monkeypatch):
-    """Configure a synthetic key and install a fake session; returns a function to set it up."""
+    """
+    Select and enable the Deepgram adapter with a synthetic key, and install a
+    fake session; returns a function to set it up.
+    """
     monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", KEY)
+    monkeypatch.setattr(settings, "ASR_ENGINE", "deepgram")
+    monkeypatch.setattr(settings, "ENABLE_EXTERNAL_ASR", True)
 
     def install(**kwargs):
         recorder = Recorder(**kwargs)
@@ -133,10 +141,11 @@ def _assert_safe(error):
 
 # ============================================================ the error types
 
-def test_there_is_one_class_per_code_and_seven_codes():
+def test_there_is_one_class_per_code_and_nine_codes():
     assert ASR_ERROR_CODES == ("asr_not_configured", "asr_auth", "asr_rate_limited", "asr_provider",
-                               "asr_timeout", "asr_network", "asr_empty")
-    assert len(set(ASR_ERROR_CODES)) == len(ASR_ERROR_CLASSES) == 7
+                               "asr_timeout", "asr_network", "asr_empty",
+                               "asr_model_unavailable", "asr_engine")
+    assert len(set(ASR_ERROR_CODES)) == len(ASR_ERROR_CLASSES) == 9
     for cls in ASR_ERROR_CLASSES:
         assert issubclass(cls, AsrError)
         assert cls().code == cls.code
@@ -145,7 +154,7 @@ def test_there_is_one_class_per_code_and_seven_codes():
 
 def test_retryable_flags():
     retryable = {cls.code for cls in ASR_ERROR_CLASSES if cls.retryable}
-    assert retryable == {"asr_rate_limited", "asr_provider", "asr_timeout", "asr_network"}
+    assert retryable == {"asr_rate_limited", "asr_provider", "asr_timeout", "asr_network", "asr_engine"}
 
 
 def test_the_old_not_configured_name_still_works():
@@ -299,6 +308,7 @@ def test_a_well_formed_answer_without_words_is_asr_empty(fake, audio, transcript
 # ============================================================ success is unchanged
 
 def test_a_successful_transcription_keeps_its_format_and_metadata(fake, audio):
+    """The service's result is unchanged, plus the sanitised timed utterances (C8)."""
     recorder = fake()
 
     result = _transcribe(audio)
@@ -315,6 +325,7 @@ def test_a_successful_transcription_keeps_its_format_and_metadata(fake, audio):
         "model": "nova-2",
         "requested_language": None,
         "request_options": recorder.posts[0]["params"],
+        "utterances": [],  # this payload has none
     }
     assert result["request_options"]["mip_opt_out"] == "true"
     assert result["request_options"]["detect_language"] == "true"
@@ -432,8 +443,13 @@ def test_a_real_timeout_through_the_upload_route_is_asr_timeout(client, fake, db
     client.delete(f"/api/review/case/{case.id}")
 
 
-def test_upload_still_refuses_with_503_when_not_configured(client, monkeypatch):
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "")
+@pytest.mark.parametrize("enabled, key", [(True, ""), (False, KEY)],
+                         ids=["enabled_without_key", "key_but_not_enabled"])
+def test_upload_still_refuses_with_503_when_not_configured(client, monkeypatch, enabled, key):
+    """Deepgram selected needs both ENABLE_EXTERNAL_ASR and a key; it never falls back."""
+    monkeypatch.setattr(settings, "ASR_ENGINE", "deepgram")
+    monkeypatch.setattr(settings, "ENABLE_EXTERNAL_ASR", enabled)
+    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", key)
     response = client.post("/api/upload/audio",
                            data=INTAKE_FORM, files={"file": ("statement.wav", b"synthetic audio", "audio/wav")})
     assert response.status_code == 503

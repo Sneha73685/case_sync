@@ -30,7 +30,8 @@ from services.transcript_versions import (
     get_current_transcript, get_first_transcript_version, get_transcript_version,
     list_transcript_versions, transcript_response,
 )
-from services.whisper_service import whisper_service, DeepgramNotConfiguredError
+from services import asr
+from services.asr import AsrModelUnavailableError, AsrNotConfiguredError
 from services.case_files import (
     AUDIO_EXTENSIONS, audio_path_for_case, converted_audio_path, delete_case_and_files,
 )
@@ -107,12 +108,26 @@ def _checked_extension(file: UploadFile) -> str:
 
 
 def _ensure_transcription_configured() -> None:
-    """Fail clearly (before storing anything) if speech-to-text is not configured."""
+    """
+    Fail clearly (before storing anything) if speech-to-text cannot run: the
+    local model is not installed (the default engine), or the external
+    adapter is selected but not enabled or has no key. Readiness never loads
+    the model.
+    """
     try:
-        whisper_service.ensure_configured()
-    except DeepgramNotConfiguredError:
+        asr.get_asr_adapter().ensure_ready()
+    except AsrModelUnavailableError:
+        # The hint (what to install) stays in the server log
+        logger.warning("Audio upload refused: the local speech-to-text model is not installed "
+                       "(see docs/architecture/local_asr_adapter.md)")
+        raise HTTPException(
+            status_code=503,
+            detail="Speech-to-text is not configured on the server, so audio cannot be transcribed."
+        )
+    except AsrNotConfiguredError:
         # The configuration hint (which setting to add) stays in the server log
-        logger.warning("Audio upload refused: DEEPGRAM_API_KEY is not configured")
+        logger.warning("Audio upload refused: the external speech-to-text adapter is not enabled "
+                       "(ENABLE_EXTERNAL_ASR) or DEEPGRAM_API_KEY is not configured")
         raise HTTPException(
             status_code=503,
             detail="Speech-to-text is not configured on the server, so audio cannot be transcribed."
