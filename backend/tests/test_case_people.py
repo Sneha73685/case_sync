@@ -61,7 +61,8 @@ def _confirm(client, case_id, person_id, **body):
 
 def _correct(client, case_id, text_, base_version):
     return client.put(f"/api/upload/transcript/{case_id}",
-                      data={"text": text_, "base_version": base_version})
+                      data={"text": text_, "base_version": base_version,
+                            "reason": "Synthetic correction reason"})
 
 
 def _version_id(db, case_id, number):

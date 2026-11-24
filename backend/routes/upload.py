@@ -8,7 +8,9 @@ import logging
 import os
 from uuid import UUID, uuid4
 from typing import Optional, Tuple
-from fastapi import APIRouter, BackgroundTasks, UploadFile, File, HTTPException, Depends, Form, Query
+from fastapi import (
+    APIRouter, BackgroundTasks, UploadFile, File, HTTPException, Depends, Form, Query, Response,
+)
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
@@ -22,13 +24,17 @@ from services.audio import (
     save_upload_stream,
 )
 from schemas.schemas import (
-    CaseResponse, ProcessingAcceptedResponse, TranscriptResponse, TranscriptVersionListResponse
+    CaseResponse, ProcessingAcceptedResponse, TranscriptResponse, TranscriptRevisionCreate,
+    TranscriptSegmentResponse, TranscriptSegmentsResponse, TranscriptVersionListResponse,
 )
 from services.transcript_versions import (
     AUTHOR_LABEL_MAX_LENGTH, CORRECTION_REASON_MAX_LENGTH,
     create_correction, current_transcript_response,
     get_current_transcript, get_first_transcript_version, get_transcript_version,
     list_transcript_versions, transcript_response,
+)
+from services.transcript_workspace import (
+    segment_edit_problem, splice_segment_edits, version_segments,
 )
 from services import asr
 from services.asr import AsrModelUnavailableError, AsrNotConfiguredError
@@ -57,6 +63,9 @@ CASE_HAS_RECORDING_MESSAGE = (
     "cannot replace it or become a new transcript version."
 )
 
+
+# Every transcript correction (PUT and POST) must state why it was made (C9)
+REASON_REQUIRED_MESSAGE = "A reason for the correction is required. Nothing was stored."
 
 # ── Upload intake (C7) ──────────────────────────────────────────────────────
 
@@ -477,7 +486,7 @@ async def correct_transcript(
         description="Optional free-text label of whoever made the correction. Not an identity."),
     reason: Optional[str] = Form(
         None, max_length=CORRECTION_REASON_MAX_LENGTH,
-        description="Optional reason for the correction"),
+        description="Reason for the correction (required; not blank)"),
     db: Session = Depends(get_db)
 ):
     """
@@ -488,6 +497,10 @@ async def correct_transcript(
     version the request is refused with 409 and nothing is stored.
 
     An approved case is refused with 400 and nothing is stored.
+
+    A ``reason`` is required: a missing, empty or whitespace-only reason is
+    refused with 422 and nothing is stored (checked after the approval and
+    processing locks, so those still answer 400 and 409 first).
 
     The correction is recorded as made by an UNAUTHENTICATED person: this
     system has no authentication, and ``author_label`` is only what was
@@ -513,9 +526,13 @@ async def correct_transcript(
     if not text.strip():
         raise HTTPException(status_code=422, detail="Transcript text must not be blank")
 
-    # An empty label or reason is "not given", not a value
+    # Every correction states why it was made (C9): the same rule as
+    # POST /transcript/{case_id}/revisions. The reason is stored as given.
+    if reason is None or not reason.strip():
+        raise HTTPException(status_code=422, detail=REASON_REQUIRED_MESSAGE)
+
+    # An empty label is "not given", not a value
     author_label = author_label if author_label and author_label.strip() else None
-    reason = reason if reason and reason.strip() else None
 
     try:
         outcome = create_correction(
@@ -546,6 +563,142 @@ async def correct_transcript(
         outcome.version, first, outcome.current_version,
         version_created=(outcome.status == "created"),
     )
+
+
+STALE_CORRECTION_MESSAGE = (
+    "The transcript has changed since the version this correction was based on. "
+    "Nothing was stored. Reload the current version and correct that."
+)
+
+
+def _stale_correction(current_version: int) -> HTTPException:
+    return HTTPException(
+        status_code=409, detail=STALE_CORRECTION_MESSAGE,
+        headers={"X-Current-Transcript-Version": str(current_version)},
+    )
+
+
+@router.get("/transcript/{case_id}/segments", response_model=TranscriptSegmentsResponse)
+async def get_transcript_segments(
+    case_id: str,
+    version: Optional[int] = Query(
+        None, ge=1, description="Version number; omit for the current version"),
+    db: Session = Depends(get_db)
+):
+    """
+    The timed segments of one transcript version, in time order (C9).
+    ``version`` selects the version, as for GET /transcript/{case_id}.
+
+    Version 1 (ASR_ORIGINAL) returns its stored segments. A correction
+    returns the stored segments carried into its own text (``derived`` =
+    true): times are the recording's, offsets point into the correction's
+    text, and nothing is stored. A legacy transcript, or a version 1
+    without stored segments, returns an empty list.
+    """
+    case_uuid = _case_uuid(case_id)
+    current = get_current_transcript(db, case_uuid)
+    if current is None:
+        raise HTTPException(status_code=404, detail="Transcript not found")
+    version_number = current.version_number if version is None else version
+    selected = get_transcript_version(db, case_uuid, version_number)
+    if selected is None:
+        raise HTTPException(status_code=404, detail="Transcript version not found")
+
+    segments = version_segments(db, case_uuid, version_number) or []
+    return TranscriptSegmentsResponse(
+        case_id=case_uuid,
+        version_number=version_number,
+        current_version=current.version_number,
+        origin=selected.origin,
+        derived=selected.origin == "HUMAN_CORRECTION",
+        segments=[
+            TranscriptSegmentResponse(
+                index=s.index, start_seconds=s.start, end_seconds=s.end,
+                char_start=s.char_start, char_end=s.char_end, text=s.text, flags=s.flags,
+            )
+            for s in segments
+        ],
+    )
+
+
+@router.post("/transcript/{case_id}/revisions", response_model=TranscriptResponse,
+             status_code=201)
+async def create_transcript_revision(
+    case_id: str,
+    body: TranscriptRevisionCreate,
+    response: Response,
+    db: Session = Depends(get_db)
+):
+    """
+    Correct a transcript from the transcript workspace (C9): store a NEW
+    version made from ``base_version``, with a required ``reason``.
+
+    Give either ``segment_edits`` (index and new text of each changed
+    segment of the base version; every other character of the base text is
+    kept exactly) or ``text`` (the complete new text, for a version without
+    timed segments). No stored version or segment is changed; version 1
+    stays exactly as stored.
+
+    Answers 201 with the new version; 200 with ``version_created`` = false
+    when the result equals the current text (nothing stored); 409 when
+    ``base_version`` is not the current version (nothing stored); 400 for an
+    approved case; 404 without a transcript; 422 for a missing or blank
+    reason, blank text, or an invalid segment edit.
+
+    As with every correction, an existing FIR draft returns to DRAFT and the
+    extraction results become stale by their provenance. Nothing is
+    extracted or regenerated automatically.
+    """
+    case_uuid = _case_uuid(case_id)
+
+    ensure_not_approved(db, case_uuid)
+    ensure_not_processing(db, case_uuid)
+
+    if (body.segment_edits is None) == (body.text is None):
+        raise HTTPException(
+            status_code=422, detail="Give either segment_edits or text, not both and not neither.")
+
+    current = get_current_transcript(db, case_uuid)
+    if current is None:
+        raise HTTPException(status_code=404, detail="Transcript not found")
+    if body.base_version != current.version_number:
+        raise _stale_correction(current.version_number)
+
+    if body.text is not None:
+        if not body.text.strip():
+            raise HTTPException(status_code=422, detail="Transcript text must not be blank")
+        new_text = body.text
+    else:
+        segments = version_segments(db, case_uuid, current.version_number) or []
+        edits = [(edit.index, edit.text) for edit in body.segment_edits]
+        problem = segment_edit_problem(segments, edits)
+        if problem is not None:
+            raise HTTPException(status_code=422, detail=problem)
+        new_text = splice_segment_edits(current.text, segments, edits)
+
+    author_label = body.author_label if body.author_label and body.author_label.strip() else None
+
+    try:
+        outcome = create_correction(
+            db, case_uuid, new_text, body.base_version,
+            author_label=author_label, correction_reason=body.reason,
+        )
+    except Exception as e:
+        raise internal_error(logger, "Transcript revision", e)
+
+    if outcome.status == "no_transcript":
+        raise HTTPException(status_code=404, detail="Transcript not found")
+    if outcome.status == "approved":
+        raise HTTPException(status_code=400, detail=APPROVED_CASE_MESSAGE)
+    if outcome.status == "stale":
+        raise _stale_correction(outcome.current_version)
+
+    created = outcome.status == "created"
+    if not created:
+        response.status_code = 200
+    first = get_first_transcript_version(db, case_uuid)
+    return transcript_response(outcome.version, first, outcome.current_version,
+                               version_created=created)
 
 
 @router.delete("/audio/{case_id}")

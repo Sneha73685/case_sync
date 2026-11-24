@@ -20,7 +20,7 @@ import AttachRecording from "../components/AttachRecording";
 import ProcessingStatus from "../components/ProcessingStatus";
 import useProcessingStatus from "../hooks/useProcessingStatus";
 import RegistrationCard from "../components/RegistrationCard";
-import TranscriptPanel from "../components/TranscriptPanel";
+import TranscriptView from "../components/TranscriptView";
 import EntitiesPanel from "../components/EntitiesPanel";
 import PeoplePanel from "../components/PeoplePanel";
 import ExtractionWarnings from "../components/ExtractionWarnings";
@@ -652,14 +652,19 @@ function Review() {
               )}
             </div>
           ) : (
-            <TranscriptPanel
+            <TranscriptView
               key={caseId}
               caseId={caseId}
               transcript={transcript}
               language={currentCase?.language}
               canEdit={!caseIsFinal}
-              entitiesStale={entitiesStale}
-              draftStale={draftStale}
+              stalenessKey={[
+                transcript?.id,
+                entities?.source_transcript_id,
+                entities?.extracted_at,
+                firDraft?.source_transcript_id,
+                firDraft?.updated_at,
+              ].join("|")}
               blockedReason={
                 hasUnsavedChanges
                   ? "Save or cancel your changes to the FIR text first: saving a correction reloads the case."

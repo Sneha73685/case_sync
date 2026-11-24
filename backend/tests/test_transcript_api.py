@@ -32,8 +32,16 @@ def _url(case_id):
     return f"/api/upload/transcript/{case_id}"
 
 
+DEFAULT_REASON = "Synthetic correction reason"
+
+
 def _correct(client, case_id, text, base_version, **fields):
-    return client.put(_url(case_id), data={"text": text, "base_version": base_version, **fields})
+    """PUT a correction. A reason is required (C9): one is sent unless ``reason`` is
+    given; ``reason=None`` leaves the field out of the request."""
+    fields = {"reason": DEFAULT_REASON, **fields}
+    data = {"text": text, "base_version": base_version,
+            **{name: value for name, value in fields.items() if value is not None}}
+    return client.put(_url(case_id), data=data)
 
 
 def _history(client, case_id):
@@ -289,12 +297,86 @@ def test_correction_is_recorded_as_unauthenticated(client, db, case):
     assert _stored(db, case.id)[1][8:11] == ("typed label", "UNAUTHENTICATED", "typed reason")
 
 
-def test_author_label_and_reason_are_optional_and_never_invented(client, db, case):
-    body = _correct(client, case.id, "Corrected text.", 1, author_label="   ", reason="").json()
+def test_author_label_is_optional_and_never_invented(client, db, case):
+    body = _correct(client, case.id, "Corrected text.", 1, author_label="   ").json()
 
-    assert body["author_label"] is None and body["correction_reason"] is None
+    assert body["author_label"] is None and body["correction_reason"] == DEFAULT_REASON
     assert body["identity_assurance"] == "UNAUTHENTICATED"
-    assert _stored(db, case.id)[1][8:11] == (None, "UNAUTHENTICATED", None)
+    assert _stored(db, case.id)[1][8:11] == (None, "UNAUTHENTICATED", DEFAULT_REASON)
+
+
+@pytest.mark.parametrize("reason", [None, "", " ", "   \t\n  "],
+                         ids=["missing", "empty", "space", "whitespace-only"])
+def test_reason_is_required_and_nothing_is_stored_without_one(client, db, case, reason):
+    before = _stored(db, case.id)
+
+    response = _correct(client, case.id, "Corrected text.", 1, reason=reason)
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": "A reason for the correction is required. Nothing was stored."}
+    assert _stored(db, case.id) == before
+    assert len(before) == 1
+
+
+def test_reason_is_stored_exactly_as_submitted(client, db, case):
+    reason = "  Misheard: 'Delhi' -> 'Dilli'  "
+    body = _correct(client, case.id, "Corrected text.", 1, reason=reason).json()
+
+    assert body["correction_reason"] == reason
+    assert _stored(db, case.id)[1][10] == reason
+
+
+def test_missing_reason_is_refused_before_the_version_check(client, db, case):
+    """Even a correction based on a stale version cannot be stored without a reason."""
+    assert _correct(client, case.id, "Second.", 1).status_code == 200
+    before = _stored(db, case.id)
+    assert _correct(client, case.id, "Third.", 2, reason="").status_code == 422
+    assert _correct(client, case.id, "Third.", 1, reason=None).status_code == 422
+    assert _stored(db, case.id) == before
+
+
+def test_legacy_put_cannot_bypass_immutability_or_the_audit_fields(client, db, case):
+    """
+    The legacy PUT only ever adds a version through create_correction: revision 1
+    stays byte-identical, the new version names its parent and its reason, and the
+    identity assurance is set by the server.
+    """
+    from sqlalchemy import text as sql
+
+    def raw_rows():
+        db.expire_all()
+        return [tuple(r) for r in db.execute(sql(
+            "SELECT * FROM transcripts WHERE case_id = :c ORDER BY version_number"),
+            {"c": UUID(str(case.id)).hex}).fetchall()]
+
+    first = raw_rows()[0]
+    body = _correct(client, case.id, "Corrected text.", 1, reason="Audit reason",
+                    identity_assurance="VERIFIED", origin="ASR_ORIGINAL", version_number=1,
+                    parent_version_id=str(uuid4())).json()
+
+    rows = raw_rows()
+    assert rows[0] == first and len(rows) == 2
+    assert body["version_number"] == 2 and body["origin"] == "HUMAN_CORRECTION"
+    assert body["parent_version_id"] == str(_stored(db, case.id)[0][0])
+    assert (body["correction_reason"], body["identity_assurance"]) == (
+        "Audit reason", "UNAUTHENTICATED")
+    assert client.get(f"{_url(case.id)}?version=1").json()["text"] == ORIGINAL
+
+
+def test_legacy_put_and_workspace_post_build_one_version_chain(client, db, case):
+    """Both endpoints store versions the same way; the POST keeps working."""
+    assert _correct(client, case.id, "Second.", 1, reason="via PUT").status_code == 200
+    posted = client.post(f"{_url(case.id)}/revisions",
+                         json={"base_version": 2, "reason": "via POST", "text": "Third."})
+    assert posted.status_code == 201
+    assert posted.json()["parent_version_id"] == str(_stored(db, case.id)[1][0])
+    refused = client.post(f"{_url(case.id)}/revisions",
+                          json={"base_version": 3, "reason": "  ", "text": "Fourth."})
+    assert refused.status_code == 422
+    stored = _stored(db, case.id)
+    assert [(v[1], v[4], v[10]) for v in stored] == [
+        (1, ORIGINAL, None), (2, "Second.", "via PUT"), (3, "Third.", "via POST")]
 
 
 def test_client_cannot_supply_identity_origin_or_version_claims(client, db, case):

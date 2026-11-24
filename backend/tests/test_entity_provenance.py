@@ -47,7 +47,8 @@ def _extract(client, case_id, **kwargs):
 
 def _correct(client, case_id, text, base_version):
     return client.put(f"/api/upload/transcript/{case_id}",
-                      data={"text": text, "base_version": base_version})
+                      data={"text": text, "base_version": base_version,
+                            "reason": "Synthetic correction reason"})
 
 
 def _version_id(db, case_id, number):

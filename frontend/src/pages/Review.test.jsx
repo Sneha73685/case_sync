@@ -20,6 +20,10 @@ import {
   uploadAudioToCase,
   getProcessingStatus,
   retryProcessing,
+  createTranscriptRevision,
+  getExtractionStaleness,
+  getTranscriptSegments,
+  getTranscriptVersions,
 } from "../api/api";
 import { renderRoute } from "../test/renderRoute";
 import { localDisplay } from "../test/timezone";
@@ -40,6 +44,10 @@ vi.mock("../api/api", () => ({
   regenerateFIR: vi.fn(),
   updateTranscript: vi.fn(),
   getTranscriptVersions: vi.fn(),
+  getTranscriptSegments: vi.fn(),
+  createTranscriptRevision: vi.fn(),
+  getExtractionStaleness: vi.fn(),
+  caseAudioUrl: (caseId) => `/api/cases/${caseId}/audio`,
   getPeople: vi.fn(),
 }));
 
@@ -113,6 +121,27 @@ const peopleAsShown = () => ({
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(getPeople).mockImplementation(async () => peopleAsShown());
+  // Transcript workspace (TranscriptView): the version the page shows is
+  // the only one, without timed segments, and nothing is out of date
+  vi.mocked(getTranscriptVersions).mockImplementation(async () => {
+    const current = useStore.getState().transcript;
+    return {
+      case_id: CASE_ID,
+      current_version: current?.version_number ?? 1,
+      total: 1,
+      versions: current ? [current] : [],
+    };
+  });
+  vi.mocked(getTranscriptSegments).mockResolvedValue({
+    case_id: CASE_ID, version_number: 1, current_version: 1, origin: "ASR_ORIGINAL",
+    derived: false, segments: [],
+  });
+  vi.mocked(getExtractionStaleness).mockResolvedValue({
+    case_id: CASE_ID, current_version: 1, stale: false,
+    entities: { exists: false, source_version: null, stale: false },
+    fir_draft: { exists: false, source_version: null, stale: false },
+    people: { exists: false, source_version: null, stale: false },
+  });
 });
 
 describe("Attach Recording panel", () => {
@@ -588,7 +617,7 @@ describe("Transcript panel on the review page", () => {
   it("replaces the old transcript card", async () => {
     vi.mocked(getCaseDetail).mockResolvedValue(detail(registeredCase(), { transcript: versioned(1) }));
     openReview();
-    expect(await screen.findByText("Version 1 (current)")).toBeTruthy();
+    expect(await screen.findByText("Viewing Version 1 — Original (current version)")).toBeTruthy();
     expect(screen.getByText(/Automatic transcription — not independently verified/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Correct transcript" })).toBeTruthy();
     expect(screen.getAllByRole("heading", { name: "Transcript" })).toHaveLength(1);
@@ -606,7 +635,7 @@ describe("Transcript panel on the review page", () => {
       detail(registeredCase({ status: "APPROVED" }), { transcript: versioned(1), fir_draft: draft("APPROVED") }),
     );
     openReview();
-    expect(await screen.findByText("Version 1 (current)")).toBeTruthy();
+    expect(await screen.findByText("Viewing Version 1 — Original (current version)")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Correct transcript" })).toBeNull();
   });
 
@@ -643,24 +672,38 @@ describe("Transcript panel on the review page", () => {
       .mockResolvedValue(
         detail(registeredCase(), { transcript: versioned(2), entities: staleEntities, fir_draft: staleDraft }),
       );
-    vi.mocked(updateTranscript).mockResolvedValue({ ...versioned(2), version_created: true });
+    vi.mocked(createTranscriptRevision).mockResolvedValue({ ...versioned(2), version_created: true });
+    vi.mocked(getExtractionStaleness)
+      .mockResolvedValueOnce({
+        case_id: CASE_ID, current_version: 1, stale: false,
+        entities: { exists: true, source_version: 1, stale: false },
+        fir_draft: { exists: true, source_version: 1, stale: false },
+        people: { exists: false, source_version: null, stale: false },
+      })
+      .mockResolvedValue({
+        case_id: CASE_ID, current_version: 2, stale: true,
+        entities: { exists: true, source_version: 1, stale: true },
+        fir_draft: { exists: true, source_version: 1, stale: true },
+        people: { exists: false, source_version: null, stale: false },
+      });
     const { user } = openReview();
     await user.click(await screen.findByRole("button", { name: "Correct transcript" }));
     await user.type(screen.getByLabelText("Corrected transcript text"), " corrected");
+    // A reason is required before anything can be saved
+    expect(screen.getByRole("button", { name: "Save as new version" }).disabled).toBe(true);
+    await user.type(screen.getByLabelText("Reason for the correction (required)"), "Misheard word");
     await user.click(screen.getByRole("button", { name: "Save as new version" }));
 
-    expect(await screen.findByText(/Version 2 saved as an officer correction/)).toBeTruthy();
-    expect(updateTranscript).toHaveBeenCalledWith(CASE_ID, "Recorded statement v1 corrected", 1, {
-      authorLabel: null, reason: null,
+    expect(await screen.findByText(/Version 2 saved\. Version 1 and every earlier version are unchanged/)).toBeTruthy();
+    expect(createTranscriptRevision).toHaveBeenCalledWith(CASE_ID, {
+      baseVersion: 1, reason: "Misheard word", authorLabel: null,
+      text: "Recorded statement v1 corrected",
     });
+    expect(updateTranscript).not.toHaveBeenCalled();
     expect(getCaseDetail).toHaveBeenCalledTimes(2);
-    expect(screen.getByText("Version 2 (current)")).toBeTruthy();
+    expect(await screen.findByText("Viewing Version 2 — Officer correction (current version)")).toBeTruthy();
     // Now out of date, and offered to the officer, but nothing was run
-    // The transcript panel's out-of-date notice (the entities panel has its own)
-    expect(
-      screen.getAllByRole("note").some((note) =>
-        /Made from an earlier transcript version[\s\S]*The extracted information/.test(note.textContent)),
-    ).toBe(true);
+    expect(await screen.findByText("Transcript changed — re-run extraction")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Extract again from the current transcript" })).toBeTruthy();
     expect(extractEntities).not.toHaveBeenCalled();
     expect(regenerateFIR).not.toHaveBeenCalled();
@@ -692,7 +735,7 @@ describe("Recovery after a transcript correction", () => {
       detail(registeredCase(), { transcript: versioned(1), entities: currentEntities }),
     );
     openReview();
-    await screen.findByText("Version 1 (current)");
+    await screen.findByText("Viewing Version 1 — Original (current version)");
     expect(screen.queryByRole("button", { name: "Extract again from the current transcript" })).toBeNull();
   });
 
@@ -773,7 +816,7 @@ describe("Recovery after a transcript correction", () => {
       }),
     );
     openReview();
-    await screen.findByText("Version 2 (current)");
+    await screen.findByText("Viewing Version 2 — Officer correction (current version)");
     expect(screen.queryByRole("button", { name: "Regenerate FIR draft" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Extract again from the current transcript" })).toBeNull();
   });
@@ -1028,15 +1071,16 @@ describe("Re-extraction while edits are unsaved", () => {
       .mockResolvedValue(
         detail(registeredCase(), { transcript: versioned(2), entities: currentWithProvenance({ is_stale: true }) }),
       );
-    vi.mocked(updateTranscript).mockResolvedValue({ ...versioned(2), version_created: true });
+    vi.mocked(createTranscriptRevision).mockResolvedValue({ ...versioned(2), version_created: true });
     const { user } = openReview();
 
     await user.click(await screen.findByRole("button", { name: "Edit extracted information" }));
     await user.type(screen.getByLabelText("Locations"), "Civil Lines");
     await user.click(screen.getByRole("button", { name: "Correct transcript" }));
     await user.type(screen.getByLabelText("Corrected transcript text"), " corrected");
+    await user.type(screen.getByLabelText("Reason for the correction (required)"), "Misheard word");
     await user.click(screen.getByRole("button", { name: "Save as new version" }));
-    await screen.findByText(/Version 2 saved as an officer correction/);
+    await screen.findByText(/Version 2 saved\. Version 1/);
 
     // The entity edits are kept (now read-only) and block extracting again
     expect(screen.getByLabelText("Locations").value).toBe("Civil Lines");
@@ -1181,13 +1225,14 @@ describe("People panel on the review page", () => {
       ...peopleAsShown(),
       people: [extractedPerson({ is_stale: useStore.getState().transcript?.id !== "t1" })],
     }));
-    vi.mocked(updateTranscript).mockResolvedValue({ ...versioned(2), version_created: true });
+    vi.mocked(createTranscriptRevision).mockResolvedValue({ ...versioned(2), version_created: true });
     const { user } = openReview();
     const panel = await peoplePanel();
     await within(panel).findByText(/AI-extracted from the current transcript version/);
 
     await user.click(screen.getByRole("button", { name: "Correct transcript" }));
     await user.type(screen.getByLabelText("Corrected transcript text"), " corrected");
+    await user.type(screen.getByLabelText("Reason for the correction (required)"), "Misheard word");
     await user.click(screen.getByRole("button", { name: "Save as new version" }));
 
     expect(await within(panel).findByText(/AI-extracted from an earlier transcript version/)).toBeTruthy();
@@ -1282,7 +1327,7 @@ describe("left column", () => {
       openReview();
       // Registration card, transcript, entities and people all rendered together
       await screen.findByRole("heading", { name: "People and Roles" });
-      expect(await screen.findByText("Version 1 (current)")).toBeTruthy();
+      expect(await screen.findByText("Viewing Version 1 — Original (current version)")).toBeTruthy();
       expect(screen.getByTestId("entity-provenance")).toBeTruthy();
       expect(screen.getAllByRole("heading").some((h) => /Registration/i.test(h.textContent))).toBe(true);
 

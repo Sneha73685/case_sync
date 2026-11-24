@@ -26,6 +26,10 @@ vi.mock("./api/api", () => ({
   uploadAudioToCase: vi.fn(),
   extractEntities: vi.fn(),
   generateFIR: vi.fn(),
+  getTranscriptVersions: vi.fn(async () => ({ current_version: 1, total: 1, versions: [] })),
+  getTranscriptSegments: vi.fn(async () => ({ derived: false, segments: [] })),
+  getExtractionStaleness: vi.fn(async () => ({ stale: false })),
+  caseAudioUrl: (caseId) => `/api/cases/${caseId}/audio`,
 }));
 
 const LEGACY_ID = "cccccccc-0000-0000-0000-000000000003";
@@ -192,7 +196,7 @@ describe("existing audio-first cases", () => {
     await waitFor(() => expect(router.state.location.pathname).toBe(`/review/${LEGACY_ID}`));
     expect(await screen.findByRole("button", { name: "Extract information" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Edit registration" })).toBeNull();
-    expect(screen.getByText("Version 1 (current)")).toBeTruthy();
+    expect(screen.getByText("Viewing Version 1 — Original (current version)")).toBeTruthy();
   });
 });
 

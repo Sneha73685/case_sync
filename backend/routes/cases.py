@@ -4,27 +4,38 @@ Case Processing Routes (C6, background processing)
 - GET  /api/cases/{case_id}/processing  where the processing of the case's
   recording stands, with a fixed message for a failure
 - POST /api/cases/{case_id}/retry       queue a failed case again
+- GET  /api/cases/{case_id}/audio       the stored recording, with HTTP
+  Range support, for the transcript workspace (C9)
+- GET  /api/cases/{case_id}/extraction-staleness  whether extraction
+  results or the FIR draft were made from an older transcript version (C9)
 
 Both require a signed-in officer (router dependency in main.py); the POST
 is also subject to the Origin check. The processing itself runs in the
 background (services/pipeline.py), one case at a time.
 """
 
+import os
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from core.timeutils import utc_now
 from database import get_db
 from models.models import Case, ProcessingStatus
-from schemas.schemas import ProcessingAcceptedResponse, ProcessingStatusResponse
+from schemas.schemas import (
+    ExtractionStalenessResponse, ProcessingAcceptedResponse, ProcessingStatusResponse,
+)
 from services.case_status import ensure_not_approved
 from services.pipeline import (
     AUDIO_MISSING, PROCESSING_ERROR_MESSAGES, claim_for_retry, process_case,
     processing_error_message, stored_audio_path,
 )
 from services.transcript_versions import get_first_transcript_version
+from services.transcript_workspace import (
+    RangeNotSatisfiable, extraction_staleness, parse_byte_range,
+)
 
 router = APIRouter()
 
@@ -121,3 +132,118 @@ def retry_processing(case_id: str, background_tasks: BackgroundTasks,
         case_id=case_uuid,
         processing_status=ProcessingStatus.QUEUED,
     )
+
+
+# ── Recording playback (C9) ─────────────────────────────────────────────────
+
+NO_RECORDING_MESSAGE = "No recording is stored for this case."
+
+# Media types of the stored recording, by the extension the upload kept
+# (services/case_files.AUDIO_EXTENSIONS).
+AUDIO_MEDIA_TYPES = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".webm": "audio/webm",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
+}
+STREAM_CHUNK_BYTES = 64 * 1024
+
+
+def _read_range(handle, start: int, length: int):
+    """Yield ``length`` bytes of ``handle`` from ``start``; closes the file."""
+    try:
+        handle.seek(start)
+        remaining = length
+        while remaining > 0:
+            chunk = handle.read(min(STREAM_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+    finally:
+        handle.close()
+
+
+@router.api_route("/{case_id}/audio", methods=["GET", "HEAD"])
+def stream_case_audio(case_id: str, request: Request, db: Session = Depends(get_db)):
+    """
+    The case's stored recording, exactly as uploaded, for playback.
+
+    Signed-in officers only (router dependency). The file is found by the
+    case ID through the existing storage layout (services/case_files.py);
+    no file name or path is accepted or returned.
+
+    - No Range header: 200 with the whole file.
+    - ``Range: bytes=first-last`` / ``bytes=first-`` / ``bytes=-suffix``:
+      206 with ``Content-Range: bytes first-last/size``.
+    - A range starting at or beyond the end of the file (or "-0"): 416 with
+      ``Content-Range: bytes */size``.
+    - A malformed Range header, another unit, or several ranges: ignored,
+      200 with the whole file (RFC 9110 14.2).
+    - 404 when the case does not exist or has no stored recording.
+
+    Responses are ``Cache-Control: no-store``: a complaint recording is
+    never kept by a shared or browser cache.
+    """
+    case_uuid = _case_uuid(case_id)
+    if db.query(Case.id).filter(Case.id == case_uuid).first() is None:
+        raise HTTPException(status_code=404, detail="Case not found")
+    path = stored_audio_path(case_uuid)
+    if path is None:
+        raise HTTPException(status_code=404, detail=NO_RECORDING_MESSAGE)
+    try:
+        handle = open(path, "rb")
+    except OSError:
+        # Removed between the lookup and the opening
+        raise HTTPException(status_code=404, detail=NO_RECORDING_MESSAGE)
+
+    size = os.fstat(handle.fileno()).st_size
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+        "Content-Disposition": "inline",
+        "X-Content-Type-Options": "nosniff",
+    }
+    media_type = AUDIO_MEDIA_TYPES.get(os.path.splitext(path)[1].lower(),
+                                       "application/octet-stream")
+    try:
+        byte_range = parse_byte_range(request.headers.get("range"), size)
+    except RangeNotSatisfiable:
+        handle.close()
+        return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"})
+
+    if byte_range is None:
+        status, start, length = 200, 0, size
+    else:
+        start, last = byte_range
+        status, length = 206, last - start + 1
+        headers["Content-Range"] = f"bytes {start}-{last}/{size}"
+    headers["Content-Length"] = str(length)
+
+    if request.method == "HEAD":
+        handle.close()
+        return Response(status_code=status, headers=headers, media_type=media_type)
+    return StreamingResponse(_read_range(handle, start, length), status_code=status,
+                             headers=headers, media_type=media_type)
+
+
+@router.get("/{case_id}/extraction-staleness", response_model=ExtractionStalenessResponse)
+def get_extraction_staleness(case_id: str, db: Session = Depends(get_db)):
+    """
+    Whether the stored extraction results (entities, extracted people) or
+    the FIR draft were made from a transcript version other than the
+    current one, compared by the stored transcript version identifiers.
+    A result whose source is unknown is reported with ``source_version``
+    null and is not counted as stale. Nothing is re-extracted.
+    404 when the case does not exist or has no transcript.
+    """
+    case_uuid = _case_uuid(case_id)
+    if db.query(Case.id).filter(Case.id == case_uuid).first() is None:
+        raise HTTPException(status_code=404, detail="Case not found")
+    result = extraction_staleness(db, case_uuid)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Transcript not found")
+    return ExtractionStalenessResponse(case_id=case_uuid, **result)

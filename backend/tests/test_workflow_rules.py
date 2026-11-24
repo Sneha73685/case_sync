@@ -96,6 +96,9 @@ def snapshot(db, case_id):
 PROHIBITED_ON_APPROVED = {
     "transcript correction": lambda c, i: c.put(
         f"/api/upload/transcript/{i}", data={"text": "Changed transcript.", "base_version": "1"}),
+    "transcript revision (workspace)": lambda c, i: c.post(
+        f"/api/upload/transcript/{i}/revisions",
+        json={"base_version": 1, "reason": "Changed", "text": "Changed transcript."}),
     "entity re-extraction": lambda c, i: c.post(f"/api/ner/extract/{i}"),
     "entity edit": lambda c, i: c.put(f"/api/ner/entities/{i}", json={"person_names": ["Changed"]}),
     "entity deletion": lambda c, i: c.delete(f"/api/ner/entities/{i}"),
@@ -218,6 +221,7 @@ def test_every_mutating_route_is_covered_by_the_approval_tests(client):
     }
     covered = {
         ("put", "/api/upload/transcript/{case_id}"),
+        ("post", "/api/upload/transcript/{case_id}/revisions"),
         ("post", "/api/ner/extract/{case_id}"),
         ("put", "/api/ner/entities/{case_id}"),
         ("delete", "/api/ner/entities/{case_id}"),

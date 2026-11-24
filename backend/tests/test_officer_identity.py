@@ -127,7 +127,8 @@ def test_a_transcript_correction_clears_the_reviewer_label_and_id(client, db, dr
     assert _status(client, drafted.id, "REVIEWED").status_code == 200
 
     assert client.put(f"/api/upload/transcript/{drafted.id}",
-                      data={"text": "Corrected synthetic statement.", "base_version": 1}
+                      data={"text": "Corrected synthetic statement.", "base_version": 1,
+                            "reason": "Synthetic correction reason"}
                       ).status_code == 200
 
     draft = _row(db, drafted.id)

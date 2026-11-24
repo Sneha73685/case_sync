@@ -330,7 +330,8 @@ def test_d_returning_to_draft_regenerating_and_correcting_keep_the_reason(
     # A transcript correction makes the draft stale; the rejection history stays
     current = _ok(client.get(f"/api/upload/transcript/{case_id}")).json()
     _ok(client.put(f"/api/upload/transcript/{case_id}",
-                   data={"text": CORRECTED, "base_version": str(current["version_number"])}))
+                   data={"text": CORRECTED, "base_version": str(current["version_number"]),
+                         "reason": "Synthetic correction reason"}))
     after_correction = _draft(client, case_id)
     assert (after_correction["is_stale"], after_correction["rejected_by"],
             after_correction["rejection_reason"]) == (True, OFFICER["B"], R1)

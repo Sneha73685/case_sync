@@ -346,6 +346,82 @@ class TranscriptVersionListResponse(BaseModel):
     versions: List[TranscriptResponse]
 
 
+class TranscriptSegmentResponse(BaseModel):
+    """One timed segment of a transcript version (C9 workspace)."""
+    index: int = Field(..., description="Index of the version-1 segment it belongs to")
+    start_seconds: float = Field(..., description="Start in the recording, in seconds")
+    end_seconds: float = Field(..., description="End in the recording, in seconds")
+    char_start: int = Field(..., description="Start offset in this version's text")
+    char_end: int = Field(..., description="End offset (exclusive) in this version's text")
+    text: str = Field(..., description="This version's text[char_start:char_end]")
+    flags: Optional[List[str]] = Field(None, description="ASR guard flags, if any")
+
+
+class TranscriptSegmentsResponse(BaseModel):
+    """
+    The timed segments of one transcript version, in time order.
+    ``derived`` is true for a correction: its segments are the stored ASR
+    segments carried into its text (times from the recording, offsets into
+    the correction's text), computed on read and never stored.
+    """
+    case_id: UUID
+    version_number: int
+    current_version: int
+    origin: str
+    derived: bool
+    segments: List[TranscriptSegmentResponse]
+
+
+class SegmentEdit(BaseModel):
+    """New text for one segment of the base version."""
+    index: int = Field(..., ge=0)
+    text: str
+
+
+class TranscriptRevisionCreate(BaseModel):
+    """
+    A correction stored as a new transcript version (C9). Exactly one of
+    ``segment_edits`` (the base version's segments whose text changes) or
+    ``text`` (the complete new text, for a version without segments) is
+    given. ``reason`` is required.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    base_version: int = Field(..., ge=1, description="The version being corrected")
+    reason: str = Field(..., max_length=2000, description="Why the transcript is corrected")
+    author_label: Optional[str] = Field(
+        None, max_length=255, description="Free-text label; not an identity")
+    segment_edits: Optional[List[SegmentEdit]] = Field(None, min_length=1, max_length=5000)
+    text: Optional[str] = None
+
+    @field_validator("reason")
+    @classmethod
+    def _reason_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("A reason for the correction is required")
+        return value
+
+
+class SourceStateResponse(BaseModel):
+    exists: bool
+    source_version: Optional[int] = Field(
+        None, description="Version the result was made from; null when absent or unknown")
+    stale: bool = Field(..., description="Made from a known version other than the current one")
+
+
+class ExtractionStalenessResponse(BaseModel):
+    """
+    Whether extraction results or the FIR draft were made from an older
+    transcript version, decided by stored version identifiers only.
+    """
+    case_id: UUID
+    current_version: int
+    stale: bool
+    entities: SourceStateResponse
+    fir_draft: SourceStateResponse
+    people: SourceStateResponse
+
+
 class TranscriptUpdate(BaseModel):
     """Schema for updating transcript text."""
     text: str = Field(..., min_length=1)

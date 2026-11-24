@@ -1176,7 +1176,8 @@ def test_a_segment_must_match_the_versions_text(db):
 def test_segments_only_belong_to_asr_original_versions(processed, client):
     case_id, version_id = processed
     response = client.put(f"/api/upload/transcript/{case_id}",
-                          data={"text": HINDI + " सुधार", "base_version": 1})
+                          data={"text": HINDI + " सुधार", "base_version": 1,
+                                "reason": "Synthetic correction reason"})
     assert response.status_code == 200
     correction_id = uuid.UUID(response.json()["id"])
 
@@ -1190,7 +1191,7 @@ def test_a_correction_leaves_revision_1_and_its_segments_byte_identical(processe
 
     response = client.put(f"/api/upload/transcript/{case_id}",
                           data={"text": "मेरा नाम सुनीता है।", "base_version": 1,
-                                "correction_reason": "synthetic correction"})
+                                "reason": "synthetic correction"})
 
     assert response.status_code == 200 and response.json()["version_number"] == 2
     assert _rows(version_id) == before
@@ -1345,7 +1346,8 @@ def corrected(processed, client):
     """A processed case whose revision 1 (with its segments) has one correction: (case_id, v1 id)."""
     case_id, version_id = processed
     response = client.put(f"/api/upload/transcript/{case_id}",
-                          data={"text": HINDI + " सुधार", "base_version": 1})
+                          data={"text": HINDI + " सुधार", "base_version": 1,
+                                "reason": "Synthetic correction reason"})
     assert response.status_code == 200 and response.json()["version_number"] == 2
     return case_id, version_id
 

@@ -373,6 +373,73 @@ export const getTranscriptVersions = async (caseId) => {
 
 // ============== NER (Entity Extraction) APIs ==============
 
+// ============== Transcript workspace (C9) ==============
+
+/**
+ * Timed segments of one transcript version, in time order
+ * (GET /upload/transcript/{case_id}/segments?version=N; current version
+ * when `version` is omitted). Each segment: index, start_seconds,
+ * end_seconds, char_start, char_end, text, flags. `derived` is true for a
+ * correction: its segments carry the recording's times into its own text.
+ * An empty list means the version has no timed segments (plain text only).
+ *
+ * @param {string} caseId
+ * @param {number} [version]
+ */
+export const getTranscriptSegments = async (caseId, version) => {
+  const response = await api.get(`/upload/transcript/${segment(caseId)}/segments`, {
+    params: version === undefined || version === null ? {} : { version },
+  });
+  return response.data;
+};
+
+/**
+ * Store a correction as a NEW transcript version from the workspace
+ * (POST /upload/transcript/{case_id}/revisions). A reason is required.
+ * Give `segmentEdits` ([{index, text}] of the changed segments of
+ * `baseVersion`) or, for a version without segments, `text`.
+ *
+ * Answers with the stored version (`version_created` true), or with the
+ * current version and `version_created` false when nothing changed.
+ * Refused, storing nothing: 409 when `baseVersion` is no longer current,
+ * 400 once the case is approved, 422 for a missing reason or invalid edit.
+ *
+ * @param {string} caseId
+ * @param {{baseVersion: number, reason: string, authorLabel?: (string|null),
+ *          segmentEdits?: Array<{index: number, text: string}>, text?: string}} revision
+ */
+export const createTranscriptRevision = async (
+  caseId,
+  { baseVersion, reason, authorLabel = null, segmentEdits, text },
+) => {
+  const body = { base_version: baseVersion, reason };
+  if (authorLabel) body.author_label = authorLabel;
+  if (segmentEdits !== undefined) body.segment_edits = segmentEdits;
+  if (text !== undefined) body.text = text;
+  const response = await api.post(`/upload/transcript/${segment(caseId)}/revisions`, body);
+  return response.data;
+};
+
+/**
+ * Whether the extraction results or the FIR draft were made from an older
+ * transcript version (GET /cases/{case_id}/extraction-staleness). Decided
+ * by the server from stored version identifiers.
+ *
+ * @param {string} caseId
+ */
+export const getExtractionStaleness = async (caseId) => {
+  const response = await api.get(`/cases/${segment(caseId)}/extraction-staleness`);
+  return response.data;
+};
+
+/**
+ * URL of the case's recording for an <audio> element. Same-origin: the
+ * browser sends the session cookie, and the server answers Range requests.
+ *
+ * @param {string} caseId
+ */
+export const caseAudioUrl = (caseId) => `/api/cases/${segment(caseId)}/audio`;
+
 /**
  * Extract entities from transcript
  * @param {string} caseId - Case UUID
