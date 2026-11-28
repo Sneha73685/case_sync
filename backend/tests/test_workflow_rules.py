@@ -245,6 +245,13 @@ def test_every_mutating_route_is_covered_by_the_approval_tests(client):
         ("post", "/api/people/{case_id}/{person_id}/roles"),
         ("delete", "/api/people/{case_id}/{person_id}/roles/{role}"),
         ("post", "/api/people/{case_id}/{person_id}/confirm"),
+        # Field review routes: approval locks tested in tests/test_fields_api.py
+        # (test_an_approved_case_accepts_no_decision_or_reextraction)
+        ("post", "/api/fields/{case_id}/decisions"),
+        ("post", "/api/fields/{case_id}/reextract"),
+        # Approval of an approved case: tests/test_field_approval.py
+        # (test_an_approved_case_cannot_be_approved_again)
+        ("post", "/api/fields/{case_id}/approve"),
     }
     schema = client.app.openapi()
     mutating = {

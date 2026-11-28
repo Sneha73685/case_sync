@@ -462,7 +462,7 @@ def test_the_route_list_is_complete():
     assert len(routes) >= 30
     assert PUBLIC_API_ROUTES <= set(routes)
     assert {path.split("/")[2] for _, path in routes} == {
-        "auth", "cases", "upload", "ner", "fir", "review", "pdf", "people"}
+        "auth", "cases", "upload", "ner", "fir", "review", "pdf", "people", "fields"}
 
 
 @pytest.mark.parametrize("method, path", [r for r in _api_routes() if r not in PUBLIC_API_ROUTES])

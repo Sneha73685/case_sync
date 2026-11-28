@@ -14,7 +14,9 @@ from core.auth import current_officer
 from database import get_db
 from models.models import Case, FIRDraft, CaseStatusEnum, Entity, Officer, Transcript
 from services.case_files import delete_case_and_files
-from services.case_status import ensure_not_approved, ensure_not_processing, return_to_draft
+from services.case_status import (
+    APPROVED_CASE_MESSAGE, ensure_not_approved, ensure_not_processing, is_approved, return_to_draft,
+)
 from services.entity_provenance import entity_response, fir_draft_response, is_stale_source
 from services.transcript_versions import current_transcript_response
 from schemas.schemas import (
@@ -377,6 +379,13 @@ async def update_registration(
     for field, value in update.model_dump(exclude_unset=True).items():
         setattr(case, field, value)
 
+    # Checked again inside the write transaction (the flush takes SQLite's
+    # write lock): an approval committed since the check above makes the
+    # registration final, and nothing is stored.
+    db.flush()
+    if is_approved(db, case_uuid):
+        db.rollback()
+        raise HTTPException(status_code=400, detail=APPROVED_CASE_MESSAGE)
     db.commit()
     db.refresh(case)
     return case

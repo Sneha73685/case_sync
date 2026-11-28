@@ -23,7 +23,7 @@ from database import (
 )
 
 # Import routers
-from routes import auth, cases, upload, ner, fir, review, pdf, people
+from routes import auth, cases, upload, ner, fir, review, pdf, people, fields
 from services import asr
 
 logging.basicConfig(
@@ -289,6 +289,13 @@ app.include_router(
     prefix="/api/people",
     dependencies=REQUIRE_OFFICER,
     tags=["Case People"]
+)
+
+app.include_router(
+    fields.router,
+    prefix="/api/fields",
+    dependencies=REQUIRE_OFFICER,
+    tags=["Field Review"]
 )
 
 

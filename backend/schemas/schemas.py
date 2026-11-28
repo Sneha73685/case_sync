@@ -863,3 +863,52 @@ class OfficerProfile(BaseModel):
     badge_id: str
     name: str
     police_station: str
+
+
+# ============== Field review (C12, routes/fields.py) ==============
+
+from typing import Literal  # noqa: E402
+
+from pydantic import StrictBool, StrictInt  # noqa: E402
+
+
+class FieldDecisionCreate(BaseModel):
+    """
+    One officer decision on one IIF-I field (POST /api/fields/{case_id}/decisions).
+
+    Only the shape is checked here. What each action may carry, the value
+    for the field's type, the evidence against the transcript, the reason
+    and the candidate are checked by services/field_review.py, whose
+    messages never repeat what was sent. Free text (value, reason, quote)
+    therefore has no length limit here: a validation error of this schema
+    would echo it back.
+
+    The officer is the signed-in officer; no officer is accepted here.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    field_id: str = Field(..., min_length=1, max_length=64)
+    action: Literal["accept", "edit", "not_stated", "choose", "manual", "reconfirm"]
+    # The transcript version the officer decided against (must still be current)
+    source_transcript_id: UUID
+    # The field's current revision as the officer saw it; null when it had no decision
+    expected_revision: Optional[StrictInt] = Field(..., ge=1)
+    candidate_id: Optional[str] = None
+    # accept only: "candidate" (default) or "officer" (the officer's registration value)
+    source: Optional[Literal["candidate", "officer"]] = None
+    value: Optional[Any] = None
+    evidence: Optional[Any] = None
+    reason: Optional[Any] = None
+    phone_owner_confirmed: Optional[StrictBool] = None
+
+
+class FieldApprovalCreate(BaseModel):
+    """
+    Approval of a case's fields (POST /api/fields/{case_id}/approve): the
+    content_sha256 of the snapshot the officer reviewed (GET
+    /api/fields/{case_id}/approval). Nothing else is accepted: the snapshot
+    is built on the server, and the approver is the signed-in officer.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    content_sha256: str
