@@ -44,7 +44,7 @@ from models.models import Case, LanguageEnum, Transcript, TranscriptSegment
 from services import asr
 from services.asr.local_whisper import MODEL_REPO, MODEL_REVISION, FasterWhisperAdapter
 from services.case_files import delete_case_and_files
-from services.ner_service import ner_service
+from services.extraction.ner import pretrained_ner
 from services.pipeline import mark_queued, process_case
 from services.transcript_versions import create_correction
 
@@ -137,8 +137,8 @@ def processed(real_adapter):
         patch.setattr(asr, "get_asr_adapter", lambda: real_adapter)
         # Module scope runs before conftest's per-test isolation: keep the
         # extraction regex-only here too (the NER model is not under test)
-        patch.setattr(ner_service, "ner_pipeline", None)
-        patch.setattr(ner_service, "_model_load_attempted", True)
+        patch.setattr(pretrained_ner, "ner_pipeline", None)
+        patch.setattr(pretrained_ner, "_model_load_attempted", True)
         started = time.perf_counter()
         status = asyncio.run(process_case(case_id))
         seconds = time.perf_counter() - started

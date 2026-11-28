@@ -409,9 +409,11 @@ function EntitiesPanel({
         <p className="mt-1 text-xs text-gray-500" data-testid="incident-comparison">
           {incident === "same"
             ? `Same as the text of transcript version ${entities.source_version_number}.`
-            : incident === "different"
-              ? `Differs from the text of transcript version ${entities.source_version_number}.`
-              : "Cannot be compared: the transcript version it was extracted from is not the one shown."}{" "}
+            : incident === "masked"
+              ? `Same as transcript version ${entities.source_version_number}, except Aadhaar-like numbers, which are masked.`
+              : incident === "different"
+                ? `Differs from the text of transcript version ${entities.source_version_number}.`
+                : "Cannot be compared: the transcript version it was extracted from is not the one shown."}{" "}
           The statement is not edited here; correct its wording through the transcript.
         </p>
       </div>

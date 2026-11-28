@@ -221,7 +221,7 @@ def test_the_stored_extraction_is_ai_backed_regex_output(db, case):
 
 def test_promoted_model_names_are_imported_as_extracted(client, db, make_case, monkeypatch):
     """Model output through the real extraction route: only promoted PER spans back a name."""
-    from services.ner_service import NER_MIN_CONFIDENCE, ner_service
+    from services.extraction.ner import NER_MIN_CONFIDENCE, pretrained_ner
 
     statement = "Asha Verma met Dev Rao at the gate."
 
@@ -232,7 +232,7 @@ def test_promoted_model_names_are_imported_as_extracted(client, db, make_case, m
              "score": NER_MIN_CONFIDENCE - 0.2},  # recorded, not promoted
         ]
 
-    monkeypatch.setattr(ner_service, "ner_pipeline", fake_pipeline)
+    monkeypatch.setattr(pretrained_ner, "ner_pipeline", fake_pipeline)
     modelled = _extracted_case(client, make_case, statement)
     entity = _entity(db, modelled.id)
     assert entity.person_names == ["Asha Verma"]

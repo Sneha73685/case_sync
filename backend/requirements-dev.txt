@@ -2,3 +2,6 @@
 -r requirements.txt
 pytest>=7.4.0
 httpx>=0.25.0
+
+# C10 extraction offset property tests (tests/test_extraction_*.py)
+hypothesis>=6.100

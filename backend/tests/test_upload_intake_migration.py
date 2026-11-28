@@ -174,7 +174,7 @@ def test_revision_follows_0010_and_fits_the_version_table():
     assert module.revision == UPLOAD_INTAKE == "0011_upload_intake"
     assert module.down_revision == script.get_revision(PROCESSING_STATUS).revision
     # 0012_transcript_segments follows it (test_transcript_segments_migration.py)
-    assert script.get_revision(HEAD).down_revision == UPLOAD_INTAKE
+    assert script.get_revision("0012_transcript_segments").down_revision == UPLOAD_INTAKE
     assert len(module.revision) <= 32  # alembic_version.version_num is VARCHAR(32)
 
 

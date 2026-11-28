@@ -127,7 +127,7 @@ def test_revision_follows_0004_by_its_actual_identifier():
     assert script.get_revision("0006_rejection_attribution").down_revision == PEOPLE
     assert len(module.revision) <= 32  # alembic_version.version_num is VARCHAR(32)
     assert [r.revision for r in script.walk_revisions()] == [
-        "0012_transcript_segments", "0011_upload_intake", "0010_processing_status", "0009_officer_auth", "0008_approval_time", "0007_rejection_reason", "0006_rejection_attribution", "0005_case_people", "0004_case_registration", "0003_transcript_provenance",
+        "0014_field_review", "0013_extractor_version", "0012_transcript_segments", "0011_upload_intake", "0010_processing_status", "0009_officer_auth", "0008_approval_time", "0007_rejection_reason", "0006_rejection_attribution", "0005_case_people", "0004_case_registration", "0003_transcript_provenance",
         "0002_transcript_versions", "0001_baseline"]
 
 

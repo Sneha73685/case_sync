@@ -22,7 +22,7 @@ from sqlalchemy.orm import sessionmaker
 
 from migration_support import (
     APP_TABLES, BACKEND_DIR, BASELINE, BASELINE_DDL, HEAD, INTAKE_TRIGGERS, SEGMENT_TRIGGERS, OFFICER_TABLES, OFFICER_TRIGGERS,
-    PEOPLE_TABLES, PEOPLE_TRIGGERS, SEGMENT_TABLES, TRANSCRIPT_VERSIONS,
+    PEOPLE_TABLES, PEOPLE_TRIGGERS, REVIEW_TABLES, REVIEW_TRIGGERS, SEGMENT_TABLES, TRANSCRIPT_VERSIONS,
     build_legacy_database, config, connect, grant_deletion_permit, objects, revision, schema,
     without_version_table,
 )
@@ -173,11 +173,11 @@ def test_empty_database_migrates_to_head(head):
     snapshot = schema(head)
 
     assert revision(head) == [HEAD]
-    assert set(snapshot["tables"]) == (APP_TABLES | PEOPLE_TABLES | OFFICER_TABLES | SEGMENT_TABLES
+    assert set(snapshot["tables"]) == (APP_TABLES | PEOPLE_TABLES | OFFICER_TABLES | SEGMENT_TABLES | REVIEW_TABLES
                                        | {"alembic_version"})
     # The head schema also has the case_people trigger of 0005_case_people
     assert {name for kind, name in snapshot["objects"] if kind == "trigger"} == \
-        TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS | SEGMENT_TRIGGERS
+        TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS | SEGMENT_TRIGGERS | REVIEW_TRIGGERS
     assert not [key for key in snapshot["objects"] if key[0] == "view"]
 
 
@@ -370,7 +370,7 @@ def test_triggers_are_created_after_the_backfill(legacy):
     trigger creation is the last statement of upgrade().
     """
     command.upgrade(config(legacy), "head")
-    assert {name for kind, name in objects(legacy) if kind == "trigger"} == TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS | SEGMENT_TRIGGERS
+    assert {name for kind, name in objects(legacy) if kind == "trigger"} == TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS | SEGMENT_TRIGGERS | REVIEW_TRIGGERS
 
     source = pyinspect.getsource(_migration_module().upgrade)
     statements = [line.strip() for line in source.splitlines()
@@ -808,8 +808,17 @@ def test_the_only_delete_triggers_are_deliberate(head):
     #   (services/case_files.delete_case_and_files).
     # (Deletion of a case with versions and segments: test_asr_adapter.py,
     # test_transcript_segments_migration.py.)
+    # The three from 0014_field_review do not stop a case's deletion either:
+    # - field_decisions_reject_delete and fir_snapshots_reject_delete refuse a
+    #   DELETE only while the case exists without a deletion permit, exactly
+    #   like transcripts_reject_delete;
+    # - audit_events_reject_delete refuses every DELETE, but audit events are
+    #   not case data: they have no foreign key to the case and outlive it.
+    # (Deletion of a case with decisions, a snapshot and audit events:
+    # test_field_review_models.py.)
     deliberate = {"officers_reject_delete", "transcript_segments_reject_delete",
-                  "transcripts_reject_delete"}
+                  "transcripts_reject_delete", "field_decisions_reject_delete",
+                  "fir_snapshots_reject_delete", "audit_events_reject_delete"}
     for (kind, name), ddl in objects(head).items():
         if kind == "trigger" and name not in deliberate:
             assert "DELETE" not in ddl.upper()
@@ -818,6 +827,12 @@ def test_the_only_delete_triggers_are_deliberate(head):
     version_guard = objects(head)[("trigger", "transcripts_reject_delete")]
     assert "WHERE owner.id = OLD.case_id" in version_guard
     assert "WHERE permit.case_id = OLD.case_id" in version_guard
+    for name in ("field_decisions_reject_delete", "fir_snapshots_reject_delete"):
+        review_guard = objects(head)[("trigger", name)]
+        assert "WHERE owner.id = OLD.case_id" in review_guard
+        assert "WHERE permit.case_id = OLD.case_id" in review_guard
+    # Audit events refer to the officer only, never to the case
+    assert [fk[1] for fk in schema(head)["tables"]["audit_events"]["foreign_keys"]] == ["officers"]
 
 
 # --- Deletion: RESTRICT, and nothing beyond it ---------------------------------------------
@@ -963,9 +978,10 @@ def test_model_schema_is_identical_to_the_migrated_schema(head, tmp_path):
         # SQLite quotes the name of a table that a migration rebuilt and renamed
         if key == ("table", "transcripts"):
             assert clauses(_unquoted(migrated["objects"][key])) == clauses(ddl)
-        elif key in (("table", "cases"), ("table", "fir_drafts")):
-            # 0004_case_registration (cases) and 0006_rejection_attribution
-            # (fir_drafts) add columns with ALTER TABLE ADD COLUMN (no
+        elif key in (("table", "cases"), ("table", "fir_drafts"), ("table", "entities")):
+            # 0004_case_registration (cases), 0006_rejection_attribution
+            # (fir_drafts) and 0013_extractor_version (entities) add columns
+            # with ALTER TABLE ADD COLUMN (no
             # rebuild), which SQLite splices into the stored DDL without the
             # line breaks create_all() writes. Same text otherwise.
             assert " ".join(_unquoted(migrated["objects"][key]).split()) == " ".join(ddl.split()), key
@@ -1141,7 +1157,7 @@ def test_create_all_builds_the_triggers_too(tmp_path):
         assert connection.execute(text("SELECT text FROM transcripts")).scalar() == "synthetic v1"
     engine.dispose()
 
-    assert {name for kind, name in objects(path) if kind == "trigger"} == TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS | SEGMENT_TRIGGERS
+    assert {name for kind, name in objects(path) if kind == "trigger"} == TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS | SEGMENT_TRIGGERS | REVIEW_TRIGGERS
 
 
 def test_trigger_ddl_is_identical_after_migration_and_after_create_all(head, tmp_path):
@@ -1151,7 +1167,7 @@ def test_trigger_ddl_is_identical_after_migration_and_after_create_all(head, tmp
     def triggers(database):
         return {key: ddl for key, ddl in objects(database).items() if key[0] == "trigger"}
 
-    assert set(name for _kind, name in triggers(head)) == TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS | SEGMENT_TRIGGERS
+    assert set(name for _kind, name in triggers(head)) == TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS | SEGMENT_TRIGGERS | REVIEW_TRIGGERS
     assert triggers(head) == triggers(path)
 
 

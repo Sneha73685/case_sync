@@ -12,7 +12,7 @@ import re
 import pytest
 
 from services.fir_service import fir_service
-from services.ner_service import ner_service
+from services.extraction import extraction_service
 
 CASE_ID = "0a1b2c3d-0000-4000-8000-000000000002"
 
@@ -44,7 +44,7 @@ LABELS = {
 
 
 def extract(text, language):
-    return asyncio.run(ner_service.extract_entities(text, language))
+    return asyncio.run(extraction_service.extract_entities(text, language))
 
 
 def draft(text, language, entities=None):

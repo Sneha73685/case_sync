@@ -89,16 +89,16 @@ def case(make_case):
 @pytest.fixture()
 def counting_extractor(monkeypatch):
     """Wraps the NER service and counts how often it is run."""
-    from services.ner_service import ner_service
+    from services.extraction import extraction_service
 
-    real = ner_service.extract_entities
+    real = extraction_service.extract_entities
     calls = []
 
     async def counted(*args, **kwargs):
         calls.append(kwargs.get("text"))
         return await real(*args, **kwargs)
 
-    monkeypatch.setattr(ner_service, "extract_entities", counted)
+    monkeypatch.setattr(extraction_service, "extract_entities", counted)
     return calls
 
 
@@ -300,16 +300,16 @@ def test_staleness_is_not_inferred_from_entity_values(client, db, case):
 
 def _extractor_that_is_overtaken(monkeypatch, case_id, during):
     """An extraction during which ``during()`` happens (another request's work)."""
-    from services.ner_service import ner_service
+    from services.extraction import extraction_service
 
-    real = ner_service.extract_entities
+    real = extraction_service.extract_entities
 
     async def overtaken(*args, **kwargs):
         result = await real(*args, **kwargs)
         during()
         return result
 
-    monkeypatch.setattr(ner_service, "extract_entities", overtaken)
+    monkeypatch.setattr(extraction_service, "extract_entities", overtaken)
 
 
 def test_correction_during_a_first_extraction_discards_the_result(client, db, case, monkeypatch):
@@ -625,7 +625,7 @@ def test_failed_store_leaves_existing_entities_unchanged(client, db, case, once_
 
 
 def test_failed_extraction_leaves_existing_entities_unchanged(client, db, case, monkeypatch):
-    from services.ner_service import ner_service
+    from services.extraction import extraction_service
 
     assert _extract(client, case.id).status_code == 200
     before = _entity_rows(db, case.id)
@@ -633,7 +633,7 @@ def test_failed_extraction_leaves_existing_entities_unchanged(client, db, case, 
     async def failing(*args, **kwargs):
         raise RuntimeError("synthetic")
 
-    monkeypatch.setattr(ner_service, "extract_entities", failing)
+    monkeypatch.setattr(extraction_service, "extract_entities", failing)
 
     assert _extract(client, case.id).status_code == 500
     assert _entity_rows(db, case.id) == before

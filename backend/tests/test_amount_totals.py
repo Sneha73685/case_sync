@@ -14,7 +14,7 @@ import pytest
 
 from services.complaint_values import check_amount_totals
 from services.fir_service import fir_service
-from services.ner_service import ner_service
+from services.extraction import extraction_service
 
 # Modelled on the CS-HI-003 transcript of 2026-11-21 (Hinglish, number words)
 HINGLISH_MISMATCH = (
@@ -166,7 +166,7 @@ def test_no_stated_total_means_no_comparison(text):
 # ---------------------------------------------------------------- extraction service
 
 def extract(text, language="hi"):
-    return asyncio.run(ner_service.extract_entities(text, language))
+    return asyncio.run(extraction_service.extract_entities(text, language))
 
 
 def test_warning_is_recorded_in_raw_entities_and_nothing_is_corrected():

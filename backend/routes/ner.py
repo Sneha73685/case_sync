@@ -1,6 +1,6 @@
 """
 NER (Named Entity Recognition) Routes
-Handles entity extraction from transcripts using multilingual BERT.
+Handles entity extraction from transcripts (services/extraction: rules plus NER).
 """
 
 import logging
@@ -14,7 +14,7 @@ from models.models import Case, Entity
 from schemas.schemas import (
     EntityResponse, EntityUpdate, NERExtractionRequest, NERExtractionResponse
 )
-from services.ner_service import ner_service
+from services.extraction import extraction_service
 from services.entity_provenance import entity_response
 from services.entity_store import ConcurrentExtractionError, TranscriptChangedError, store_extraction
 from services.transcript_versions import get_current_transcript
@@ -50,11 +50,13 @@ async def extract_entities(
     """
     Extract named entities from the current transcript version of a case.
 
-    Uses multilingual BERT to extract:
-    - Person names
+    Uses services/extraction (rules plus the English NER model) to extract:
+    - Person names (a self-identified name is marked ``self_identified``)
     - Locations
-    - Dates
-    - Incident description
+    - Dates (relative dates unresolved: no recording date is stored)
+    - Incident description (the transcript wording, Aadhaar-like numbers masked)
+    - In raw_entities only: amounts, phone numbers, vehicle registrations
+      and masked Aadhaar-like numbers
 
     The stored result records the exact transcript version it was made from
     (``source_transcript_id``) and when (``extracted_at``).
@@ -106,9 +108,12 @@ async def extract_entities(
     # transaction or snapshot is held open while it runs. Nothing is pending.
     db.rollback()
 
-    # Extract entities using NER service
+    # Extract (services/extraction). No recording date is stored for a case
+    # (uploads are files; consent and transcription times are not when the
+    # recording was made), so relative dates stay unresolved: the system
+    # date is never used in its place.
     try:
-        extracted = await ner_service.extract_entities(text=source_text, language=language)
+        extracted = await extraction_service.extract_entities(text=source_text, language=language)
     except Exception as e:
         raise internal_error(logger, "Entity extraction", e)
 

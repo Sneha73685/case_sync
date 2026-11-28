@@ -140,7 +140,7 @@ def test_extraction_text_is_refused_with_422_even_for_an_approved_case(
     so an approved case answers 422 too. Nothing runs and nothing changes;
     extraction without text is still refused by the approval lock (above).
     """
-    from services.ner_service import ner_service
+    from services.extraction import extraction_service
 
     calls = []
 
@@ -148,7 +148,7 @@ def test_extraction_text_is_refused_with_422_even_for_an_approved_case(
         calls.append(True)
         return {}
 
-    monkeypatch.setattr(ner_service, "extract_entities", recorder)
+    monkeypatch.setattr(extraction_service, "extract_entities", recorder)
     before = snapshot(db, approved_case.id)
 
     response = client.post(f"/api/ner/extract/{approved_case.id}", json={"text": text})
@@ -601,19 +601,19 @@ def test_generation_without_entities_says_what_is_missing(client, db, make_case)
 
 
 def test_failed_extraction_can_be_retried(client, db, make_case, monkeypatch):
-    from services.ner_service import ner_service
+    from services.extraction import extraction_service
 
     case = make_case(text="My name is Asha Verma.")
-    real_extract = ner_service.extract_entities
+    real_extract = extraction_service.extract_entities
 
     async def failing_extract(*args, **kwargs):
         raise RuntimeError("synthetic failure")
 
-    monkeypatch.setattr(ner_service, "extract_entities", failing_extract)
+    monkeypatch.setattr(extraction_service, "extract_entities", failing_extract)
     assert client.post(f"/api/ner/extract/{case.id}").status_code == 500
     assert db.query(Entity).filter(Entity.case_id == case.id).count() == 0
 
-    monkeypatch.setattr(ner_service, "extract_entities", real_extract)
+    monkeypatch.setattr(extraction_service, "extract_entities", real_extract)
     assert client.post(f"/api/ner/extract/{case.id}").status_code == 200
 
     # The case and its one transcript version are as they were

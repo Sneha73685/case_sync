@@ -38,7 +38,7 @@ import json, sys
 import main
 from fastapi.testclient import TestClient
 from core.config import settings
-from services.ner_service import ner_service
+from services.extraction.ner import pretrained_ner
 with TestClient(main.app) as c:
     r = c.get('/health')
 print(json.dumps({
@@ -46,7 +46,7 @@ print(json.dumps({
     'body': r.json(),
     'key_set': bool(settings.DEEPGRAM_API_KEY),
     'debug': settings.DEBUG,
-    'ner_loaded': ner_service.ner_pipeline is not None or ner_service._model_load_attempted,
+    'ner_loaded': pretrained_ner.ner_pipeline is not None or pretrained_ner._model_load_attempted,
     'transformers_imported': 'transformers' in sys.modules,
 }))
 """

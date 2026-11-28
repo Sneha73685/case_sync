@@ -2,11 +2,12 @@
 
 import asyncio
 
-from services.ner_service import NER_MIN_CONFIDENCE, ner_service
+from services.extraction import extraction_service
+from services.extraction.ner import NER_MIN_CONFIDENCE, pretrained_ner
 
 
 def extract(text, language="en"):
-    return asyncio.run(ner_service.extract_entities(text, language))
+    return asyncio.run(extraction_service.extract_entities(text, language))
 
 
 def test_missing_entities_are_not_filled_in():
@@ -80,7 +81,7 @@ def test_uncertain_model_output_is_recorded_but_not_promoted(monkeypatch):
             {"entity_group": "ORG", "word": "Lakeview", "start": 20, "end": 28, "score": 0.99},
         ]
 
-    monkeypatch.setattr(ner_service, "ner_pipeline", fake_pipeline)
+    monkeypatch.setattr(pretrained_ner, "ner_pipeline", fake_pipeline)
     result = extract(text)
 
     assert result["person_names"] == ["Asha Verma"]
@@ -94,7 +95,7 @@ def test_uncertain_model_output_is_recorded_but_not_promoted(monkeypatch):
 
 
 def test_extraction_works_without_the_model():
-    assert ner_service.ner_pipeline is None
+    assert pretrained_ner.ner_pipeline is None
     assert extract("My name is Asha Verma.")["person_names"] == ["Asha Verma"]
 
 
@@ -116,7 +117,7 @@ def reconstructing_pipeline(_text):
 
 
 def test_promoted_entities_are_exact_source_spans(monkeypatch):
-    monkeypatch.setattr(ner_service, "ner_pipeline", reconstructing_pipeline)
+    monkeypatch.setattr(pretrained_ner, "ner_pipeline", reconstructing_pipeline)
     result = extract(FIDELITY_TEXT)
 
     assert result["person_names"] == ["O'Brien-Rao"]
@@ -130,7 +131,7 @@ def test_promoted_entities_are_exact_source_spans(monkeypatch):
 
 
 def test_raw_entities_are_source_grounded(monkeypatch):
-    monkeypatch.setattr(ner_service, "ner_pipeline", reconstructing_pipeline)
+    monkeypatch.setattr(pretrained_ner, "ner_pipeline", reconstructing_pipeline)
     result = extract(FIDELITY_TEXT)
 
     model_entries = [raw for raw in result["raw_entities"] if raw["source"] == "model"]
@@ -157,7 +158,7 @@ def test_entities_with_missing_or_invalid_offsets_are_skipped(monkeypatch):
             {"entity_group": "PER", "word": "Asha Verma", "start": 0, "end": 10, "score": 0.99},      # valid
         ]
 
-    monkeypatch.setattr(ner_service, "ner_pipeline", bad_offsets_pipeline)
+    monkeypatch.setattr(pretrained_ner, "ner_pipeline", bad_offsets_pipeline)
     result = extract(text)
 
     assert result["person_names"] == ["Asha Verma"]
@@ -171,7 +172,7 @@ def test_span_inside_a_word_is_not_promoted(monkeypatch):
     def partial_pipeline(_text):
         return [{"entity_group": "PER", "word": "Dev", "start": 9, "end": 12, "score": 0.99}]
 
-    monkeypatch.setattr(ner_service, "ner_pipeline", partial_pipeline)
+    monkeypatch.setattr(pretrained_ner, "ner_pipeline", partial_pipeline)
     result = extract(text)
 
     assert result["person_names"] == []
@@ -185,7 +186,7 @@ def test_surrounding_whitespace_is_trimmed_without_altering_the_value(monkeypatc
     def padded_pipeline(_text):
         return [{"entity_group": "PER", "word": "asha verma", "start": 6, "end": 18, "score": 0.99}]
 
-    monkeypatch.setattr(ner_service, "ner_pipeline", padded_pipeline)
+    monkeypatch.setattr(pretrained_ner, "ner_pipeline", padded_pipeline)
     result = extract(text)
     entry = [raw for raw in result["raw_entities"] if raw["source"] == "model"][0]
 

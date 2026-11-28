@@ -11,7 +11,8 @@ Isolation guarantees (established before any application module is imported):
   cache folder under the temporary folder, and the Hugging Face Hub is
   offline, so no test loads or downloads a model. Tests that transcribe
   install the fake adapter (tests/asr_fakes.py). The real-model test is
-  marked ``slow`` and runs only with --run-slow (tests/test_asr_real_model.py).
+  marked ``slow`` and runs only with --run-slow (tests/test_asr_real_model.py;
+  the cached English NER model: tests/test_extraction_ner.py).
 """
 
 import os
@@ -58,7 +59,7 @@ def _isolation(monkeypatch):
     """Block outbound HTTP and the NER model download for every test."""
     import aiohttp
     from core.config import settings
-    from services.ner_service import ner_service
+    from services.extraction.ner import pretrained_ner
 
     # Hard stop if the app is somehow pointed at real data
     assert Path(settings.UPLOAD_DIR).is_relative_to(TEST_ROOT)
@@ -70,8 +71,8 @@ def _isolation(monkeypatch):
 
     monkeypatch.setattr(aiohttp, "ClientSession", _NetworkBlocked)
     # Regex-only extraction: never download/load the transformer model
-    monkeypatch.setattr(ner_service, "ner_pipeline", None)
-    monkeypatch.setattr(ner_service, "_model_load_attempted", True)
+    monkeypatch.setattr(pretrained_ner, "ner_pipeline", None)
+    monkeypatch.setattr(pretrained_ner, "_model_load_attempted", True)
     yield
 
 
@@ -134,14 +135,14 @@ STUB_PROBE_DURATION = 4.2
 def pytest_addoption(parser):
     parser.addoption(
         "--run-slow", action="store_true", default=False,
-        help="also run tests marked slow (the real local ASR model; needs it cached)",
+        help="also run tests marked slow (the real local ASR and NER models; need them cached)",
     )
 
 
 def pytest_collection_modifyitems(config, items):
     if config.getoption("--run-slow"):
         return
-    skip = pytest.mark.skip(reason="slow: run with --run-slow (real ASR model, see tests/test_asr_real_model.py)")
+    skip = pytest.mark.skip(reason="slow: run with --run-slow (real local model; needs it cached)")
     for item in items:
         if "slow" in item.keywords:
             item.add_marker(skip)
@@ -150,7 +151,7 @@ def pytest_collection_modifyitems(config, items):
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",
-        "slow: needs the real local ASR model (cached); skipped unless --run-slow",
+        "slow: needs a real local model (ASR or NER, cached); skipped unless --run-slow",
     )
     config.addinivalue_line(
         "markers",

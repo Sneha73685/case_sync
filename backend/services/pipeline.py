@@ -29,8 +29,9 @@ Background processing of a case's recording (C6).
   output) with its timed segments and words, stored in the same
   transaction as the move to ``extracting``. An existing version 1 is never
   replaced.
-- Extraction calls the existing services.ner_service in a worker thread
-  (the model blocks), and stores the result through
+- Extraction calls services.extraction (C10) in a worker thread (the
+  model blocks), without a recording date (none is stored, so relative
+  dates stay unresolved), and stores the result through
   services.entity_store.store_extraction, linked to the transcript version
   it was made from, in the same transaction as the move to ``ready``. The
   result is a suggestion for the officer, like a manual extraction.
@@ -71,7 +72,7 @@ from services.audio import (
 from services.case_files import AUDIO_EXTENSIONS, audio_path_for_case, converted_audio_path
 from services.case_status import is_approved
 from services.entity_store import ConcurrentExtractionError, TranscriptChangedError, store_extraction
-from services.ner_service import ner_service
+from services.extraction import extraction_service
 from services.transcript_versions import (
     case_language_for, get_current_transcript, get_first_transcript_version,
     new_original_transcript,
@@ -389,7 +390,7 @@ async def _converted_recording(case_id: UUID, original: str) -> Tuple[Optional[s
 
 def _run_extraction(text: str, language: str) -> Dict[str, Any]:
     """Worker-thread body: the extraction service's coroutine on its own event loop."""
-    return asyncio.run(ner_service.extract_entities(text=text, language=language))
+    return asyncio.run(extraction_service.extract_entities(text=text, language=language))
 
 
 async def _extract(case_id: UUID) -> Optional[str]:

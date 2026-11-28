@@ -26,7 +26,7 @@ from services.pipeline import (
 )
 from asr_fakes import install_fake_asr
 from services.asr.errors import ASR_ERROR_CLASSES, AsrTimeoutError
-from services.ner_service import ner_service
+from services.extraction import extraction_service
 
 STATEMENT = "My name is Asha Verma. It happened near Lakeview Market."
 SECRET = "provider-secret-text-zq81"
@@ -130,7 +130,7 @@ def fakes(monkeypatch):
         return extraction_result(text)
 
     install_fake_asr(monkeypatch, transcribe)
-    monkeypatch.setattr(ner_service, "extract_entities", extract)
+    monkeypatch.setattr(extraction_service, "extract_entities", extract)
     return record, behaviour
 
 

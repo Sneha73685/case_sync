@@ -27,6 +27,7 @@ from sqlalchemy.orm import sessionmaker
 
 from migration_support import (
     APP_TABLES, BACKEND_DIR, BASELINE, INTAKE_TRIGGERS, SEGMENT_TRIGGERS, OFFICER_TRIGGERS, PEOPLE_TRIGGERS, PROVENANCE, TRANSCRIPT_VERSIONS,
+    REVIEW_TRIGGERS,
     config, connect, grant_deletion_permit, objects, revision, schema, without_version_table,
 )
 
@@ -65,8 +66,14 @@ ADDED_COLUMN_DDL = (", rejected_by VARCHAR(255), rejection_reason TEXT, approved
                     "rejected_by_officer_id UUID, \n\tPRIMARY KEY (id)")
 
 
+# The entities column 0013_extractor_version adds, as SQLite and as create_all() write it
+ENTITY_ADDED_COLUMN_DDL = (" DATETIME, extractor_version VARCHAR(32), \n\tPRIMARY KEY (id)",
+                           " DATETIME, \n\textractor_version VARCHAR(32), \n\tPRIMARY KEY (id)")
+
+
 def _as_created(ddl):
-    """DDL with the columns 0006-0009 added spaced as create_all() writes them; nothing else changes."""
+    """DDL with the columns 0006-0009 and 0013 added spaced as create_all() writes them; nothing else changes."""
+    ddl = ddl.replace(*ENTITY_ADDED_COLUMN_DDL)
     return ddl.replace(ADDED_COLUMN_DDL, ", \n\trejected_by VARCHAR(255), "
                                          "\n\trejection_reason TEXT, "
                                          "\n\tapproved_at DATETIME, "
@@ -257,6 +264,7 @@ def test_entities_table_has_the_approved_columns_and_constraints(head):
         ("updated_at", "DATETIME", False),
         ("source_transcript_id", "NUMERIC", True),
         ("extracted_at", "DATETIME", True),
+        ("extractor_version", "VARCHAR(32)", True),  # 0013_extractor_version
     ]
     assert table["foreign_keys"] == [
         (("case_id",), "cases", ("id",), "CASCADE"),
@@ -961,7 +969,7 @@ def test_deleting_a_case_with_provenance_removes_it_and_nothing_else(orm):
     assert _case_rows(orm, kept) == kept_before
     assert orm.execute(text("PRAGMA foreign_key_check")).fetchall() == []
     assert {row[0] for row in orm.execute(text(
-        "SELECT name FROM sqlite_master WHERE type = 'trigger'"))} == TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS | SEGMENT_TRIGGERS
+        "SELECT name FROM sqlite_master WHERE type = 'trigger'"))} == TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS | SEGMENT_TRIGGERS | REVIEW_TRIGGERS
 
     # Provenance was never set to NULL on the way: the session issued no
     # UPDATE at all, and deleted the referring rows before the versions.

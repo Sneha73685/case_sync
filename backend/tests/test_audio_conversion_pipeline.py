@@ -32,7 +32,7 @@ from services.audio import (
     is_valid_converted,
 )
 from services.case_files import STAGED_SUFFIX, converted_audio_path, find_case_files
-from services.ner_service import ner_service
+from services.extraction import extraction_service
 from services.pipeline import (
     AUDIO_CONVERSION_FAILED, AUDIO_CONVERSION_TIMEOUT, AUDIO_MISSING, AUDIO_TOOLS_UNAVAILABLE,
     PROCESSING_ERROR_MESSAGES, mark_queued, process_case, stored_audio_path,
@@ -102,7 +102,7 @@ def fakes(monkeypatch):
                 "raw_entities": []}
 
     install_fake_asr(monkeypatch, transcribe)
-    monkeypatch.setattr(ner_service, "extract_entities", extract)
+    monkeypatch.setattr(extraction_service, "extract_entities", extract)
     return seen
 
 

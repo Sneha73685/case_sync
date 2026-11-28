@@ -19,6 +19,11 @@ Tables:
 - CasePersonRole: A role an officer assigned to a case person
 - Officer: An authorised officer who can sign in (0009_officer_auth)
 - OfficerSession: A signed-in session, stored by token hash only
+- FieldDecision: One officer decision on one IIF-I field, append-only
+  (0014_field_review)
+- FIRSnapshot: The approved, hashed snapshot of a case's fields; one per
+  case, immutable (0014_field_review)
+- AuditEvent: One audited action, append-only (0014_field_review)
 """
 
 import uuid
@@ -267,6 +272,22 @@ class Case(Base):
         "CasePerson",
         back_populates="case",
         order_by="CasePerson.created_at",
+        cascade="all, delete-orphan"
+    )
+    # Field review (0014_field_review). Declared so that deleting the case
+    # deletes them before its transcript versions, which they refer to with
+    # ON DELETE RESTRICT (their delete triggers allow it under the case's
+    # deletion permit). Audit events are not related: they outlive the case.
+    field_decisions = relationship(
+        "FieldDecision",
+        back_populates="case",
+        order_by="(FieldDecision.field_id, FieldDecision.revision)",
+        cascade="all, delete-orphan"
+    )
+    fir_snapshot = relationship(
+        "FIRSnapshot",
+        back_populates="case",
+        uselist=False,
         cascade="all, delete-orphan"
     )
 
@@ -809,6 +830,15 @@ class Entity(Base):
         nullable=True,
         comment="UTC time the extraction finished and its result was prepared "
                 "for storage (not the commit time); NULL = unknown"
+    )
+    # Which extractor produced the stored extraction (0013_extractor_version):
+    # services/extraction/service.EXTRACTOR_VERSION, written only with a
+    # stored extraction result, in the same transaction. NULL = unknown
+    # (every row stored before the column existed); never filled in later.
+    extractor_version = Column(
+        String(32),
+        nullable=True,
+        comment="Extractor that produced the stored extraction; NULL = unknown"
     )
 
     # Relationship back to case
@@ -1389,3 +1419,408 @@ CASE_TRIGGERS = {
 
 for _trigger in CASE_TRIGGERS.values():
     event.listen(Case.__table__, "after_create", DDL(_trigger).execute_if(dialect="sqlite"))
+
+
+# ============== Field review and approval (0014_field_review) ==============
+
+# The decisions an officer can record on one IIF-I field (C12).
+FIELD_DECISION_ACTIONS = ("accept", "edit", "not_stated", "choose", "manual", "reconfirm")
+# The actions that record a value (a not_stated decision records none; a
+# reconfirmation repeats the decision it reconfirms, with or without one).
+FIELD_DECISION_VALUE_ACTIONS = ("accept", "edit", "choose", "manual")
+# The only field whose decision records whether the phone owner was confirmed
+PHONE_FIELD_ID = "IIF1.06H.INF_TEL_NO"
+
+
+class ImmutableRecordError(RuntimeError):
+    """A field decision, approved snapshot or audit event cannot be changed."""
+
+
+class FieldDecision(Base):
+    """
+    One officer decision on one IIF-I field of a case. Append-only: a new
+    decision on the same field is a new row with the next ``revision``
+    (1, 2, 3 ...); the field's current decision is its highest revision.
+
+    ``ai_field`` is the field as C11 assembly gave it when the decision was
+    made (status, candidates, evidence, warnings), kept apart from the
+    officer's ``value`` and ``evidence``. ``evidence`` is {start, end, quote}
+    in the text of ``source_transcript_id``, and its quote is exactly that
+    text[start:end] (trigger ``field_decisions_evidence_matches_transcript``).
+    No decision can be added once the case has an approved snapshot.
+
+    The officer is the signed-in officer, set by the server from the session.
+    Nothing here may hold an unmasked Aadhaar-like number; the service that
+    records decisions refuses one.
+    """
+    __tablename__ = "field_decisions"
+    __table_args__ = (
+        UniqueConstraint("case_id", "field_id", "revision",
+                         name="uq_field_decisions_case_id_field_id_revision"),
+        # The source version must be a version of this same case.
+        ForeignKeyConstraint(
+            ["case_id", "source_transcript_id"],
+            ["transcripts.case_id", "transcripts.id"],
+            name="fk_field_decisions_source_transcript",
+            ondelete="RESTRICT"),
+        ForeignKeyConstraint(["decided_by_officer_id"], ["officers.id"],
+                             name="fk_field_decisions_officer", ondelete="RESTRICT"),
+        CheckConstraint("revision >= 1", name="ck_field_decisions_revision_positive"),
+        CheckConstraint("length(field_id) BETWEEN 1 AND 64", name="ck_field_decisions_field_id_valid"),
+        CheckConstraint(
+            "action IN ('accept', 'edit', 'not_stated', 'choose', 'manual', 'reconfirm')",
+            name="ck_field_decisions_action_valid"),
+        CheckConstraint(
+            "action NOT IN ('accept', 'edit', 'choose', 'manual') OR value IS NOT NULL",
+            name="ck_field_decisions_value_present"),
+        CheckConstraint(
+            "action <> 'not_stated' OR (value IS NULL AND evidence IS NULL)",
+            name="ck_field_decisions_not_stated_has_no_value"),
+        CheckConstraint(
+            "action NOT IN ('edit', 'choose') OR length(trim(COALESCE(reason, ''))) > 0",
+            name="ck_field_decisions_reason_required"),
+        CheckConstraint(
+            "action <> 'not_stated' OR json_array_length(ai_field, '$.candidates') = 0 "
+            "OR length(trim(COALESCE(reason, ''))) > 0",
+            name="ck_field_decisions_not_stated_reason"),
+        CheckConstraint(
+            "json_valid(ai_field) AND json_type(ai_field) = 'object' "
+            "AND COALESCE(json_type(ai_field, '$.candidates'), '') = 'array'",
+            name="ck_field_decisions_ai_field_object"),
+        CheckConstraint(
+            "evidence IS NULL OR COALESCE(json_valid(evidence) "
+            "AND json_type(evidence) = 'object' "
+            "AND json_type(evidence, '$.start') = 'integer' "
+            "AND json_type(evidence, '$.end') = 'integer' "
+            "AND json_type(evidence, '$.quote') = 'text' "
+            "AND json_extract(evidence, '$.start') >= 0 "
+            "AND json_extract(evidence, '$.end') > json_extract(evidence, '$.start'), 0)",
+            name="ck_field_decisions_evidence_shape"),
+        CheckConstraint(
+            "phone_owner_confirmed IS NULL "
+            "OR (phone_owner_confirmed IN (0, 1) AND field_id = 'IIF1.06H.INF_TEL_NO')",
+            name="ck_field_decisions_phone_owner_confirmed"),
+        Index("ix_field_decisions_case_id", "case_id"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    case_id = Column(UUID(as_uuid=True), ForeignKey("cases.id", name="fk_field_decisions_case_id",
+                                                    ondelete="CASCADE"), nullable=False)
+    field_id = Column(String(64), nullable=False, comment="IIF-I catalogue field id (services/assemble.py)")
+    revision = Column(Integer, nullable=False, comment="1, 2, 3 ... per case and field; the highest is current")
+    action = Column(String(16), nullable=False,
+                    comment="accept, edit, not_stated, choose, manual or reconfirm")
+    value = Column(JSON(none_as_null=True), nullable=True,
+                   comment="The officer's value; NULL for not_stated")
+    evidence = Column(JSON(none_as_null=True), nullable=True,
+                      comment="{start, end, quote}: quote = source transcript text[start:end]; NULL = none")
+    source_transcript_id = Column(UUID(as_uuid=True), nullable=False,
+                                  comment="Transcript version the decision was made against")
+    extractor_version = Column(String(32), nullable=False,
+                               comment="Extractor of the extraction assembled for the decision")
+    ai_field = Column(JSON, nullable=False,
+                      comment="The field as assembly gave it at decision time (AI candidates and evidence)")
+    reason = Column(Text, nullable=True, comment="Officer's reason; required for edit and choose")
+    phone_owner_confirmed = Column(Boolean, nullable=True,
+                                   comment="Telephone field only: the officer confirmed whose number it is")
+    decided_by_officer_id = Column(UUID(as_uuid=True), nullable=False,
+                                   comment="Signed-in officer who made the decision")
+    decided_at = Column(DateTime, nullable=False, default=utc_now, comment="Server time (UTC)")
+
+    case = relationship("Case", back_populates="field_decisions")
+    # One direction only, not view-only: see Entity.source_transcript.
+    source_transcript = relationship(
+        "Transcript",
+        primaryjoin="FieldDecision.source_transcript_id == Transcript.id",
+        foreign_keys=[source_transcript_id]
+    )
+    decided_by = relationship("Officer", foreign_keys=[decided_by_officer_id])
+
+    def __repr__(self):
+        # Never the value, evidence or reason.
+        return (f"<FieldDecision(id={self.id}, case_id={self.case_id}, field_id={self.field_id}, "
+                f"revision={self.revision}, action={self.action})>")
+
+
+class FIRSnapshot(Base):
+    """
+    The approved fields of a case: one per case, written once by approval
+    and never changed.
+
+    ``payload`` is the canonical JSON text of the snapshot (keys sorted,
+    compact separators, UTF-8, strings NFC) and ``content_sha256`` the
+    SHA-256 of exactly that text, so the hash can be checked against the
+    stored payload at any time. The approver and the approval time are
+    columns, not part of the hashed content.
+    """
+    __tablename__ = "fir_snapshots"
+    __table_args__ = (
+        UniqueConstraint("case_id", name="uq_fir_snapshots_case_id"),
+        ForeignKeyConstraint(
+            ["case_id", "source_transcript_id"],
+            ["transcripts.case_id", "transcripts.id"],
+            name="fk_fir_snapshots_source_transcript",
+            ondelete="RESTRICT"),
+        ForeignKeyConstraint(["approved_by_officer_id"], ["officers.id"],
+                             name="fk_fir_snapshots_officer", ondelete="RESTRICT"),
+        CheckConstraint("json_valid(payload) AND json_type(payload) = 'object'",
+                        name="ck_fir_snapshots_payload_object"),
+        CheckConstraint(
+            "length(content_sha256) = 64 AND content_sha256 NOT GLOB '*[^0-9a-f]*'",
+            name="ck_fir_snapshots_content_sha256_valid"),
+        CheckConstraint("length(catalogue_version) BETWEEN 1 AND 32",
+                        name="ck_fir_snapshots_catalogue_version_valid"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    case_id = Column(UUID(as_uuid=True), ForeignKey("cases.id", name="fk_fir_snapshots_case_id",
+                                                    ondelete="CASCADE"), nullable=False)
+    payload = Column(Text, nullable=False, comment="Canonical JSON text of the approved fields")
+    content_sha256 = Column(String(64), nullable=False, comment="SHA-256 (hex) of payload")
+    source_transcript_id = Column(UUID(as_uuid=True), nullable=False,
+                                  comment="Transcript version the approved fields rest on")
+    extractor_version = Column(String(32), nullable=False,
+                               comment="Extractor of the extraction the fields were assembled from")
+    catalogue_version = Column(String(32), nullable=False, comment="Version of the IIF-I field catalogue")
+    approved_by_officer_id = Column(UUID(as_uuid=True), nullable=False,
+                                    comment="Signed-in officer who approved")
+    approved_at = Column(DateTime, nullable=False, default=utc_now, comment="Server time (UTC)")
+
+    case = relationship("Case", back_populates="fir_snapshot")
+    # One direction only, not view-only: see Entity.source_transcript.
+    source_transcript = relationship(
+        "Transcript",
+        primaryjoin="FIRSnapshot.source_transcript_id == Transcript.id",
+        foreign_keys=[source_transcript_id]
+    )
+    approved_by = relationship("Officer", foreign_keys=[approved_by_officer_id])
+
+    def __repr__(self):
+        # Never the payload.
+        return f"<FIRSnapshot(id={self.id}, case_id={self.case_id}, sha256={self.content_sha256})>"
+
+
+class AuditEvent(Base):
+    """
+    One audited action (services/audit.py, which writes it in the same
+    transaction as the action). Append-only: never updated or deleted.
+
+    ``case_id`` and ``decision_id`` have no foreign key, so the history
+    survives the deletion of its case. ``details`` holds whitelisted
+    metadata only: never a field value, transcript text, evidence quote,
+    reason text or Aadhaar-like number.
+    """
+    __tablename__ = "audit_events"
+    __table_args__ = (
+        ForeignKeyConstraint(["officer_id"], ["officers.id"],
+                             name="fk_audit_events_officer", ondelete="RESTRICT"),
+        CheckConstraint(
+            "length(action) BETWEEN 3 AND 48 AND action GLOB '[a-z]*.[a-z]*' "
+            "AND action NOT GLOB '*[^a-z._]*'",
+            name="ck_audit_events_action_valid"),
+        CheckConstraint("field_id IS NULL OR length(field_id) BETWEEN 1 AND 64",
+                        name="ck_audit_events_field_id_valid"),
+        CheckConstraint("json_valid(details) AND json_type(details) = 'object'",
+                        name="ck_audit_events_details_object"),
+        Index("ix_audit_events_case_id", "case_id"),
+        Index("ix_audit_events_occurred_at", "occurred_at"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    occurred_at = Column(DateTime, nullable=False, default=utc_now, comment="Server time (UTC)")
+    officer_id = Column(UUID(as_uuid=True), nullable=False, comment="Signed-in officer who acted")
+    case_id = Column(UUID(as_uuid=True), nullable=True,
+                     comment="Case acted on; no foreign key, so the event outlives the case")
+    action = Column(String(48), nullable=False, comment="What was done, e.g. field.accept")
+    field_id = Column(String(64), nullable=True, comment="IIF-I field id, when the action is on one")
+    decision_id = Column(UUID(as_uuid=True), nullable=True,
+                         comment="The field decision recorded, if any; no foreign key")
+    details = Column(JSON, nullable=False, default=dict,
+                     comment="Whitelisted metadata only (services/audit.py)")
+
+    officer = relationship("Officer", foreign_keys=[officer_id])
+
+    def __repr__(self):
+        return f"<AuditEvent(id={self.id}, action={self.action}, case_id={self.case_id})>"
+
+
+@event.listens_for(FieldDecision, "before_update")
+@event.listens_for(FIRSnapshot, "before_update")
+@event.listens_for(AuditEvent, "before_update")
+def _reject_review_record_update(_mapper, _connection, target):
+    """Application-level immutability; the triggers below are the database-level one."""
+    if object_session(target).is_modified(target, include_collections=False):
+        raise ImmutableRecordError(
+            f"{type(target).__name__} rows are append-only and cannot be changed."
+        )
+
+
+# Database-level safeguards (SQLite). Migration 0014_field_review creates the
+# same triggers; a test keeps the definitions identical.
+FIELD_DECISION_TRIGGER_NO_UPDATE = """\
+CREATE TRIGGER field_decisions_reject_update
+BEFORE UPDATE ON field_decisions
+BEGIN
+    SELECT RAISE(ABORT, 'field decisions are append-only');
+END"""
+
+# INSERT OR REPLACE would swap a stored decision out without an UPDATE (see
+# transcripts_reject_replace).
+FIELD_DECISION_TRIGGER_NO_REPLACE = """\
+CREATE TRIGGER field_decisions_reject_replace
+BEFORE INSERT ON field_decisions
+WHEN EXISTS (
+    SELECT 1 FROM field_decisions AS existing
+    WHERE existing.id = NEW.id
+       OR (existing.case_id = NEW.case_id
+           AND existing.field_id = NEW.field_id
+           AND existing.revision = NEW.revision)
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'field decisions are append-only: an existing decision cannot be replaced');
+END"""
+
+# Revisions of one field are 1, 2, 3 ... with no gap: a decision can only be
+# the next one.
+FIELD_DECISION_TRIGGER_NEXT_REVISION = """\
+CREATE TRIGGER field_decisions_next_revision
+BEFORE INSERT ON field_decisions
+WHEN NEW.revision <> 1 + COALESCE((
+    SELECT MAX(existing.revision) FROM field_decisions AS existing
+    WHERE existing.case_id = NEW.case_id AND existing.field_id = NEW.field_id
+ ), 0)
+BEGIN
+    SELECT RAISE(ABORT, 'a field decision must be the next revision of its field');
+END"""
+
+# Approval locks the fields: no decision once the case has a snapshot.
+FIELD_DECISION_TRIGGER_NOT_AFTER_APPROVAL = """\
+CREATE TRIGGER field_decisions_reject_after_approval
+BEFORE INSERT ON field_decisions
+WHEN EXISTS (
+    SELECT 1 FROM fir_snapshots AS snapshot
+    WHERE snapshot.case_id = NEW.case_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'the case is approved: its field decisions cannot be changed');
+END"""
+
+# The C11 invariant, for decisions: evidence quotes the source version exactly
+# (SQLite's substr counts characters, as Python string indexes do).
+FIELD_DECISION_TRIGGER_EVIDENCE_MATCHES = """\
+CREATE TRIGGER field_decisions_evidence_matches_transcript
+BEFORE INSERT ON field_decisions
+WHEN NEW.evidence IS NOT NULL
+ AND NOT EXISTS (
+    SELECT 1 FROM transcripts AS version
+    WHERE version.id = NEW.source_transcript_id
+      AND version.case_id = NEW.case_id
+      AND json_extract(NEW.evidence, '$.end') <= length(version.text)
+      AND substr(version.text,
+                 json_extract(NEW.evidence, '$.start') + 1,
+                 json_extract(NEW.evidence, '$.end') - json_extract(NEW.evidence, '$.start'))
+          = json_extract(NEW.evidence, '$.quote')
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'field decision evidence must be the exact text of its transcript version');
+END"""
+
+# A decision disappears only with its case: by the ON DELETE CASCADE (run
+# after the case row is gone) or while the case is being deleted (a permit).
+FIELD_DECISION_TRIGGER_NO_DELETE = """\
+CREATE TRIGGER field_decisions_reject_delete
+BEFORE DELETE ON field_decisions
+WHEN EXISTS (
+    SELECT 1 FROM cases AS owner
+    WHERE owner.id = OLD.case_id
+ )
+ AND NOT EXISTS (
+    SELECT 1 FROM transcript_deletion_permits AS permit
+    WHERE permit.case_id = OLD.case_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'field decisions are append-only: a decision cannot be deleted while its case exists');
+END"""
+
+FIR_SNAPSHOT_TRIGGER_NO_UPDATE = """\
+CREATE TRIGGER fir_snapshots_reject_update
+BEFORE UPDATE ON fir_snapshots
+BEGIN
+    SELECT RAISE(ABORT, 'an approved snapshot is immutable');
+END"""
+
+FIR_SNAPSHOT_TRIGGER_NO_REPLACE = """\
+CREATE TRIGGER fir_snapshots_reject_replace
+BEFORE INSERT ON fir_snapshots
+WHEN EXISTS (
+    SELECT 1 FROM fir_snapshots AS existing
+    WHERE existing.id = NEW.id OR existing.case_id = NEW.case_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'an approved snapshot is immutable: the case already has one');
+END"""
+
+FIR_SNAPSHOT_TRIGGER_NO_DELETE = """\
+CREATE TRIGGER fir_snapshots_reject_delete
+BEFORE DELETE ON fir_snapshots
+WHEN EXISTS (
+    SELECT 1 FROM cases AS owner
+    WHERE owner.id = OLD.case_id
+ )
+ AND NOT EXISTS (
+    SELECT 1 FROM transcript_deletion_permits AS permit
+    WHERE permit.case_id = OLD.case_id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'an approved snapshot cannot be deleted while its case exists');
+END"""
+
+AUDIT_TRIGGER_NO_UPDATE = """\
+CREATE TRIGGER audit_events_reject_update
+BEFORE UPDATE ON audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'audit events are append-only');
+END"""
+
+AUDIT_TRIGGER_NO_DELETE = """\
+CREATE TRIGGER audit_events_reject_delete
+BEFORE DELETE ON audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'audit events are append-only');
+END"""
+
+AUDIT_TRIGGER_NO_REPLACE = """\
+CREATE TRIGGER audit_events_reject_replace
+BEFORE INSERT ON audit_events
+WHEN EXISTS (
+    SELECT 1 FROM audit_events AS existing
+    WHERE existing.id = NEW.id
+ )
+BEGIN
+    SELECT RAISE(ABORT, 'audit events are append-only: an existing event cannot be replaced');
+END"""
+
+FIELD_DECISION_TRIGGERS = {
+    "field_decisions_reject_update": FIELD_DECISION_TRIGGER_NO_UPDATE,
+    "field_decisions_reject_replace": FIELD_DECISION_TRIGGER_NO_REPLACE,
+    "field_decisions_next_revision": FIELD_DECISION_TRIGGER_NEXT_REVISION,
+    "field_decisions_reject_after_approval": FIELD_DECISION_TRIGGER_NOT_AFTER_APPROVAL,
+    "field_decisions_evidence_matches_transcript": FIELD_DECISION_TRIGGER_EVIDENCE_MATCHES,
+    "field_decisions_reject_delete": FIELD_DECISION_TRIGGER_NO_DELETE,
+}
+FIR_SNAPSHOT_TRIGGERS = {
+    "fir_snapshots_reject_update": FIR_SNAPSHOT_TRIGGER_NO_UPDATE,
+    "fir_snapshots_reject_replace": FIR_SNAPSHOT_TRIGGER_NO_REPLACE,
+    "fir_snapshots_reject_delete": FIR_SNAPSHOT_TRIGGER_NO_DELETE,
+}
+AUDIT_TRIGGERS = {
+    "audit_events_reject_update": AUDIT_TRIGGER_NO_UPDATE,
+    "audit_events_reject_delete": AUDIT_TRIGGER_NO_DELETE,
+    "audit_events_reject_replace": AUDIT_TRIGGER_NO_REPLACE,
+}
+
+for _table, _triggers in ((FieldDecision.__table__, FIELD_DECISION_TRIGGERS),
+                          (FIRSnapshot.__table__, FIR_SNAPSHOT_TRIGGERS),
+                          (AuditEvent.__table__, AUDIT_TRIGGERS)):
+    for _trigger in _triggers.values():
+        event.listen(_table, "after_create", DDL(_trigger).execute_if(dialect="sqlite"))

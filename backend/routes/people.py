@@ -192,7 +192,7 @@ async def import_extracted_people(
       (add that person with the officer-added operation instead).
     - One person per imported entry, in order. Nothing decides that two
       people are one person. The extraction itself already lists identical
-      names once (services/ner_service.py, known limitation): two people
+      names once (services/extraction/service.py, known limitation): two people
       with the same name cannot both be imported as EXTRACTED.
     - No role and no confirmation is set.
     - Idempotent per transcript version: once EXTRACTED people exist for the

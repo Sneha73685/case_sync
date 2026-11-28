@@ -634,12 +634,12 @@ def test_failure_at_commit_keeps_the_case(client, db, registered, asr, monkeypat
 
 def _fail_extraction(monkeypatch):
     """Make the stage after the transcript was committed fail."""
-    from services.ner_service import ner_service
+    from services.extraction import extraction_service
 
     async def failing_extract(text, language="en"):
         raise RuntimeError("synthetic failure after the transcript was stored")
 
-    monkeypatch.setattr(ner_service, "extract_entities", failing_extract)
+    monkeypatch.setattr(extraction_service, "extract_entities", failing_extract)
 
 
 def test_failure_after_the_transcript_is_stored_keeps_it_and_the_recording(

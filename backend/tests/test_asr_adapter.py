@@ -45,7 +45,7 @@ from services.asr.errors import (
 )
 from services.asr.local_whisper import DECODING, MODEL_REPO, MODEL_REVISION, FasterWhisperAdapter
 from services.case_files import delete_case_and_files
-from services.ner_service import ner_service
+from services.extraction import extraction_service
 from services.pipeline import mark_queued, process_case, transcription_language
 from services.transcript_versions import build_asr_metadata, new_original_transcript
 
@@ -1060,7 +1060,7 @@ def new_queued_case(monkeypatch):
     async def extract(text, language="en"):
         return {"person_names": [], "locations": [], "dates": [], "incident": text, "raw_entities": []}
 
-    monkeypatch.setattr(ner_service, "extract_entities", extract)
+    monkeypatch.setattr(extraction_service, "extract_entities", extract)
     yield make
     from services.case_files import delete_case_and_files
     with SessionLocal() as session:

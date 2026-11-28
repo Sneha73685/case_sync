@@ -616,12 +616,12 @@ def temp_files() -> list:
 def assert_isolation_active():
     """The autouse network and model-download blocks from conftest are in force."""
     import aiohttp
-    from services.ner_service import ner_service
+    from services.extraction.ner import pretrained_ner
 
     with pytest.raises(AssertionError, match="Network access attempted"):
         aiohttp.ClientSession()
-    assert ner_service.ner_pipeline is None
-    assert ner_service._model_load_attempted is True
+    assert pretrained_ner.ner_pipeline is None
+    assert pretrained_ner._model_load_attempted is True
 
 
 @pytest.fixture()

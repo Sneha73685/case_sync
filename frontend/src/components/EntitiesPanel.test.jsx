@@ -160,6 +160,24 @@ describe("read-only states", () => {
     renderPanel({ initial: stored({ is_stale: true }) });
     expect(screen.getByTestId("incident-comparison").textContent).toMatch(/Cannot be compared/);
   });
+
+  it("presents masked Aadhaar-like numbers as masking, not as a difference", () => {
+    const source = `${TEXT} Aadhaar 2345 6789 0123, UID 987654321098.`;
+    const view = renderPanel({
+      initial: stored({ incident: `${TEXT} Aadhaar XXXX XXXX 0123, UID XXXXXXXX1098.` }),
+      transcript: { ...transcript, text: source },
+    });
+    const note = screen.getByTestId("incident-comparison").textContent;
+    expect(note).toMatch(/Same as transcript version 1, except Aadhaar-like numbers, which are masked\./);
+    expect(note).not.toMatch(/Differs/);
+    view.unmount();
+
+    renderPanel({
+      initial: stored({ incident: `${TEXT} Aadhaar XXXX XXXX 0123, UID changed.` }),
+      transcript: { ...transcript, text: source },
+    });
+    expect(screen.getByTestId("incident-comparison").textContent).toMatch(/Differs from the text of transcript version 1/);
+  });
 });
 
 describe("editing", () => {

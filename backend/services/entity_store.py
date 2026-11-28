@@ -6,7 +6,8 @@ One implementation, used by the officer's extraction route
 background processing pipeline (services/pipeline.py).
 
 A result is stored with its provenance (the transcript version it was made
-from, and when), and only if that version is still the current one.
+from, when, and which extractor made it), and only if that version is
+still the current one.
 """
 
 from datetime import datetime
@@ -65,6 +66,12 @@ def store_extraction(db: Session, case_id: UUID, source_id: UUID, extracted: dic
         entity.raw_entities = extracted.get('raw_entities', [])
         entity.source_transcript_id = source_id
         entity.extracted_at = extracted_at
+        # Which extractor made this result, as the result itself says
+        # (services/extraction EXTRACTOR_VERSION); a result that does not
+        # say clears it. Part of the same flush and commit as everything
+        # above, so a refused or rolled-back store marks nothing.
+        version = extracted.get('extractor_version')
+        entity.extractor_version = version if isinstance(version, str) and 0 < len(version) <= 32 else None
 
         db.flush()
 

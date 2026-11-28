@@ -23,7 +23,9 @@ OFFICER_AUTH = "0009_officer_auth"
 PROCESSING_STATUS = "0010_processing_status"
 UPLOAD_INTAKE = "0011_upload_intake"
 TRANSCRIPT_SEGMENTS = "0012_transcript_segments"
-HEAD = TRANSCRIPT_SEGMENTS  # the newest revision; update when one is added
+EXTRACTOR_VERSION = "0013_extractor_version"
+FIELD_REVIEW = "0014_field_review"
+HEAD = FIELD_REVIEW  # the newest revision; update when one is added
 APP_TABLES = {"cases", "transcripts", "entities", "fir_drafts"}  # the baseline tables
 PEOPLE_TABLES = {"case_people", "case_person_roles"}  # added by 0005_case_people
 PEOPLE_TRIGGERS = {"case_people_reject_provenance_update"}  # added by 0005_case_people
@@ -47,6 +49,25 @@ SEGMENT_TRIGGERS = {  # added by 0012_transcript_segments
     "transcript_segments_match_version",
     "transcript_segments_reject_delete",
     "transcripts_reject_delete",  # on transcripts: no version deleted while its case exists
+}
+REVIEW_TABLES = {  # added by 0014_field_review
+    "field_decisions",
+    "fir_snapshots",
+    "audit_events",
+}
+REVIEW_TRIGGERS = {  # added by 0014_field_review
+    "field_decisions_reject_update",
+    "field_decisions_reject_replace",
+    "field_decisions_next_revision",
+    "field_decisions_reject_after_approval",
+    "field_decisions_evidence_matches_transcript",
+    "field_decisions_reject_delete",
+    "fir_snapshots_reject_update",
+    "fir_snapshots_reject_replace",
+    "fir_snapshots_reject_delete",
+    "audit_events_reject_update",
+    "audit_events_reject_delete",
+    "audit_events_reject_replace",
 }
 
 # The schema every installation had before migrations were introduced:

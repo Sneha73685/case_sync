@@ -12,6 +12,8 @@ import uuid
 
 import pytest
 from alembic import command
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
@@ -82,9 +84,12 @@ def at_0011(tmp_path):
 
 # --- Revision --------------------------------------------------------------------------
 
-def test_revision_follows_0011_is_head_and_fits_the_version_table():
+def test_revision_follows_0011_and_fits_the_version_table():
     module = _migration_module()
-    assert module.revision == TRANSCRIPT_SEGMENTS == HEAD
+    assert module.revision == TRANSCRIPT_SEGMENTS
+    # 0013_extractor_version follows it (test_extractor_version_migration.py)
+    script = ScriptDirectory.from_config(Config(str(BACKEND_DIR / "alembic.ini")))
+    assert script.get_revision("0013_extractor_version").down_revision == TRANSCRIPT_SEGMENTS
     assert module.down_revision == UPLOAD_INTAKE
     assert len(module.revision) <= 32
 

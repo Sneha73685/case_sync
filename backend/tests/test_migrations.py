@@ -16,7 +16,8 @@ from sqlalchemy import create_engine, inspect, text
 
 from migration_support import (
     APP_TABLES, BACKEND_DIR, BASELINE, BASELINE_DDL, HEAD, PEOPLE, PROVENANCE, REGISTRATION,
-    APPROVAL_TIME, OFFICER_AUTH, PROCESSING_STATUS, REASON, REJECTION, TRANSCRIPT_SEGMENTS, TRANSCRIPT_VERSIONS,
+    APPROVAL_TIME, EXTRACTOR_VERSION, FIELD_REVIEW, OFFICER_AUTH, PROCESSING_STATUS, REASON, REJECTION, TRANSCRIPT_SEGMENTS,
+    TRANSCRIPT_VERSIONS,
     UPLOAD_INTAKE,
     build_legacy_database as _build_legacy_database,
     config as _config,
@@ -57,7 +58,9 @@ def test_history_is_one_line_starting_at_the_baseline():
 
     assert script.get_bases() == [BASELINE]
     assert script.get_revision(BASELINE).down_revision is None
-    assert script.get_heads() == [TRANSCRIPT_SEGMENTS]
+    assert script.get_heads() == [FIELD_REVIEW]
+    assert script.get_revision(FIELD_REVIEW).down_revision == EXTRACTOR_VERSION
+    assert script.get_revision(EXTRACTOR_VERSION).down_revision == TRANSCRIPT_SEGMENTS
     assert script.get_revision(TRANSCRIPT_SEGMENTS).down_revision == UPLOAD_INTAKE
     assert script.get_revision(UPLOAD_INTAKE).down_revision == PROCESSING_STATUS
     assert script.get_revision(PROCESSING_STATUS).down_revision == OFFICER_AUTH
@@ -70,7 +73,7 @@ def test_history_is_one_line_starting_at_the_baseline():
     assert script.get_revision(PROVENANCE).down_revision == TRANSCRIPT_VERSIONS
     assert script.get_revision(TRANSCRIPT_VERSIONS).down_revision == BASELINE
     assert [rev.revision for rev in script.walk_revisions()] == [
-        TRANSCRIPT_SEGMENTS, UPLOAD_INTAKE, PROCESSING_STATUS, OFFICER_AUTH, APPROVAL_TIME, REASON, REJECTION, PEOPLE, REGISTRATION, PROVENANCE, TRANSCRIPT_VERSIONS,
+        FIELD_REVIEW, EXTRACTOR_VERSION, TRANSCRIPT_SEGMENTS, UPLOAD_INTAKE, PROCESSING_STATUS, OFFICER_AUTH, APPROVAL_TIME, REASON, REJECTION, PEOPLE, REGISTRATION, PROVENANCE, TRANSCRIPT_VERSIONS,
         BASELINE]
 
 
