@@ -243,8 +243,9 @@ async def upload_audio(
     ``processing_status``. Transcription (transcript version 1) and
     information extraction run in the background (services/pipeline.py);
     follow them with GET /api/cases/{case_id}/processing. The case language
-    is provisional (English) until the language detected from the recording
-    replaces it; the declared language is kept separately.
+    is provisional (English) until transcription sets it from the language
+    declared by the officer, which is passed to the ASR engine (never
+    detected from the recording); the declared language is kept separately.
 
     Refused before a case is created, leaving no file behind, in this order:
     missing consent or an invalid declared language (422); a missing or
@@ -320,8 +321,9 @@ async def upload_audio_to_case(
     duration), and **202** is returned at once with ``case_id`` and
     ``processing_status``. The recording is then transcribed as the case's
     original transcript (version 1) and the information extracted, in the
-    background; the language detected from the recording replaces the
-    provisional language entered at registration.
+    background, in the language declared by the officer, which is passed to
+    the ASR engine (never detected from the recording); the case language
+    set from it replaces the provisional language entered at registration.
 
     Refused, storing nothing:
     - 400 for a malformed case ID;

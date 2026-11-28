@@ -12,7 +12,7 @@ This is an undergraduate project under development. Read [Current limitations](#
 
 - **Officer sign-in**: every page and every API route except sign-in requires a signed-in officer. Officers are created by an administrator with `backend/manage_officers.py` (there is no self-registration). Reviews, approvals and rejections record the signed-in officer, never a typed name (see [Authentication](#authentication)).
 - **Case registration**: register a case from a form (police station, complainant, incident details) without audio, then attach the complaint recording to it. Registration details can be corrected until an FIR draft exists.
-- **Audio upload and background processing**: upload a recording (WAV, MP3, M4A, WebM, OGG, FLAC or MP4, up to 50 MB; the interface and the API accept the same seven extensions). The upload is checked and stored, and answered at once (HTTP 202); the recording is then transcribed by the Deepgram API (model `nova-2`, automatic Hindi/English detection) and the information extracted, in the background, one case at a time (see [Background processing](#background-processing)). A failed run can be retried.
+- **Audio upload and background processing**: upload a recording (WAV, MP3, M4A, WebM, OGG, FLAC or MP4, up to 50 MB; the interface and the API accept the same seven extensions). The upload is checked and stored, and answered at once (HTTP 202); the recording is then transcribed and the information extracted, in the background, one case at a time. By default transcription runs on this machine with the local Faster-Whisper engine, in the language the officer declared at upload; the Deepgram API is an optional external engine that is off by default (see [Configuration](#configuration)) (see [Background processing](#background-processing)). A failed run can be retried.
 - **Entity suggestions**: person names, locations and dates/times are extracted from the transcript. The officer can correct the lists.
 - **People of a case**: on the case page the officer can import the extracted person names, add people by name, rename people they added, assign roles (complainant, victim, accused, suspect, witness, other), confirm a person against the current transcript version, and remove people. These records are kept for the case but are **not used to generate the FIR draft** (see [People and roles](#people-and-roles)).
 - **Template-based FIR draft**: generated in English or Hindi from a fixed template. Values that are absent or unconfirmed are printed as explicit markers such as `[Not found in complaint]` or `[Unresolved - officer to confirm]`.
@@ -20,15 +20,16 @@ This is an undergraduate project under development. Read [Current limitations](#
 - **Recovery of partly processed cases**: if extraction or draft generation did not complete, the case page offers the missing step again without a new upload.
 - **PDF download** of the draft, in English and Hindi.
 - **Dashboard**: case list with status and language filters, counts per status, deletion of draft cases. Each case shows whether it was registered or created by the audio-first upload, the complainant and police station where recorded, and how far it has got.
+- **Field review and approval (C12)**: under `/api/fields`, the officer reviews the extracted information one IIF-I field at a time. Each field shows its AI candidates with their exact transcript evidence, and the officer records a decision (accept, edit, not stated, choose, manual, reconfirm). Decisions are append-only. Approval is refused while required fields or decisions needing review remain. Approving stores an immutable, SHA-256-hashed snapshot of the approved fields and sets the case to APPROVED. Decisions, re-extraction, approvals, refused approvals and role changes are audited. PDFs are still rendered from the FIR draft, not from the snapshot. See [docs/architecture/field_review_approval.md](docs/architecture/field_review_approval.md).
 - **Transcript versions**: the original transcript is never changed. On the case page, "Correct transcript" opens an editor that saves the correction as a new version, and "Show version history" lists every version. Saving a correction does not extract information again or regenerate the draft.
 
 ## Technology
 
 ### Backend
 
-- **Python 3.10+**, **FastAPI**
+- **Python 3.11+**, **FastAPI**
 - **SQLite** through **SQLAlchemy**, schema managed by **Alembic** migrations
-- **Deepgram API** (external service) for speech-to-text, called over HTTPS
+- **Speech-to-text**: by default the local **Faster-Whisper** engine (`faster-whisper` 1.2.1, model `mobiuslabsgmbh/faster-whisper-large-v3-turbo` at a pinned revision, int8 on CPU), read from the local Hugging Face cache only, so nothing is downloaded at run time. Optionally the **Deepgram API** (external service, model `nova-2`, called over HTTPS), used only when explicitly enabled. See [`docs/architecture/local_asr_adapter.md`](docs/architecture/local_asr_adapter.md) and [`docs/architecture/adr/001_asr_runtime.md`](docs/architecture/adr/001_asr_runtime.md)
 - **Entity extraction**: the pre-trained English model `dslim/bert-base-NER` (Hugging Face `transformers`) plus regular-expression patterns. The model is English only; Hindi text is covered by the patterns alone. The `NER_MODEL` setting is not used by the code.
 - **ReportLab** with **uharfbuzz** (HarfBuzz text shaping) and the bundled **Mukta** fonts for PDFs
 
@@ -49,14 +50,19 @@ case_sync/
 │   ├── manage_officers.py       # Creates and manages officers (the only way to add one)
 │   ├── core/                    # Settings, error handling, UTC time helpers (timeutils.py),
 │   │                            #   password hashing (security.py), sessions and sign-in (auth.py)
-│   ├── models/models.py         # The application tables, officers and sessions
+│   ├── models/models.py         # The application tables, officers and sessions, field review and audit tables
 │   ├── schemas/schemas.py       # Request and response schemas
-│   ├── routes/                  # auth, upload, ner, fir, review, pdf, people
+│   ├── routes/                  # auth, cases, upload, ner, fir, review, pdf, people, fields
 │   ├── services/
-│   │   ├── whisper_service.py   # Deepgram speech-to-text client (the file name is historical)
-│   │   ├── ner_service.py       # Entity extraction
+│   │   ├── asr/                 # Speech-to-text adapters: local_whisper.py (default, local), deepgram.py (optional external)
+│   │   ├── extraction/          # Entity extraction: service.py (entry point), rules.py (patterns), ner.py (NER model)
+│   │   ├── assemble.py          # IIF-I field assembly from the stored extraction
+│   │   ├── verify.py            # Evidence verification against the transcript
+│   │   ├── field_review.py      # Field decisions, approval and the approved snapshot
+│   │   ├── audit.py             # Append-only audit events
 │   │   ├── fir_service.py       # FIR templates
 │   │   ├── pdf_service.py       # PDF rendering
+│   │   ├── pdf_layout_compat.py # Hindi line breaking and text extraction (ReportLab hooks)
 │   │   ├── case_status.py       # Approved-case and review rules
 │   │   ├── case_files.py        # Audio and PDF files of a case
 │   │   ├── case_people.py       # People of a case: import, responses
@@ -82,7 +88,8 @@ case_sync/
 │       ├── store/useAuth.js     # Signed-in officer and session state
 │       └── test/                # Test setup and helpers (Vitest)
 ├── docs/
-│   ├── architecture/            # Specification, audits, plans; phase3_baseline.md is the current baseline
+│   ├── architecture/            # Specification, audits, plans; phase3_baseline.md is the current baseline;
+│   │                            #   field_review_approval.md describes C12 field review and approval
 │   └── asr-evaluation/          # ASR evaluation dataset protocol, tools and their tests
 ├── docker-compose.yml
 └── *.bat                        # Windows helper scripts
@@ -92,9 +99,10 @@ case_sync/
 
 ### Prerequisites
 
-- Python 3.10 or higher
+- Python 3.11 or higher (the PDF layout support, `services/pdf_layout_compat.py`, refuses older versions)
 - Node.js 20 or higher (the frontend test runner, Vitest 4, requires Node 20, 22 or 24+; the Docker build uses Node 20)
-- A Deepgram API key (https://console.deepgram.com/). Without one the application starts, but audio upload is refused with a clear message.
+- For transcription with the default local engine: the packages in `backend/requirements-asr.txt` and the model (about 1.6 GB), installed once per machine while online, as described in [`docs/architecture/local_asr_adapter.md`](docs/architecture/local_asr_adapter.md) ("Installing the local engine and model"). Without them the application starts, but audio upload is refused with 503 ("Speech-to-text is not configured on the server").
+- A Deepgram API key is **not** needed for the default setup. It is needed only if you choose the optional Deepgram engine (see [Configuration](#configuration)).
 - FFmpeg, which provides the two executables `ffprobe` (checks every uploaded recording) and `ffmpeg` (converts accepted recordings for transcription). Install it with the system package manager (for example `brew install ffmpeg` on macOS, `apt-get install ffmpeg` on Debian/Ubuntu) so both are on `PATH`, or point `FFPROBE_PATH` and `FFMPEG_PATH` at them. Without them the application starts, but uploads are refused and processing fails (see [Recordings](#recordings-intake-conversion-and-storage)). The Docker image includes them.
 
 ### Backend
@@ -106,9 +114,11 @@ source venv/bin/activate        # Linux/macOS
 # venv\Scripts\activate         # Windows
 
 pip install -r requirements.txt
+pip install -r requirements-asr.txt   # the local speech-to-text engine (default)
+# then install the model once, while online: docs/architecture/local_asr_adapter.md
 
 cp .env.example .env
-# edit .env and set DEEPGRAM_API_KEY
+# the defaults select the local engine; DEEPGRAM_API_KEY is needed only for the optional Deepgram engine
 ```
 
 Create the database with Alembic (run from `backend/`):
@@ -133,8 +143,8 @@ Keep the `.env` file out of version control and do not enable `DEBUG` outside lo
 
 #### Database and migrations
 
-- **SQLite only.** The migrations after the baseline (`0002`–`0011`) are implemented for SQLite only; PostgreSQL cannot currently reach the required revision (see `DATABASE_SETUP.md`).
-- **The server never creates tables and never runs migrations.** At startup it checks, read-only, that the database is at the newest migration revision (currently `0011_upload_intake`), and refuses to start otherwise: when the database file does not exist, has no Alembic version table, or is at an older or unknown revision. The message names the revision required and the command to run.
+- **SQLite only.** The migrations after the baseline (`0002`–`0014`) are implemented for SQLite only; PostgreSQL cannot currently reach the required revision (see `DATABASE_SETUP.md`).
+- **The server never creates tables and never runs migrations.** At startup it checks, read-only, that the database is at the newest migration revision in the code (currently `0014_field_review`), and refuses to start otherwise: when the database file does not exist, has no Alembic version table, or is at an older or unknown revision. The message names the revision required and the command to run.
 - **After an update that adds a migration**, back up `casesync.db` and run `alembic upgrade head` again from `backend/`.
 - **A database created by an earlier version without Alembic** is adopted with the procedure in [`backend/migrations/README.md`](backend/migrations/README.md), never by deleting it.
 
@@ -166,7 +176,9 @@ The development server forwards `/api` requests to `http://localhost:8000` (`fro
 
 ### Docker
 
-Set `DEEPGRAM_API_KEY` in the environment first. Build the images, then create the database on the `backend_data` volume with an explicit one-off command, then start:
+**Speech-to-text in Docker is not ready out of the box.** The backend image installs `requirements.txt` only, not the local engine (`requirements-asr.txt`) or its model. `docker-compose.yml` passes `DEEPGRAM_API_KEY` and `DEEPGRAM_API_URL` to the backend, but not `ASR_ENGINE` or `ENABLE_EXTERNAL_ASR`. With the files as provided, the default local engine is therefore not installed, the Deepgram engine is not selected, and audio upload is refused with 503 until the backend has a working engine (see [Configuration](#configuration)). Everything else works without speech-to-text.
+
+Build the images, then create the database on the `backend_data` volume with an explicit one-off command, then start:
 
 ```bash
 docker compose build
@@ -228,7 +240,7 @@ Timestamps are shown in the viewer's timezone, so the frontend tests are written
 Two further sets of scripts are **not** part of the standard commands above:
 
 - **ASR evaluation tools** (`docs/asr-evaluation/`) have their own tests, which `backend/pytest.ini` does not collect. Run them separately, as described in [`docs/asr-evaluation/README.md`](docs/asr-evaluation/README.md): `python -m pytest docs/asr-evaluation/tests -p no:cacheprovider` from the repository root, with the backend environment active.
-- **Manual scripts** `backend/test_deepgram.py`, `backend/test_simple.py` and `backend/test_incident_extraction.py` are developer scripts run directly with `python`, not automated tests, and are excluded from pytest. `test_deepgram.py` sends an audio file to the real Deepgram API (it needs `DEEPGRAM_API_KEY`); `test_simple.py` only checks the speech-to-text configuration; `test_incident_extraction.py` runs the entity extraction service, which may download the entity model on first use.
+- **Manual scripts** `backend/test_deepgram.py`, `backend/test_simple.py` and `backend/test_incident_extraction.py` are developer scripts run directly with `python`, not automated tests, and are excluded from pytest. `test_deepgram.py` sends an audio file to the real Deepgram API (it needs `DEEPGRAM_API_KEY`); `test_simple.py` only checks the Deepgram configuration; `test_incident_extraction.py` runs the entity extraction service, which may download the entity model on first use.
 
 ## Using the application
 
@@ -243,15 +255,15 @@ Two further sets of scripts are **not** part of the standard commands above:
 ### Registration workflow
 
 1. **New Case** (`/cases/new`): enter the police station and the complainant's name (required) and whatever else is known: district, an official FIR number if one has already been issued (CaseSync never generates one), the registering officer as free text, phone, address, and the date, time, place and description of the incident. The statement language chosen here is provisional. "Register case" creates the case in DRAFT and opens its case page. Leaving the form with unsaved entries asks for confirmation.
-2. **Attach the recording** on the case page ("Attach and transcribe"). It is transcribed and nothing more; the detected language replaces the provisional one. A case has one recording, which cannot be replaced. If the upload fails, the case page is reloaded first, so a recording that was stored despite a lost answer is shown rather than reported as failed.
-3. **Extract information**, then **Generate FIR draft**, with the buttons on the case page. For a registered case, the complainant's name and address and the police station from the registration are used in the draft (see the limitations).
+2. **Attach the recording** on the case page ("Attach recording"). It is transcribed in the language declared at upload, and its information is then extracted automatically, in the background; the case language (FIR template) is then set from it (Hindi for `hi` and `mixed`, English for `en`). A case has one recording, which cannot be replaced. If the upload fails, the case page is reloaded first, so a recording that was stored despite a lost answer is shown rather than reported as failed.
+3. Check the extracted information, then **Generate FIR draft** with the button on the case page. For a registered case, the complainant's name and address and the police station from the registration are used in the draft (see the limitations).
 4. Review, approve and download as described below.
 
 The registration is shown on the case page and can be edited ("Edit") until an FIR draft exists. After that, and once a case is approved, it is read-only.
 
 ### Audio-first workflow
 
-Registration is the default; the audio-first workflow remains available. **Upload Audio** (`/upload`): choose or drop an audio file and press "Upload and Transcribe". The recording is transcribed, opened as a new case, and nothing more is done: check the transcript on the case page, then start **Extract information** and **Generate FIR draft** there yourself. The language is detected automatically. The case has no registration details; the dashboard marks it "Audio upload", and none are inferred or filled in later. Cases created this way before registration existed open and work as before.
+Registration is the default; the audio-first workflow remains available. **Upload Audio** (`/upload`): choose or drop an audio file, choose the recording language, confirm consent and press **Upload recording**. The recording is opened as a new case, transcribed and its information extracted in the background; check both on the case page, then start **Generate FIR draft** there yourself. The recording is transcribed in the language declared at upload; it is not detected automatically. The case has no registration details; the dashboard marks it "Audio upload", and none are inferred or filled in later. Cases created this way before registration existed open and work as before.
 
 ### Case page
 
@@ -332,9 +344,9 @@ queued ──▶ transcribing ──▶ extracting ──▶ ready
 ```
 
 - **One case at a time.** One lock in the server process serialises runs; a case waiting for it stays `queued`. This assumes a single server process (one uvicorn worker), as every start script and the Docker setup use.
-- **Transcription** stores transcript version 1 (`ASR_ORIGINAL`, no author: machine output) together with the detected language; an existing version 1 is never replaced. **Extraction** then runs the existing entity extraction automatically and stores the result linked to that version, exactly as "Extract information" does. The results are suggestions for the officer; no FIR draft is generated.
+- **Transcription** stores transcript version 1 (`ASR_ORIGINAL`, no author: machine output) together with the language the engine was told to use (from the declared language, never auto-detected); an existing version 1 is never replaced. **Extraction** then runs the existing entity extraction automatically and stores the result linked to that version, exactly as "Extract information" does. The results are suggestions for the officer; no FIR draft is generated.
 - **Conversion** comes first, within the `transcribing` stage: the original recording is converted to a 16 kHz mono WAV copy, and that copy is what is sent for transcription (see [Recordings](#recordings-intake-conversion-and-storage)).
-- **Failures** set `failed` with a stable code: `asr_not_configured`, `asr_auth`, `asr_rate_limited`, `asr_provider`, `asr_timeout`, `asr_network`, `asr_empty`, `audio_missing`, `audio_conversion_failed`, `audio_conversion_timeout`, `audio_tools_unavailable`, `extraction_failed`, `interrupted`, `internal`. Each has a fixed message (`GET /api/cases/{id}/processing`); no provider text or exception detail is stored or shown. A failed stage stores nothing of its own, and the recording is kept for a retry.
+- **Failures** set `failed` with a stable code: `asr_not_configured`, `asr_auth`, `asr_rate_limited`, `asr_provider`, `asr_timeout`, `asr_network`, `asr_empty`, `asr_model_unavailable` and `asr_engine` (local engine), `audio_missing`, `audio_conversion_failed`, `audio_conversion_timeout`, `audio_tools_unavailable`, `extraction_failed`, `interrupted`, `internal`. Each has a fixed message (`GET /api/cases/{id}/processing`); no provider text or exception detail is stored or shown. A failed stage stores nothing of its own, and the recording is kept for a retry.
 - **Retry** (`POST /api/cases/{id}/retry`) resumes where the case stands: extraction if it has version 1, otherwise transcription. A case whose recording was lost before it was transcribed (`audio_missing`) can be given its recording again.
 - **Restart**: the server does not resume interrupted runs. At startup, every case left `queued`, `transcribing` or `extracting` is marked `failed` / `interrupted` (nothing else about it changes), so it can be retried.
 - **While a case is queued or being processed**, the following are refused with 409: deleting the case (both routes), correcting its transcript, extracting or editing/deleting its information, generating or regenerating its FIR draft, and attaching another recording. Reading stays possible.
@@ -501,7 +513,7 @@ Other 409 responses include attaching a recording to a case that already has one
 
 ### System
 
-`GET /health` reports that the server is running and whether speech-to-text is configured. `GET /` returns the application name, version and links to `/health` and, when `DEBUG` is true, `/docs`. Both are public.
+`GET /health` reports that the server is running, the selected speech-to-text engine (`speech_service`) and whether it is ready (`speech_service_configured`). `GET /` returns the application name, version and links to `/health` and, when `DEBUG` is true, `/docs`. Both are public.
 
 ## Database
 
@@ -515,8 +527,11 @@ SQLite file `backend/casesync.db`. Main tables:
 | `fir_drafts` | One row per case: draft text (`content`), `status`, `officer_notes` (general notes: appended with a timestamp by `PUT /api/review/edit`, replaced by notes sent with `PUT /api/fir/draft` or with a status change), `reviewed_by`, `approved_by`, `rejected_by`, `rejection_reason` (the reason given with the most recent rejection; written only by a rejection), `approved_at` (server time of the approval, UTC; NULL when not approved or approved before it was recorded), and the transcript version it was generated from (`source_transcript_id`) |
 | `case_people` | People of a case: name, origin (`EXTRACTED` or `OFFICER_ADDED`), the transcript version an extracted person came from, and the officer confirmation (version, time, optional unverified label) |
 | `case_person_roles` | Roles assigned to a person by an officer (one row per role) |
+| `field_decisions` | Officer decisions on the IIF-I fields of a case (C12, `0014_field_review`), append-only: one row per decision, numbered 1, 2, 3 … per field, with the evidence, transcript version and extractor version it was decided against |
+| `fir_snapshots` | The approved field snapshot of a case (C12): at most one per case, canonical JSON with its SHA-256, the approving officer and time; never changed |
+| `audit_events` | Audited actions (C12), append-only. No foreign key to the case, so the history outlives it; only whitelisted metadata is stored (see [Current limitations](#current-limitations)) |
 
-The provenance columns are filled in for extractions and drafts made since provenance was recorded; older rows keep NULL ("not recorded"). Schema changes are made only through Alembic migrations (`backend/migrations/README.md`). The current revision is `0011_upload_intake`; the server starts only on a database at that revision.
+The provenance columns are filled in for extractions and drafts made since provenance was recorded; older rows keep NULL ("not recorded"). Schema changes are made only through Alembic migrations (`backend/migrations/README.md`). The newest revision in the code is `0014_field_review`; the server starts only on a database at that revision. A database that has not yet been upgraded must be backed up and migrated with `alembic upgrade head` before the server will start on it. Whether another installation is at this revision depends on whether it has been migrated; nothing here implies it has. The field review tables are described in [`docs/architecture/field_review_approval.md`](docs/architecture/field_review_approval.md).
 
 Uploaded audio is stored in `backend/uploads/` and generated PDFs in `backend/pdfs/`, named after the case ID.
 
@@ -537,14 +552,20 @@ None of this depends on the server's own timezone. Draft texts, officer notes an
 
 ## Configuration
 
-Settings are read from environment variables or from a `.env` file in the folder the server is started from, normally `backend/.env` (`backend/core/config.py`). Every setting has a default; only `DEEPGRAM_API_KEY` must be set for transcription to work. Unknown keys in `.env` are ignored.
+Settings are read from environment variables or from a `.env` file in the folder the server is started from, normally `backend/.env` (`backend/core/config.py`). Every setting has a default. No setting needs to be changed for the default local speech-to-text engine; it needs only its packages and model to be installed (see [Prerequisites](#prerequisites)). Unknown keys in `.env` are ignored.
 
 | Setting | Used for |
 |---|---|
-| `DEEPGRAM_API_KEY` | Required for transcription. Without it the server starts, but audio upload is refused with 503 |
-| `DEEPGRAM_API_URL` | Deepgram endpoint. Default `https://api.deepgram.com/v1/listen` |
-| `DEEPGRAM_TIMEOUT_SECONDS` | Limit on the whole transcription request (connect, send the audio, transcribe, answer). Default 240, kept below the 300 s the browser and nginx wait for an upload; 0 < value ≤ 3600 |
-| `DEEPGRAM_CONNECT_TIMEOUT_SECONDS` | Limit on opening the connection to Deepgram. Default 15; 0 < value ≤ 300 |
+| `ASR_ENGINE` | Speech-to-text engine: `faster_whisper` (default, local) or `deepgram` (optional, external). Selecting `deepgram` has an effect only together with `ENABLE_EXTERNAL_ASR=true` and `DEEPGRAM_API_KEY`; otherwise uploads are refused with 503, and there is no fallback to the local engine |
+| `ENABLE_EXTERNAL_ASR` | Must be `true` for the Deepgram engine to be used. Default `false` |
+| `ASR_MODEL_REPO`, `ASR_MODEL_REVISION` | The local model and its pinned commit. Defaults `mobiuslabsgmbh/faster-whisper-large-v3-turbo` and `0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf` |
+| `ASR_MODEL_CACHE_DIR` | Where the local model is read from. Default empty: the standard Hugging Face cache (`HF_HUB_CACHE` / `HF_HOME`, else `~/.cache/huggingface/hub`) |
+| `ASR_CPU_THREADS` | CPU threads for the local engine. Default 4; 1 ≤ value ≤ 64 |
+| `DEEPGRAM_API_KEY` | Optional; used only by the Deepgram engine. Not needed for the default local engine |
+| `DEEPGRAM_API_URL` | Optional; Deepgram engine only. Default `https://api.deepgram.com/v1/listen` |
+| `DEEPGRAM_TIMEOUT_SECONDS` | Optional; Deepgram engine only. Limit on the whole transcription request (connect, send the audio, transcribe, answer). Default 240, kept below the 300 s the browser and nginx wait for an upload; 0 < value ≤ 3600 |
+| `DEEPGRAM_CONNECT_TIMEOUT_SECONDS` | Optional; Deepgram engine only. Limit on opening the connection to Deepgram. Default 15; 0 < value ≤ 300 |
+| `SUPPORTED_LANGUAGES` | Deepgram engine only: the languages Deepgram is asked to use. A requested language not in this list is replaced by Deepgram's own language detection. Default `["en", "hi"]`, which covers every language the pipeline requests. Not read by the local engine |
 | `DATABASE_URL` | Default `sqlite:///./casesync.db` (relative to the folder the server is started from). Also used by Alembic |
 | `CORS_ORIGINS` | Frontend origins allowed by CORS, and the only `Origin` values accepted on state-changing API requests (others get 403). Default `http://localhost:5173` and `http://localhost:5174` (development); Docker sets `http://localhost`. Outside localhost, the exact HTTPS origin of the frontend |
 | `SESSION_IDLE_MINUTES` | Minutes without a request after which a session ends. Default 30 |
@@ -564,8 +585,7 @@ Settings that exist but currently have **no effect**:
 
 | Setting | Why |
 |---|---|
-| `NER_MODEL` | Read into the entity service but never used to choose the model: the model `dslim/bert-base-NER` is fixed in `ner_service.py` (the Docker compose value `bert-base-multilingual-cased` is therefore also ignored) |
-| `SUPPORTED_LANGUAGES` | Applies only when a language is passed to the transcription call; the upload routes never pass one, so the language is always auto-detected |
+| `NER_MODEL` | Never used to choose the model: the model `dslim/bert-base-NER` is fixed in `services/extraction/ner.py` (the Docker compose value `bert-base-multilingual-cased` is therefore also ignored) |
 | `DEFAULT_LANGUAGE`, `ALLOWED_AUDIO_TYPES`, `HINDI_FONT_PATH` | Not read anywhere. Uploads are checked by file extension; PDFs use the bundled fonts |
 
 Two templates exist, `backend/.env.example` (used by the manual setup above) and `backend/.env.sample` (copied by `setup-casesync.bat`). They list different settings: `.env.example` omits `UPLOAD_DIR` and `PDF_OUTPUT_DIR`, and neither lists `FIR_LEGAL_REFERENCE_EN`/`_HI`. Settings missing from a template simply take their defaults.
@@ -576,9 +596,11 @@ All document text is set in Mukta (Regular and Bold), which covers Devanagari an
 
 If a font file or the `uharfbuzz` package is missing, PDF download is refused with HTTP 503 and the server log says what to install. There is no fallback to a font that cannot render Hindi.
 
+**Long words, page breaks and copied text (D4).** `backend/services/pdf_layout_compat.py` replaces three private ReportLab functions so that a word wider than a line is broken only between complete syllables (HarfBuzz clusters) with its shaped glyph positions kept, page continuations are never shaped a second time, and text copied or extracted from a PDF is the original Unicode text (no private-use characters, vowel signs in logical order). It works only with **ReportLab 4.5.0 and uharfbuzz 0.57.0 exactly** (pinned in `requirements.txt`) on Python 3.11+; with any other version, or if its checks fail, PDF download is refused with HTTP 503 rather than produced without the fix. Text it cannot lay out safely (for example a single syllable wider than a line, a vowel sign with no consonant, right-to-left script, or private-use characters) is refused with HTTP 422 and a fixed message, and no file is written. **Do not upgrade ReportLab or uharfbuzz without re-validating the hooks**: see [docs/architecture/pdf_layout_compat.md](docs/architecture/pdf_layout_compat.md). This is validated on a synthetic corpus; it is not a production approval.
+
 **PDF files.** PDFs are stored in `PDF_OUTPUT_DIR`, each named with the full case ID, a timestamp and a random token. Every `GET /api/pdf/generate/{case_id}` (the "Download PDF" button) renders the stored draft and stores it as a **new** file; an existing PDF is never overwritten. Repeated downloads therefore accumulate files, also for approved cases. `POST /api/pdf/regenerate/{case_id}` and `DELETE /api/pdf/{case_id}` remove a case's earlier PDFs and are refused for approved cases. Deleting a DRAFT case removes its PDFs.
 
-**Approved drafts.** Whether a PDF is the approved document is decided by the FIR draft's own status, never by the case status. For a draft whose status is APPROVED, the PDF has an approval block right after the Case ID line:
+**Approved drafts.** Whether a PDF is the approved document is decided by the FIR draft's own status, never by the case status. The PDF is always rendered from the draft text. The approval block therefore appears only after the legacy draft approval (`PUT /api/review/status/{case_id}` to APPROVED). **C12 field approval** (`POST /api/fields/{case_id}/approve`) stores an immutable field snapshot and sets the case status to APPROVED, but does not change the draft's status. PDF generation does not yet read that snapshot, so the PDF of a case approved only through field approval has no approval block. This is a known integration limitation; see [docs/architecture/field_review_approval.md](docs/architecture/field_review_approval.md), section 9. For a draft whose status is APPROVED, the PDF has an approval block right after the Case ID line:
 
 ```
 Status: APPROVED
@@ -595,17 +617,30 @@ Approved at: <YYYY-MM-DD HH:MM:SS UTC, or "Not recorded">
 
 ## Current limitations
 
-- **Authentication is minimal.** Officers sign in with a badge ID and password, but there are no roles: every active officer can read, change, review, approve, reject and delete (draft) cases, and the officer who reviewed a draft may also approve it. There is no audit log of who changed what, apart from the officer recorded on a review, approval or rejection. Passwords are managed only from the command line. Transcript-correction authors, person confirmations and the registering officer are still free text, not linked to the signed-in officer. HTTPS is not provided: do not expose the application beyond localhost without it (see [Authentication](#authentication)), and do not use it with real complaint data.
-- **Transcription uses an external provider.** Recordings are sent to Deepgram for transcription. The request opts out of Deepgram's model-improvement programme, but the audio leaves the machine. Transcription accuracy for Hindi and English has not been measured in this project.
+- **Authentication is minimal.** Officers sign in with a badge ID and password, but there are no roles: every active officer can read, change, review, approve, reject and delete (draft) cases, and the officer who reviewed a draft may also approve it. Passwords are managed only from the command line. Transcript-correction authors, person confirmations and the registering officer are still free text, not linked to the signed-in officer. HTTPS is not provided: do not expose the application beyond localhost without it (see [Authentication](#authentication)), and do not use it with real complaint data.
+- **The audit trail is partial.** The append-only `audit_events` table (C12) records, with the signed-in officer, the following:
+  - every field decision (`field.accept`, `field.edit`, `field.not_stated`, `field.choose`, `field.manual`, `field.reconfirm`);
+  - re-extraction through `POST /api/fields/{case_id}/reextract` (`extraction.rerun`);
+  - field approval (`approval.approved`);
+  - refused field approvals of three kinds: not ready, hash mismatch and extraction not usable (`approval.refused`);
+  - role assignment and removal (`person.role_assigned`, `person.role_removed`), including the roles of a deleted person.
+
+  Nothing else writes an audit event:
+  - The legacy FIR-draft review, approval and rejection record the officer on the draft itself (`reviewed_by`, `approved_by`, `rejected_by` and their officer IDs), not as audit events.
+  - Adding, importing, renaming and confirming a person, and deleting the person record itself, are not audited.
+  - Neither are registration changes, transcript corrections, extraction through `POST /api/ner/extract`, draft edits, case deletion and PDF generation.
+
+  Audit metadata is a strict whitelist of identifiers, counts, versions and hashes. It never stores field values, transcript text, evidence quotes, reason text, names or Aadhaar-like numbers. See [`docs/architecture/field_review_approval.md`](docs/architecture/field_review_approval.md), section 7.
+- **Transcription.** By default recordings are transcribed on this machine by the local engine and never leave it. If the optional Deepgram engine is enabled (`ASR_ENGINE=deepgram`, `ENABLE_EXTERNAL_ASR=true`), recordings are sent to Deepgram. The request opts out of Deepgram's model-improvement programme, but the audio leaves the machine; use it only for synthetic data or recordings whose consent covers an external provider. Transcription accuracy for real Hindi and English complaints has not been established in this project.
 - **Entity extraction is basic.** The model is English only and Hindi relies on patterns, so names and places are often missed, especially in Hindi. Extracted values are suggestions. The extraction does not determine the roles of persons (complainant, accused, witness).
 - **People and roles are not used in the draft.** Officers can record people, roles and confirmations in the People panel, but draft generation does not read them. The draft lists accused, witness and property details as unresolved and shows extracted names as complainant candidates (unless a registered complainant name is used, see below).
 - **Registration reaches the draft only partly.** Generating a draft for a registered case uses its complainant name, complainant address and police station, the only values the generate endpoint accepts. District, incident date, time, place and description, phone, official FIR number and registering officer are not yet used: the draft still shows extraction candidates or "unavailable" for them, and the incident statement comes from the transcript, not from the officer's description. This is planned work, recorded in `docs/architecture/registration_to_fir_mapping.md`.
 - **Registration is not a verified record.** The registering officer is free text, not linked to the signed-in officer. Registration cannot be changed once an FIR draft exists.
 - **Older generated text keeps its old times.** Draft texts, officer notes and PDFs produced before the UTC convention (see [Timestamps](#timestamps)) contain server-local times without a timezone label. They are left unchanged.
 - **Hindi PDFs.** Hindi rendering was checked by eye on generated pages of synthetic FIRs (vowel signs, conjuncts, punctuation, mixed Hindi-English text, numbers, wrapping). It has not been reviewed by an independent Hindi reader or tried with real statements.
-- **PDF status.** A PDF can be downloaded at any status and does not show the status, the reviewer or the approver; the template's "DRAFT" notice is part of the draft text. Each download creates a new PDF file, and nothing records which file was produced at which status.
-- **Processing is followed by polling.** The case page asks the server for the processing status every 2 seconds while a case is queued or being processed, shows the current stage, and reloads the case when it is ready (text being typed on the page is kept). A failure is shown with its fixed message and a Retry button; the dashboard shows a processing badge beside the review status. The API reports each speech-to-text failure as a stable code (`asr_auth` for HTTP 401/403, `asr_rate_limited` for 429, `asr_provider` for 5xx and any other unexpected status or response, `asr_timeout`, `asr_network`, `asr_empty`, see [Background processing](#background-processing)); the provider's response body is never read, logged or returned. After 5 failed status checks in a row the page stops asking and offers "Check again".
-- **Timeouts.** An upload is answered as soon as the recording is stored; transcription runs in the background, and the Deepgram request is limited to `DEEPGRAM_TIMEOUT_SECONDS` (default 240 s, then `asr_timeout`). A manual "Extract information" still runs within the request, and the browser waits up to 5 minutes for it; if it gives up, the server may still finish and store the result.
+- **PDF status.** A PDF can be downloaded at any status. A PDF generated now shows an approval block (status, approver, approval time) only when the FIR draft itself is APPROVED; it never shows the reviewer. PDFs of other drafts carry the template's "DRAFT" notice, which is part of the draft text. PDFs generated before the approval block was added are not rewritten. A case approved only through C12 field approval has no approval block in its PDF, because PDF generation does not yet read the field snapshot (see [Approved drafts](#pdf-output-and-fonts)). Each download creates a new PDF file, and nothing records which file was produced at which status.
+- **Processing is followed by polling.** The case page asks the server for the processing status every 2 seconds while a case is queued or being processed, shows the current stage, and reloads the case when it is ready (text being typed on the page is kept). A failure is shown with its fixed message and a Retry button; the dashboard shows a processing badge beside the review status. The API reports each speech-to-text failure as a stable code (see [Background processing](#background-processing)): with the local engine `asr_model_unavailable`, `asr_engine` or `asr_empty`; with the Deepgram engine `asr_auth` for HTTP 401/403, `asr_rate_limited` for 429, `asr_provider` for 5xx and any other unexpected status or response, `asr_timeout`, `asr_network` or `asr_empty`. Deepgram's response body is never read, logged or returned. After 5 failed status checks in a row the page stops asking and offers "Check again".
+- **Timeouts.** An upload is answered as soon as the recording is stored; transcription runs in the background. With the optional Deepgram engine, the request is limited to `DEEPGRAM_TIMEOUT_SECONDS` (default 240 s, then `asr_timeout`). A manual "Extract information" still runs within the request, and the browser waits up to 5 minutes for it; if it gives up, the server may still finish and store the result.
 - **Corrections do not update the draft automatically.** After correcting entities or the transcript, the draft changes only when the officer uses "Regenerate FIR draft" on the case page, after a confirmation; this replaces the draft text, including manual edits. A draft made from an earlier transcript version cannot be reviewed or approved until the information has been extracted again and the draft regenerated.
 - **No in-browser recording** in the interface.
 - **Not a legally validated FIR format.** No claim of legal compliance or production-grade security is made.
@@ -614,7 +649,7 @@ Approved at: <YYYY-MM-DD HH:MM:SS UTC, or "Not recorded">
 
 - **Every request fails in the browser**: the backend is not running on port 8000.
 - **Backend stops at startup with "Database schema check failed"**: the database is missing or not at the newest migration revision; the message says which. Back up `casesync.db` if it exists, then run `alembic upgrade head` in `backend/` (Docker: `docker compose run --rm backend alembic upgrade head`). Start the backend from `backend/`: the default database path is relative to the working directory.
-- **"Speech-to-text is not configured"**: set `DEEPGRAM_API_KEY` in `backend/.env` and restart the backend.
+- **"Speech-to-text is not configured"** (upload refused with 503): the selected engine is not ready; the server log says why, and `GET /health` shows the engine and `speech_service_configured`. With the default local engine, install `requirements-asr.txt` and the model ([`docs/architecture/local_asr_adapter.md`](docs/architecture/local_asr_adapter.md)), check `ASR_MODEL_CACHE_DIR` if you changed it, and restart the backend. With `ASR_ENGINE=deepgram`, also set `ENABLE_EXTERNAL_ASR=true` and `DEEPGRAM_API_KEY` in `backend/.env`, then restart.
 - **Upload refused with "The server cannot check audio files at the moment"** (503): `ffprobe` is not installed or not on `PATH`, or `FFPROBE_PATH` is wrong. Install FFmpeg (see [Prerequisites](#prerequisites)); `ffprobe -version` must work for the user the server runs as.
 - **Processing fails with `audio_tools_unavailable`**: the same for `ffmpeg` (or `FFMPEG_PATH`). The recording is kept: install FFmpeg, then use Retry on the case page.
 - **Processing fails with `audio_conversion_failed` or `audio_conversion_timeout`**: see [Recordings](#recordings-intake-conversion-and-storage). Retry once; the original recording is never lost.

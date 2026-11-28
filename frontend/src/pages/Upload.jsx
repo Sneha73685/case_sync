@@ -208,7 +208,8 @@ function Upload() {
           Upload Audio Recording
         </h1>
         <p className="text-gray-600">
-          Upload a complaint audio recording in Hindi or English. It is opened
+          Upload a complaint audio recording in Hindi, English or mixed
+          Hindi-English. It is opened
           as a new case at once, and transcribed and its information extracted
           in the background; you then check both and generate the FIR draft
           yourself. To register a case first, use New Case.
@@ -468,7 +469,7 @@ function Upload() {
         <h3 className="font-medium text-gray-900 mb-2">How it works</h3>
         <ol className="list-decimal list-inside space-y-2 text-sm text-gray-600">
           <li>Upload an audio recording of the complaint (Hindi, English or mixed, up to {MAX_RECORDING_MINUTES} minutes), confirm the complainant&apos;s consent and declare its language; the case page opens at once</li>
-          <li>In the background, Deepgram speech recognition transcribes it, then persons, locations and dates are extracted; the case page shows the progress</li>
+          <li>In the background, speech recognition transcribes it in the declared language (by default the local Faster-Whisper engine on this machine; Deepgram is an optional external engine), then persons, locations and dates are extracted; the case page shows the progress</li>
           <li>On the case page, check and correct the transcript</li>
           <li>Check the extracted information: it is a suggestion, not a finding</li>
           <li>Generate the FIR draft when you choose to, then review, edit and approve it</li>

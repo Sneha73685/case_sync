@@ -316,8 +316,11 @@ async def register_case(
     are created: a recording can be added later with
     POST /api/upload/audio/{case_id}.
 
-    ``language`` is provisional: the language detected from the recording
-    replaces it. ``registered_at`` is set from the server clock. An
+    ``language`` is provisional: when a recording is attached, it is
+    replaced by the language set from the officer's declaration at upload
+    (hi for hi and mixed, en for en), which is passed to the ASR engine;
+    it is never detected from the recording.
+    ``registered_at`` is set from the server clock. An
     official FIR number is stored only as entered; none is ever generated.
     """
     from models.models import LanguageEnum
