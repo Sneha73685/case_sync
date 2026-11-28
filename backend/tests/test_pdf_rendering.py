@@ -351,7 +351,10 @@ def test_shaping_settings_are_bound_into_the_paragraph_renderer():
     from services.pdf_service import SHAPING_FEATURES
 
     assert SHAPING_FEATURES == {"kern": True, "liga": True, "dlig": False}
-    assert paragraph_module.shapeFragWord.keywords == {"features": SHAPING_FEATURES}
+    # Since D4 the renderer calls the layout-hook wrapper, which shapes through
+    # exactly this CaseSync binding (services/pdf_layout_compat.py).
+    binding = paragraph_module.shapeFragWord.casesync_partial
+    assert binding.keywords == {"features": SHAPING_FEATURES}
 
 
 def test_installed_reportlab_supports_shaping():
@@ -441,5 +444,6 @@ def test_requirements_declare_the_shaping_library():
     from tests.conftest import BACKEND_DIR
 
     requirements = (BACKEND_DIR / "requirements.txt").read_text()
-    assert "\nuharfbuzz" in requirements
-    assert "\nreportlab>=4.5.0" in requirements
+    # Exact pins: the D4 layout hooks are validated against these versions only
+    assert "\nuharfbuzz==0.57.0" in requirements
+    assert "\nreportlab==4.5.0" in requirements

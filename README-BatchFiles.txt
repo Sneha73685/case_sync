@@ -7,7 +7,7 @@ describes the scripts.
 
 REQUIREMENTS
 ------------
-- Python 3.10+
+- Python 3.11+
 - Node.js 20+ recommended. The Vite development server also runs on Node 18,
   but the frontend test tooling (Vitest 4) requires Node 20, 22 or 24+.
 - A Deepgram API key (https://console.deepgram.com/). Without one the

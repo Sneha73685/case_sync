@@ -13,6 +13,11 @@ Hindi and English text:
 - If a font file or the shaping library is missing, no PDF is produced:
   generation raises PDFRenderingUnavailableError. There is no fallback to a
   font that would print boxes or misordered text.
+- Long words, page continuations and the text stored for copying/extraction
+  are handled by the D4 layout hooks (services/pdf_layout_compat.py), which
+  require ReportLab 4.5.0 and uharfbuzz 0.57.0 exactly. If they cannot be
+  installed or verified, generation is refused the same way (HTTP 503); text
+  they cannot lay out safely raises LayoutContentError (HTTP 422).
 """
 
 import functools
@@ -37,11 +42,14 @@ from reportlab.platypus import (
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfbase import ttfonts as _rl_ttfonts
-from reportlab.platypus import paragraph as _rl_paragraph
 
 from core.config import settings
 from services.case_files import (
     PDF_TEMP_PREFIX, PDF_TEMP_SUFFIX, find_case_pdfs, pdf_filename_for_case,
+)
+from services import pdf_layout_compat
+from services.pdf_layout_compat import (
+    HookAssumptionError, HookIntegrityError, LayoutContentError,
 )
 
 logger = logging.getLogger(__name__)
@@ -85,11 +93,35 @@ NOT_RECORDED = "Not recorded"
 SHAPING_FEATURES = {"kern": True, "liga": True, "dlig": False}
 
 # ReportLab's Paragraph has no setting for the features, so the shaping
-# function it calls is bound to them here (a test checks the binding and
-# its effect, so a ReportLab upgrade that changes this is noticed).
-_rl_paragraph.shapeFragWord = functools.partial(
+# function it calls is bound to them here. The binding is installed together
+# with the D4 layout hooks (services/pdf_layout_compat.py: cluster-safe
+# long-word splitting, correct ToUnicode text, no re-shaping of
+# continuations), in one atomic step: either paragraph.shapeFragWord becomes
+# the hooked wrapper around exactly this partial, or nothing is patched and
+# PDF generation refuses (readiness_problem, HTTP 503). There is no fallback
+# to unhooked ReportLab. Installation never raises here, so the application
+# still starts.
+CASESYNC_SHAPE_FRAG_WORD = functools.partial(
     _rl_ttfonts.shapeFragWord, features=SHAPING_FEATURES
 )
+try:
+    pdf_layout_compat.install(CASESYNC_SHAPE_FRAG_WORD)
+    _LAYOUT_INSTALL_FAILURE: Optional[str] = None
+except HookAssumptionError as _install_error:
+    _LAYOUT_INSTALL_FAILURE = type(_install_error).reason
+
+# Fixed installation advice (no case data) for a layout-support failure
+LAYOUT_SUPPORT_PROBLEM = (
+    "The installed PDF layout libraries are not the validated configuration "
+    "(reason: {reason}; installed: {installed}; required: reportlab "
+    f"{pdf_layout_compat.SUPPORTED_REPORTLAB_VERSION}, uharfbuzz "
+    f"{pdf_layout_compat.SUPPORTED_UHARFBUZZ_VERSION}), so Hindi text cannot be "
+    "laid out safely. Install the backend requirements (pip install -r requirements.txt)."
+)
+
+# Styles that carry document text. Their effective settings are checked
+# before generation (no unvalidated hyphenation or URI splitting).
+TEXT_STYLE_NAMES = ("FIRTitle", "SectionHeader", "FIRBody", "Footer")
 
 # Bundled fonts: registered name -> file in services/fonts/
 FONT_DIR = os.path.join(os.path.dirname(__file__), "fonts")
@@ -165,6 +197,19 @@ class PDFService:
                     "cannot be rendered correctly. Install the backend requirements "
                     "(pip install -r requirements.txt)."
                 )
+        reason = _LAYOUT_INSTALL_FAILURE
+        if reason is None:
+            try:
+                pdf_layout_compat.verify_installed()
+                pdf_layout_compat.check_paragraph_styles(
+                    [self.styles[name] for name in TEXT_STYLE_NAMES]
+                )
+            except (HookAssumptionError, HookIntegrityError) as error:
+                reason = type(error).reason
+        if reason is not None:
+            return LAYOUT_SUPPORT_PROBLEM.format(
+                reason=reason, installed=pdf_layout_compat.library_versions()
+            )
         return None
 
     def ensure_ready(self) -> None:
@@ -258,9 +303,19 @@ class PDFService:
 
         Returns:
             str: Path to generated PDF file
+
+        Raises:
+            PDFRenderingUnavailableError: the installation cannot render
+                correctly (font, shaping library or D4 layout support).
+            LayoutContentError: the text cannot be laid out safely (for
+                example one syllable wider than a line); no file is left.
+            HookIntegrityError: an internal layout check failed; no file is left.
         """
         # Refuse before creating any file if the text cannot be rendered correctly
         self.ensure_ready()
+        pdf_layout_compat.validate_source_text(fir_content)
+        if self._is_approved(status):
+            pdf_layout_compat.validate_source_text(approved_by)
 
         # Ensure output directory exists
         os.makedirs(self.output_dir, exist_ok=True)
@@ -292,8 +347,16 @@ class PDFService:
                 status=status, approved_by=approved_by, approved_at=approved_at,
             )
 
-            # Generate PDF
-            doc.build(elements, onFirstPage=self._add_header_footer, onLaterPages=self._add_header_footer)
+            # Generate PDF. Everything that shapes text or writes fonts runs
+            # inside one D4 document context: its private glyph codes exist
+            # only for this document and are discarded when it ends.
+            try:
+                with pdf_layout_compat.document_context():
+                    doc.build(elements, onFirstPage=self._add_header_footer, onLaterPages=self._add_header_footer)
+            except HookAssumptionError:
+                raise PDFRenderingUnavailableError(
+                    self.readiness_problem() or "PDF layout support is unavailable."
+                ) from None
 
             filepath = self._finalize_pdf(temp_path, case_id)
         except BaseException:

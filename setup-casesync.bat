@@ -8,7 +8,7 @@ echo    CaseSync First Time Setup
 echo ================================
 echo.
 echo This will install all dependencies for both backend and frontend.
-echo Make sure you have Python 3.10+ and Node.js installed.
+echo Make sure you have Python 3.11+ and Node.js installed.
 echo.
 echo Press any key to continue or Ctrl+C to cancel...
 pause >nul
@@ -24,7 +24,14 @@ REM Check Python
 echo 📋 Checking Python installation...
 python --version >nul 2>&1
 if %errorlevel% neq 0 (
-    echo ❌ ERROR: Python not found! Please install Python 3.10 or higher.
+    echo ❌ ERROR: Python not found! Please install Python 3.11 or higher.
+    echo Download from: https://www.python.org/downloads/
+    pause
+    exit /b 1
+)
+python -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
+if %errorlevel% neq 0 (
+    echo ❌ ERROR: Python 3.11 or higher is required.
     echo Download from: https://www.python.org/downloads/
     pause
     exit /b 1

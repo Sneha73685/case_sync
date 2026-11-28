@@ -14,11 +14,21 @@ from database import get_db
 from models.models import Case, FIRDraft, Entity, CaseStatusEnum
 from schemas.schemas import PDFGenerateResponse
 from services.pdf_service import pdf_service, PDFRenderingUnavailableError
+from services.pdf_layout_compat import HookIntegrityError, LayoutContentError
 from services.case_files import find_case_pdfs
 from services.case_status import ensure_not_approved
-from core.errors import internal_error
+from core.errors import describe_error_location, internal_error
 
 logger = logging.getLogger(__name__)
+
+# Fixed reply when the text cannot be laid out safely (D4 layout hooks). It
+# never quotes the text: the officer is told what kind of problem to fix.
+LAYOUT_REFUSED_MESSAGE = (
+    "The PDF was not generated: the FIR text contains a word, syllable or "
+    "character sequence that cannot be printed correctly (for example a single "
+    "syllable wider than a line, a vowel sign without a consonant, or text in an "
+    "unsupported script). Edit the FIR text and try again."
+)
 
 
 router = APIRouter()
@@ -83,6 +93,21 @@ async def generate_pdf(
             status_code=503,
             detail="PDF generation is not available on this server: a required font "
                    "or the text-shaping component is not installed."
+        )
+    except LayoutContentError as e:
+        # The text, not the server, is the problem. Only the reason code is
+        # logged (never the text); no file was left behind.
+        logger.warning("PDF generation refused: unsupported layout content (%s)", type(e).reason)
+        raise HTTPException(status_code=422, detail=LAYOUT_REFUSED_MESSAGE)
+    except HookIntegrityError as e:
+        # An internal layout check failed: the generic 500, logged once with
+        # the reason code and code location only.
+        logger.error(
+            "PDF generation failed: HookIntegrityError(%s) at %s",
+            type(e).reason, describe_error_location(e)
+        )
+        raise HTTPException(
+            status_code=500, detail="PDF generation failed due to an internal error."
         )
     except Exception as e:
         raise internal_error(logger, "PDF generation", e)
