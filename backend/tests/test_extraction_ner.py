@@ -19,7 +19,8 @@ import pytest
 
 from services.extraction import extraction_service
 from services.extraction import ner
-from services.extraction.ner import ENGLISH_MODEL, NER_MIN_CONFIDENCE, PretrainedNER, model_for
+from services.extraction.ner import (ENGLISH_MODEL, ENGLISH_MODEL_REVISION, NER_MIN_CONFIDENCE,
+                                     PretrainedNER, model_for)
 
 
 def fake_transformers(monkeypatch, pipeline):
@@ -56,6 +57,8 @@ def test_the_model_is_not_loaded_until_first_use(monkeypatch):
     args, kwargs = calls[0]
     assert args == ("ner",)
     assert kwargs["model"] == kwargs["tokenizer"] == ENGLISH_MODEL
+    # One pipeline revision pins the model and the tokenizer (same repository)
+    assert kwargs["revision"] == ENGLISH_MODEL_REVISION == "d1a3e8f13f8c3566299d95fcfc9a8d2382a9affc"
     assert kwargs["aggregation_strategy"] == "simple"
 
 

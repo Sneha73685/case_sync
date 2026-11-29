@@ -35,6 +35,12 @@ logger = logging.getLogger(__name__)
 # The model used for every language (see the module docstring).
 ENGLISH_MODEL = "dslim/bert-base-NER"
 
+# The immutable Hub commit of ENGLISH_MODEL that is loaded, for both the model
+# and its tokenizer (never the moving ``main`` branch). A cache without this
+# snapshot does not load another revision: loading fails and extraction
+# continues with the rules alone.
+ENGLISH_MODEL_REVISION = "d1a3e8f13f8c3566299d95fcfc9a8d2382a9affc"
+
 # Model entities scoring below this are recorded but not promoted.
 NER_MIN_CONFIDENCE = 0.6
 
@@ -101,6 +107,7 @@ class PretrainedNER:
             model = model_for('en')
             logger.info("Loading NER model")
             self.ner_pipeline = pipeline("ner", model=model, tokenizer=model,
+                                         revision=ENGLISH_MODEL_REVISION,
                                          aggregation_strategy="simple")
             logger.info("NER model loaded successfully.")
         except ImportError:
