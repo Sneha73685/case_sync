@@ -1,6 +1,8 @@
 # ── Backend Dockerfile ──────────────────────────────────────────────────────
 # Uses Python 3.11-slim. Torch is installed CPU-only to keep the image lean.
-# The HuggingFace NER model is downloaded on first startup (cached in a volume).
+# The HuggingFace NER model is not in the image and is never downloaded at run
+# time: provision it once into the hf_cache volume (README, "Docker"):
+#   docker compose run --rm backend python provision_models.py
 # ─────────────────────────────────────────────────────────────────────────────
 
 FROM python:3.11-slim

@@ -10,6 +10,10 @@ model the application already used (``dslim/bert-base-NER``), unchanged:
 
 - it is loaded lazily, once, on the first extraction (importing or starting
   the application needs no model);
+- it is read from the local Hugging Face cache only, at one immutable
+  revision (ENGLISH_MODEL_REVISION): loading never contacts the Hub and never
+  downloads. The cache is filled once, explicitly, by
+  ``python provision_models.py`` (backend/provision_models.py);
 - if ``transformers`` is missing or the model cannot be loaded, extraction
   continues with the rules alone; only the exception TYPE is logged;
 - the model is used for every case language, as before. It is an English
@@ -28,6 +32,7 @@ role they have in the case.
 """
 
 import logging
+import os
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -40,6 +45,12 @@ ENGLISH_MODEL = "dslim/bert-base-NER"
 # snapshot does not load another revision: loading fails and extraction
 # continues with the rules alone.
 ENGLISH_MODEL_REVISION = "d1a3e8f13f8c3566299d95fcfc9a8d2382a9affc"
+
+# The files of that revision the model and tokenizer load: the only files
+# provision_models.py downloads and verifies, and the files the cache lookup
+# requires (a snapshot missing one of them is not used).
+ENGLISH_MODEL_FILES = ("config.json", "model.safetensors", "vocab.txt", "tokenizer_config.json",
+                       "special_tokens_map.json", "added_tokens.json")
 
 # Model entities scoring below this are recorded but not promoted.
 NER_MIN_CONFIDENCE = 0.6
@@ -56,6 +67,22 @@ def model_for(language: str) -> str:
     """The pretrained model used for ``language``: the English model for every
     language while the C10 cut is in force (no Devanagari model)."""
     return ENGLISH_MODEL
+
+
+def cached_model_dir(model: str, revision: str, files) -> str:
+    """
+    The local Hugging Face cache snapshot of ``model`` at the commit
+    ``revision`` (``.../snapshots/<revision>``) holding ``files``. Never
+    contacts the Hub and never downloads; raises when that exact snapshot is
+    not cached (another cached revision is never used).
+    """
+    from huggingface_hub import snapshot_download
+
+    path = snapshot_download(model, revision=revision, allow_patterns=list(files),
+                             local_files_only=True)
+    if os.path.basename(os.path.normpath(path)) != revision:
+        raise LookupError("cached snapshot is not the pinned revision")
+    return path
 
 
 def convert_numpy_types(obj):
@@ -104,10 +131,11 @@ class PretrainedNER:
         try:
             from transformers import pipeline
 
-            model = model_for('en')
+            # Model and tokenizer both load from the one pinned snapshot
+            # directory, so no Hub lookup (and no retry delay) can occur.
+            model = cached_model_dir(model_for('en'), ENGLISH_MODEL_REVISION, ENGLISH_MODEL_FILES)
             logger.info("Loading NER model")
             self.ner_pipeline = pipeline("ner", model=model, tokenizer=model,
-                                         revision=ENGLISH_MODEL_REVISION,
                                          aggregation_strategy="simple")
             logger.info("NER model loaded successfully.")
         except ImportError:

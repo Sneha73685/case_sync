@@ -30,7 +30,7 @@ This is an undergraduate project under development. Read [Current limitations](#
 - **Python 3.11+**, **FastAPI**
 - **SQLite** through **SQLAlchemy**, schema managed by **Alembic** migrations
 - **Speech-to-text**: by default the local **Faster-Whisper** engine (`faster-whisper` 1.2.1, model `mobiuslabsgmbh/faster-whisper-large-v3-turbo` at a pinned revision, int8 on CPU), read from the local Hugging Face cache only, so nothing is downloaded at run time. Optionally the **Deepgram API** (external service, model `nova-2`, called over HTTPS), used only when explicitly enabled. See [`docs/architecture/local_asr_adapter.md`](docs/architecture/local_asr_adapter.md) and [`docs/architecture/adr/001_asr_runtime.md`](docs/architecture/adr/001_asr_runtime.md)
-- **Entity extraction**: the pre-trained English model `dslim/bert-base-NER` (Hugging Face `transformers`) plus regular-expression patterns. The model is English only; Hindi text is covered by the patterns alone. The `NER_MODEL` setting is not used by the code.
+- **Entity extraction**: the pre-trained English model `dslim/bert-base-NER` (Hugging Face `transformers`) at a pinned revision, read from the local Hugging Face cache only, plus regular-expression patterns. The model is English only; Hindi text is covered by the patterns alone. The `NER_MODEL` setting is not used by the code. See [Entity model (NER)](#entity-model-ner).
 - **ReportLab** with **uharfbuzz** (HarfBuzz text shaping) and the bundled **Mukta** fonts for PDFs
 
 ### Frontend
@@ -102,6 +102,7 @@ case_sync/
 - Python 3.11 or higher (the PDF layout support, `services/pdf_layout_compat.py`, refuses older versions)
 - Node.js 20 or higher (the frontend test runner, Vitest 4, requires Node 20, 22 or 24+; the Docker build uses Node 20)
 - For transcription with the default local engine: the packages in `backend/requirements-asr.txt` and the model (about 1.6 GB), installed once per machine while online, as described in [`docs/architecture/local_asr_adapter.md`](docs/architecture/local_asr_adapter.md) ("Installing the local engine and model"). Without them the application starts, but audio upload is refused with 503 ("Speech-to-text is not configured on the server").
+- For model-assisted entity extraction: the entity model (about 434 MB), provisioned once per machine while online with `python provision_models.py` (see [Entity model (NER)](#entity-model-ner)). Without it the application starts and extraction uses the regular-expression patterns alone.
 - A Deepgram API key is **not** needed for the default setup. It is needed only if you choose the optional Deepgram engine (see [Configuration](#configuration)).
 - FFmpeg, which provides the two executables `ffprobe` (checks every uploaded recording) and `ffmpeg` (converts accepted recordings for transcription). Install it with the system package manager (for example `brew install ffmpeg` on macOS, `apt-get install ffmpeg` on Debian/Ubuntu) so both are on `PATH`, or point `FFPROBE_PATH` and `FFMPEG_PATH` at them. Without them the application starts, but uploads are refused and processing fails (see [Recordings](#recordings-intake-conversion-and-storage)). The Docker image includes them.
 
@@ -116,6 +117,7 @@ source venv/bin/activate        # Linux/macOS
 pip install -r requirements.txt
 pip install -r requirements-asr.txt   # the local speech-to-text engine (default)
 # then install the model once, while online: docs/architecture/local_asr_adapter.md
+python provision_models.py            # the entity model, once, while online (Entity model (NER) below)
 
 cp .env.example .env
 # the defaults select the local engine; DEEPGRAM_API_KEY is needed only for the optional Deepgram engine
@@ -140,6 +142,23 @@ uvicorn main:app --reload --port 8000
 ```
 
 Keep the `.env` file out of version control and do not enable `DEBUG` outside local debugging (it logs SQL statements).
+
+#### Entity model (NER)
+
+- **Model and revision.** `dslim/bert-base-NER` at the immutable Hub commit `d1a3e8f13f8c3566299d95fcfc9a8d2382a9affc` (`ENGLISH_MODEL` and `ENGLISH_MODEL_REVISION` in `backend/services/extraction/ner.py`). The model and its tokenizer are both loaded from that one cache snapshot; the moving `main` branch is never used.
+- **Validated stack.** Python 3.11.18, PyTorch 2.6.0+cpu, Transformers 5.24.1, NumPy 1.26.4 (the production image, `backend/Dockerfile`). Transformers 5 disables PyTorch below 2.6, and the model then cannot load.
+- **Provisioning** (once per machine or Docker volume, online), from `backend/`:
+
+  ```bash
+  python provision_models.py           # download the pinned revision if needed, then verify it
+  python provision_models.py --check   # verify only; never contacts the Hub (exit status 1 on failure)
+  ```
+
+  The Hub must report the pinned commit before anything is downloaded. Only the six files the application loads are downloaded (`config.json`, `model.safetensors`, `vocab.txt`, `tokenizer_config.json`, `special_tokens_map.json`, `added_tokens.json`), and each is checked against the size and SHA-256 recorded in `provision_models.py`. Rerunning is safe: a verified cache is not downloaded again, missing files are added, and nothing else in the cache is changed or deleted. A file that differs from the pinned revision fails the check and is not replaced; delete that model's folder (`models--dslim--bert-base-NER`) and provision again. `HF_HUB_OFFLINE=1` makes provisioning refuse to run.
+- **Cache location.** The default Hugging Face cache: `HF_HUB_CACHE`, else `$HF_HOME/hub`, else `~/.cache/huggingface/hub`. In Docker it is `/app/.hf_cache/hub` (`HF_HOME=/app/.hf_cache`), the `hf_cache` volume, shared by provisioning and the application. The local speech-to-text model uses the same cache by default.
+- **At run time** the model is loaded on the first extraction, from the local cache only: the application never downloads it and never contacts the Hub for it (no retry delay without a network), and it can run from a read-only cache. No global offline setting is needed or set.
+- **Without the model** (not provisioned, incomplete, or only another revision cached) loading fails at once, the log reports `NER model could not be loaded (<error type>). Using rule-based extraction only.`, and every extraction uses the patterns alone until the model is provisioned and the backend restarted. Another cached revision is never used instead. Run `python provision_models.py --check` after installing or deploying to confirm the model is in place.
+- **Size.** About 434 MB on disk (`model.safetensors` is 433 MB). The weights are not in Git and not in the Docker image; with `huggingface_hub` 2.5 the cache also holds small lock, log and file-listing entries.
 
 #### Database and migrations
 
@@ -183,11 +202,12 @@ Build the images, then create the database on the `backend_data` volume with an 
 ```bash
 docker compose build
 docker compose run --rm backend alembic upgrade head
+docker compose run --rm backend python provision_models.py
 docker compose run --rm -it backend python manage_officers.py create --badge MH-1234 --name "A. Sharma" --station "Central P.S."
 docker compose up -d
 ```
 
-The officer command needs `-it`: the password is typed at an interactive prompt.
+The officer command needs `-it`: the password is typed at an interactive prompt. `provision_models.py` puts the pinned entity model into the `hf_cache` volume (online, once per volume; see [Entity model (NER)](#entity-model-ner)); without it extraction uses the patterns alone. Check a volume without contacting the Hub with `docker compose run --rm backend python provision_models.py --check`.
 
 The application is then served on http://localhost (nginx, which forwards `/api/` to the backend) with the API also published on port 8000. The container never migrates by itself: after an update that adds a migration, the backend refuses to start until `docker compose run --rm backend alembic upgrade head` has been run again (back up the volume's `casesync.db` first). A volume whose database was created at startup by an earlier version (tables, but no Alembic version table) must be adopted first, as described in `backend/migrations/README.md`.
 
@@ -196,7 +216,7 @@ Docker volumes (`docker-compose.yml`):
 | Volume | Mounted at | Holds |
 |---|---|---|
 | `backend_data` | `/app/data` | `casesync.db`, `uploads/` and `pdfs/` (the compose file sets `DATABASE_URL`, `UPLOAD_DIR` and `PDF_OUTPUT_DIR` to paths under `/app/data`). This is the only application-data volume; back it up before migrating |
-| `hf_cache` | `/app/.hf_cache` | The Hugging Face model cache, so the entity model is downloaded once (on the first extraction) and kept across rebuilds. No case data |
+| `hf_cache` | `/app/.hf_cache` | The Hugging Face model cache: the pinned entity model, put there once by `provision_models.py` and kept across rebuilds and container recreation (the application only reads it). No case data |
 
 Never mount a volume over `/app` itself: it would hide the code in the image.
 
@@ -213,6 +233,16 @@ python -m pytest
 ```
 
 The tests use a temporary database and temporary folders, never `casesync.db`, `uploads/` or `pdfs/`, and make no network calls.
+
+**The ordinary run is rules-only for entities.** An autouse fixture in `tests/conftest.py` disables the entity model for every test, so the suite neither needs nor loads it; tests that exercise model output use fakes. `tests/test_provision_models.py` checks provisioning against a synthetic cache, without a network or the model.
+
+**Real-model entity tests (opt-in).** Tests marked `slow` run only with `--run-slow`. With the entity model provisioned (`python provision_models.py`), from `backend/`:
+
+```bash
+python -m pytest --run-slow tests/test_extraction_ner.py tests/test_ner_golden_integration.py
+```
+
+They load the real model at the pinned revision, with every network connection refused, check the cached files against the pinned hashes, and fail (never skip) when the model is missing or altered. `tests/test_ner_golden_integration.py` runs the ten C11 golden transcripts (`tests/test_assemble.py`) through the real extraction, evidence verification and field assembly, and compares each with the validated model-enabled output: the expected FIR values, all 51 fields (values, evidence and candidates), every model entity (group, exact transcript slice and offsets, score within 1e-4, promotion, place role, supersession), the superseded rule entries, and `person_names`, `locations` and `dates` in order. `--run-slow` alone also runs the real speech-to-text test, which needs that model too.
 
 **Audio tests need FFmpeg.** The tests that run the real `ffprobe` and `ffmpeg` on generated recordings (in `tests/test_audio_service.py`, `tests/test_upload_intake.py` and `tests/test_audio_conversion_pipeline.py`) are **skipped**, not failed, when the tools are not on `PATH` ("ffmpeg/ffprobe not installed" in `pytest -rs` output). A test run without FFmpeg therefore passes without checking real audio handling. Install FFmpeg first and confirm with `python -m pytest -rs` that none of these tests is reported as skipped.
 
@@ -240,7 +270,7 @@ Timestamps are shown in the viewer's timezone, so the frontend tests are written
 Two further sets of scripts are **not** part of the standard commands above:
 
 - **ASR evaluation tools** (`docs/asr-evaluation/`) have their own tests, which `backend/pytest.ini` does not collect. Run them separately, as described in [`docs/asr-evaluation/README.md`](docs/asr-evaluation/README.md): `python -m pytest docs/asr-evaluation/tests -p no:cacheprovider` from the repository root, with the backend environment active.
-- **Manual scripts** `backend/test_deepgram.py`, `backend/test_simple.py` and `backend/test_incident_extraction.py` are developer scripts run directly with `python`, not automated tests, and are excluded from pytest. `test_deepgram.py` sends an audio file to the real Deepgram API (it needs `DEEPGRAM_API_KEY`); `test_simple.py` only checks the Deepgram configuration; `test_incident_extraction.py` runs the entity extraction service, which may download the entity model on first use.
+- **Manual scripts** `backend/test_deepgram.py`, `backend/test_simple.py` and `backend/test_incident_extraction.py` are developer scripts run directly with `python`, not automated tests, and are excluded from pytest. `test_deepgram.py` sends an audio file to the real Deepgram API (it needs `DEEPGRAM_API_KEY`); `test_simple.py` only checks the Deepgram configuration; `test_incident_extraction.py` runs the entity extraction service, which uses the provisioned entity model (patterns alone without it).
 
 ## Using the application
 
@@ -655,7 +685,8 @@ Approved at: <YYYY-MM-DD HH:MM:SS UTC, or "Not recorded">
 - **Processing fails with `audio_conversion_failed` or `audio_conversion_timeout`**: see [Recordings](#recordings-intake-conversion-and-storage). Retry once; the original recording is never lost.
 - **Every upload fails with 500** while the audio checks pass: the upload folder probably does not support hard links (see [Filesystem requirements](#filesystem-requirements)).
 - **Upload refused with an nginx "413 Request Entity Too Large" page** (Docker): the request is larger than nginx's `client_max_body_size`. If the file is within `MAX_UPLOAD_SIZE`, the two limits are out of step (see [Upload size limits](#upload-size-limits)).
-- **First extraction is slow**: the entity model is downloaded and loaded the first time it is used.
+- **First extraction is slower**: the entity model is loaded from the local cache the first time it is used.
+- **Entities come from the patterns only** (log: `NER model could not be loaded (...)`): the entity model is not provisioned, or not at the pinned revision. Run `python provision_models.py` from `backend/` (in Docker: `docker compose run --rm backend python provision_models.py`) while online, then restart the backend.
 - **PDF download fails with 503**: run `pip install -r requirements.txt` in the backend environment (the `uharfbuzz` package is missing) or restore `backend/services/fonts/`.
 - **Delete button missing**: only DRAFT cases can be deleted.
 - **Approve button missing**: the draft must be REVIEWED first; editing the text returns it to DRAFT.

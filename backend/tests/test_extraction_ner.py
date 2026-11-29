@@ -8,6 +8,8 @@ model. One opt-in test loads the real cached English model:
 
 It never downloads (HF_HUB_OFFLINE=1 is set by conftest, and every socket
 connection is refused); a model missing from the cache is a failure.
+Provision it first: ``python provision_models.py``. The ten C11 golden
+transcripts with the real model: tests/test_ner_golden_integration.py.
 """
 
 import asyncio
@@ -19,14 +21,21 @@ import pytest
 
 from services.extraction import extraction_service
 from services.extraction import ner
-from services.extraction.ner import (ENGLISH_MODEL, ENGLISH_MODEL_REVISION, NER_MIN_CONFIDENCE,
-                                     PretrainedNER, model_for)
+from services.extraction.ner import (ENGLISH_MODEL, ENGLISH_MODEL_FILES, ENGLISH_MODEL_REVISION,
+                                     NER_MIN_CONFIDENCE, PretrainedNER, model_for)
 
 
-def fake_transformers(monkeypatch, pipeline):
+FAKE_SNAPSHOT = f"/fake-cache/models--dslim--bert-base-NER/snapshots/{ENGLISH_MODEL_REVISION}"
+
+
+def fake_transformers(monkeypatch, pipeline, snapshot_download=None):
+    """Mocked transformers and huggingface_hub (no model, no cache read)."""
     module = types.ModuleType("transformers")
     module.pipeline = pipeline
     monkeypatch.setitem(sys.modules, "transformers", module)
+    hub = types.ModuleType("huggingface_hub")
+    hub.snapshot_download = snapshot_download or (lambda *a, **k: FAKE_SNAPSHOT)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
 
 
 # --------------------------------------------------------------- model selection
@@ -46,20 +55,60 @@ def test_no_indic_model_is_referenced():
 # --------------------------------------------------------------- loading
 
 def test_the_model_is_not_loaded_until_first_use(monkeypatch):
-    calls = []
-    fake_transformers(monkeypatch, lambda *a, **k: calls.append((a, k)) or (lambda text: []))
+    calls, lookups = [], []
+    fake_transformers(monkeypatch, lambda *a, **k: calls.append((a, k)) or (lambda text: []),
+                      snapshot_download=lambda *a, **k: lookups.append((a, k)) or FAKE_SNAPSHOT)
     adapter = PretrainedNER()
-    assert adapter.ner_pipeline is None and calls == []
+    assert adapter.ner_pipeline is None and calls == [] and lookups == []
 
     adapter.find("Asha Verma lives in Delhi", "en")
     adapter.find("again", "en")
     assert len(calls) == 1
+    # The one pinned snapshot is looked up in the local cache only
+    assert lookups == [((ENGLISH_MODEL,), {"revision": ENGLISH_MODEL_REVISION,
+                                           "allow_patterns": list(ENGLISH_MODEL_FILES),
+                                           "local_files_only": True})]
+    assert ENGLISH_MODEL_REVISION == "d1a3e8f13f8c3566299d95fcfc9a8d2382a9affc"
     args, kwargs = calls[0]
     assert args == ("ner",)
-    assert kwargs["model"] == kwargs["tokenizer"] == ENGLISH_MODEL
-    # One pipeline revision pins the model and the tokenizer (same repository)
-    assert kwargs["revision"] == ENGLISH_MODEL_REVISION == "d1a3e8f13f8c3566299d95fcfc9a8d2382a9affc"
+    # Model and tokenizer load from that same snapshot directory
+    assert kwargs["model"] == kwargs["tokenizer"] == FAKE_SNAPSHOT
     assert kwargs["aggregation_strategy"] == "simple"
+    assert set(kwargs) == {"model", "tokenizer", "aggregation_strategy"}
+
+
+def test_a_snapshot_of_another_revision_is_never_loaded(monkeypatch, caplog):
+    calls = []
+    other = "/fake-cache/models--dslim--bert-base-NER/snapshots/" + "0" * 40
+    fake_transformers(monkeypatch, lambda *a, **k: calls.append(k) or (lambda text: []),
+                      snapshot_download=lambda *a, **k: other)
+    adapter = PretrainedNER()
+    assert adapter.find("Asha Verma", "en") == []
+    assert calls == [] and adapter.ner_pipeline is None
+    assert "LookupError" in caplog.text and "rule-based extraction only" in caplog.text
+
+
+def test_an_uncached_pinned_revision_falls_back_without_the_network(monkeypatch, tmp_path, caplog):
+    """Real huggingface_hub lookup on a synthetic cache holding only ANOTHER
+    revision of the model: the adapter falls back; it never uses that revision."""
+    constants = pytest.importorskip("huggingface_hub.constants")
+    repo = tmp_path / "models--dslim--bert-base-NER"
+    other = "0" * 40
+    (repo / "snapshots" / other).mkdir(parents=True)
+    (repo / "snapshots" / other / "config.json").write_text("{}")
+    (repo / "refs").mkdir()
+    (repo / "refs" / "main").write_text(other)
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+    for name in ("connect", "connect_ex"):
+        monkeypatch.setattr(socket.socket, name, _refuse_network)
+    module = types.ModuleType("transformers")
+    module.pipeline = lambda *a, **k: pytest.fail("pipeline built from another revision")
+    monkeypatch.setitem(sys.modules, "transformers", module)
+
+    adapter = PretrainedNER()
+    assert adapter.find("Asha Verma", "en") == []
+    assert adapter.ner_pipeline is None and adapter._model_load_attempted is True
+    assert "rule-based extraction only" in caplog.text
 
 
 def test_missing_transformers_falls_back_to_rules(monkeypatch):
@@ -138,9 +187,9 @@ def test_real_english_model_offline(monkeypatch):
 
     adapter = PretrainedNER()
     if adapter.get_pipeline() is None:
-        pytest.fail(f"{ENGLISH_MODEL} is not loadable offline. Install transformers and cache "
-                    f"the model once while online: python -c \"from transformers import pipeline; "
-                    f"pipeline('ner', model='{ENGLISH_MODEL}')\"")
+        pytest.fail(f"{ENGLISH_MODEL}@{ENGLISH_MODEL_REVISION} is not loadable offline. Install "
+                    f"transformers and provision the model once while online: "
+                    f"python provision_models.py (from backend/)")
 
     text = ("My name is Asha Verma and I live in Delhi. Ramesh Kumar took my phone in Mumbai. "
             "John Smith works in London.")
