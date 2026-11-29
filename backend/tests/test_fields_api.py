@@ -20,7 +20,8 @@ from models.models import (
     AuditEvent, Case, Entity, FieldDecision, FIRSnapshot, LanguageEnum, Officer,
 )
 from services.entity_store import store_extraction
-from services.extraction import extraction_service
+from services import field_review
+from services.extraction import extraction_service, rules
 from services.field_review import ALWAYS_REQUIRED_FIELDS, CATALOGUE_VERSION, SECTION_TITLES
 from services.transcript_versions import create_correction, get_current_transcript, new_original_transcript
 
@@ -200,6 +201,66 @@ def test_accepting_a_candidate_stores_the_server_value_and_evidence(db, client, 
     assert row.source_transcript_id == current.id and row.extractor_version == "c10-v1"
     assert row.decided_by_officer_id == test_officer_id
     assert row.ai_field["candidates"][0]["candidate_id"] == candidate(state, NAME)["candidate_id"]
+
+
+# A candidate ID (a SHA-256 hex digest) that starts with twelve decimal
+# digits, as an Aadhaar number has: the Aadhaar mask would change it.
+DIGIT_RUN_PREFIX = "621523838687b"
+
+
+@pytest.fixture
+def digit_run_candidate_ids(monkeypatch):
+    """Every candidate ID starts with DIGIT_RUN_PREFIX (still unique, 64 hex characters)."""
+    real = field_review.candidate_id
+    monkeypatch.setattr(field_review, "candidate_id",
+                        lambda *args, **kwargs: DIGIT_RUN_PREFIX + real(*args, **kwargs)[len(DIGIT_RUN_PREFIX):])
+
+
+def stored_ai_field(db, case_id):
+    """The ai_field column of the case's only decision, as the database holds it."""
+    [raw] = db.execute(text("SELECT ai_field FROM field_decisions WHERE case_id = :c"),
+                       {"c": case_id.hex}).scalars().all()
+    return json.loads(raw)
+
+
+def test_a_candidate_id_with_an_aadhaar_like_digit_run_is_stored_exactly(db, client, digit_run_candidate_ids):
+    case_id = make_case(db, FULL)
+    state = state_of(client, case_id)
+    chosen = candidate(state, NAME)["candidate_id"]
+    assert chosen.startswith(DIGIT_RUN_PREFIX) and len(chosen) == 64
+    assert rules.contains_aadhaar(chosen)
+
+    response = decide(client, case_id, NAME, "accept", state, candidate_id=chosen)
+    assert response.status_code == 201, response.text
+    assert response.json()["field"]["decision"]["ai_candidates_changed"] is False
+
+    # Stored and read back byte for byte
+    assert stored_ai_field(db, case_id)["candidates"][0]["candidate_id"].encode() == chosen.encode()
+    [row] = decisions_of(db, case_id, NAME)
+    assert row.ai_field["candidates"][0]["candidate_id"] == chosen
+    # The server's value and evidence, as without the digit run
+    assert (row.action, row.value) == ("accept", "Asha Verma")
+    assert row.evidence == {"start": 11, "end": 21, "quote": "Asha Verma"}
+    assert row.ai_field["candidates"][0]["evidence"]["quote"] == "Asha Verma"
+
+    field = field_of(state_of(client, case_id), NAME)
+    assert field["candidates"][0]["candidate_id"] == chosen
+    assert field["decision"]["validity"] == "current"
+    assert field["decision"]["ai_candidates_changed"] is False
+
+
+def test_aadhaar_like_officer_values_stay_masked_beside_an_exact_candidate_id(db, client, digit_run_candidate_ids):
+    case_id = make_case(db, FULL, complainant_name="Asha 2345 6789 0123")
+    state = state_of(client, case_id)
+    chosen = candidate(state, NAME)["candidate_id"]
+    response = decide(client, case_id, NAME, "accept", state, candidate_id=chosen,
+                      reason="The registration copy is wrong")
+    assert response.status_code == 201, response.text
+
+    stored = stored_ai_field(db, case_id)
+    assert stored["officer_values"] == [{"value": "Asha XXXX XXXX 0123", "source": "registration"}]
+    assert "2345 6789" not in json.dumps(stored) and "6789 0123" not in json.dumps(stored)
+    assert stored["candidates"][0]["candidate_id"] == chosen
 
 
 @pytest.mark.parametrize("candidate_id, status", [

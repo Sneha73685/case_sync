@@ -810,8 +810,14 @@ def _candidate_evidence(candidate: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _stored_ai_field(field: Dict[str, Any]) -> Dict[str, Any]:
-    """The assembled field as the decision keeps it, with Aadhaar-like numbers masked."""
-    return _mask({
+    """
+    The assembled field as the decision keeps it, with Aadhaar-like numbers
+    masked. Candidate IDs are kept exactly: each is a SHA-256 hex digest
+    (candidate_id), not content, and ai_candidates_changed compares them with
+    the current candidates' IDs. A digest can hold twelve decimal digits in a
+    row ("621523838687..."), which the mask would otherwise change.
+    """
+    stored = _mask({
         "field_id": field["field_id"], "status": field["status"], "value": field["value"],
         "origin": field["origin"], "warnings": field["warnings"],
         "candidates": [{
@@ -820,6 +826,10 @@ def _stored_ai_field(field: Dict[str, Any]) -> Dict[str, Any]:
         } for c in field["candidates"]],
         "officer_values": field["officer_values"],
     })
+    for kept, candidate in zip(stored["candidates"], field["candidates"]):
+        if _CANDIDATE_ID.fullmatch(candidate["candidate_id"]):
+            kept["candidate_id"] = candidate["candidate_id"]
+    return stored
 
 
 @dataclass

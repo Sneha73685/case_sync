@@ -5,6 +5,7 @@ evidence validation, and decision validity. No database needed except where
 a FieldDecision object is built in memory. All data is synthetic.
 """
 
+import json
 import uuid
 from types import SimpleNamespace
 
@@ -12,6 +13,7 @@ import pytest
 
 from services import field_review as fr
 from services.assemble import CATALOGUE_BY_ID, FIELD_CATALOGUE
+from services.extraction import rules
 from services.field_review import FieldReviewError
 
 AADHAAR = "2345 6789 0123"
@@ -250,6 +252,51 @@ def test_changed_ai_candidates_are_informational():
     assert not fr.ai_candidates_changed(decision, {"candidates": [{"candidate_id": "a" * 64}]})
     assert fr.ai_candidates_changed(decision, {"candidates": [{"candidate_id": "b" * 64}]})
     assert not fr.ai_candidates_changed(decision, None)
+
+
+# ===================================================================== stored AI field
+
+# A SHA-256 hex digest with twelve decimal digits in a row, as an Aadhaar number has
+DIGIT_RUN_ID = "621523838687b3904" + "e" * 34 + "f1712c3bf561c"
+
+
+def _assembled(candidate_id, value="Asha Verma", officer=()):
+    return {
+        "field_id": "IIF1.06A.INF_NAME", "status": "extracted", "value": value,
+        "origin": "ai_extracted", "warnings": [],
+        "candidates": [{
+            "candidate_id": candidate_id, "value": value, "origin": "ai_extracted", "warnings": [],
+            "evidence": {"quote": value, "start": 11, "end": 11 + len(value), "match": "exact",
+                         "score": 1.0, "audio_time": None},
+        }],
+        "officer_values": [{"value": v, "source": "registration"} for v in officer],
+    }
+
+
+def test_a_stored_ai_field_keeps_candidate_ids_exactly():
+    assert len(DIGIT_RUN_ID) == 64 and fr._CANDIDATE_ID.fullmatch(DIGIT_RUN_ID)
+    assert rules.mask_aadhaar_in_text(DIGIT_RUN_ID) != DIGIT_RUN_ID   # the mask alone would change it
+    field = _assembled(DIGIT_RUN_ID)
+    stored = fr._stored_ai_field(field)
+    assert stored["candidates"][0]["candidate_id"] == DIGIT_RUN_ID
+    assert stored["candidates"][0]["evidence"] == field["candidates"][0]["evidence"]
+    # Through JSON, as the column keeps it: not a change of the AI candidates
+    decision = _decision(ai_field=json.loads(json.dumps(stored)))
+    assert not fr.ai_candidates_changed(decision, field)
+    assert fr.ai_candidates_changed(decision, _assembled("e" * 64))
+
+
+def test_a_stored_ai_field_still_masks_aadhaar_like_content():
+    field = _assembled(DIGIT_RUN_ID, value=f"Asha {AADHAAR}", officer=[f"Aadhaar {AADHAAR}"])
+    stored = fr._stored_ai_field(field)
+    masked = "Asha XXXX XXXX 0123"
+    assert stored["value"] == stored["candidates"][0]["value"] == masked
+    assert stored["candidates"][0]["evidence"]["quote"] == masked
+    assert stored["officer_values"] == [{"value": "Aadhaar XXXX XXXX 0123", "source": "registration"}]
+    assert AADHAAR not in json.dumps(stored) and "6789" not in json.dumps(stored)
+    assert stored["candidates"][0]["candidate_id"] == DIGIT_RUN_ID
+    # Only a well-formed digest is kept as it is; anything else is masked as content
+    assert fr._stored_ai_field(_assembled("234567890123"))["candidates"][0]["candidate_id"] == "XXXXXXXX0123"
 
 
 def test_catalogue_version_is_a_valid_snapshot_value():
