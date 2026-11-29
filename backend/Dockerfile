@@ -31,7 +31,10 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir torch==2.2.2+cpu \
         --index-url https://download.pytorch.org/whl/cpu
 
-RUN pip install --no-cache-dir -r requirements.txt
+# torch 2.2.2 is built against NumPy 1.x. numpy is pinned in this same,
+# final pip resolution so no requirement can bring NumPy 2 back (the dev and
+# D4 environments keep their own NumPy 2 requirement in requirements-dev.txt).
+RUN pip install --no-cache-dir -r requirements.txt "numpy==1.26.4"
 
 # Copy application source
 COPY . .
