@@ -27,12 +27,14 @@ WORKDIR /app
 # Install Python deps first (layer cache-friendly)
 COPY requirements.txt .
 
-# Install CPU-only torch separately to avoid pulling the CUDA wheel (saves ~2 GB)
-RUN pip install --no-cache-dir torch==2.2.2+cpu \
+# Install CPU-only torch separately to avoid pulling the CUDA wheel (saves ~2 GB).
+# Transformers 5 requires torch >= 2.6: below that it disables PyTorch and the
+# NER model cannot load (extraction falls back to the rules).
+RUN pip install --no-cache-dir torch==2.6.0+cpu \
         --index-url https://download.pytorch.org/whl/cpu
 
-# torch 2.2.2 is built against NumPy 1.x. numpy is pinned in this same,
-# final pip resolution so no requirement can bring NumPy 2 back (the dev and
+# This image is validated with NumPy 1.26.4. numpy is pinned in this same,
+# final pip resolution so no requirement can bring NumPy 2 in (the dev and
 # D4 environments keep their own NumPy 2 requirement in requirements-dev.txt).
 RUN pip install --no-cache-dir -r requirements.txt "numpy==1.26.4"
 
