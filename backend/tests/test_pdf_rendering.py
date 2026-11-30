@@ -152,15 +152,34 @@ def test_special_characters_build_a_pdf():
 
 
 def test_special_characters_in_field_values():
+    # A place fills a field only when the statement gives it a role
+    # (complaint_values.resolve_role): "near" makes this one the place of
+    # occurrence. The assertions name the field, so the value must be printed
+    # there intact, not merely somewhere in the statement text.
     content = draft(
-        "Synthetic statement.",
+        'Synthetic statement. The bag was snatched near "Lake" <View> by two men.',
         person_names=["D'Souza & <Co>"], locations=['"Lake" <View>'],
     )
 
     _, body = render(content)
 
-    assert "D'Souza & <Co>" in body
-    assert '"Lake" <View>' in body
+    assert "NAME OF COMPLAINANT: [Unresolved - officer to confirm] Mentioned in statement: D'Souza & <Co>" in body
+    assert '(b) Address: [Unresolved - officer to confirm] Mentioned in statement: "Lake" <View>' in body
+    build_pdf(content)
+
+
+def test_place_without_a_role_is_printed_as_unresolved():
+    """A place the statement never gives a role is not put in any field: both
+    address fields print the placeholder, unchanged by the escaping."""
+    content = draft("Synthetic statement.", locations=['"Lake" <View>'])
+
+    _, body = render(content)
+
+    placeholder = ("[Unresolved - places are mentioned in the statement, but none was "
+                   "identified for this field; officer to confirm]")
+    assert f"6. ADDRESS: {placeholder}" in body
+    assert f"(b) Address: {placeholder}" in body
+    assert '"Lake" <View>' not in body
     build_pdf(content)
 
 
@@ -332,7 +351,10 @@ def test_shaping_settings_are_bound_into_the_paragraph_renderer():
     from services.pdf_service import SHAPING_FEATURES
 
     assert SHAPING_FEATURES == {"kern": True, "liga": True, "dlig": False}
-    assert paragraph_module.shapeFragWord.keywords == {"features": SHAPING_FEATURES}
+    # Since D4 the renderer calls the layout-hook wrapper, which shapes through
+    # exactly this CaseSync binding (services/pdf_layout_compat.py).
+    binding = paragraph_module.shapeFragWord.casesync_partial
+    assert binding.keywords == {"features": SHAPING_FEATURES}
 
 
 def test_installed_reportlab_supports_shaping():
@@ -422,5 +444,6 @@ def test_requirements_declare_the_shaping_library():
     from tests.conftest import BACKEND_DIR
 
     requirements = (BACKEND_DIR / "requirements.txt").read_text()
-    assert "\nuharfbuzz" in requirements
-    assert "\nreportlab>=4.5.0" in requirements
+    # Exact pins: the D4 layout hooks are validated against these versions only
+    assert "\nuharfbuzz==0.57.0" in requirements
+    assert "\nreportlab==4.5.0" in requirements

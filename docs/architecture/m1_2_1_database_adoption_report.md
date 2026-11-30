@@ -1,5 +1,11 @@
 # M1.2.1 — Existing Database Adoption, Checkpoint A (Preparation)
 
+> **Historical report, superseded.** Note added 2026-11-20. This records the
+> preparation of 2026-11-15 and is kept as written. The adoption it prepared
+> was completed (Checkpoint B,
+> [`m1_2_1_database_adoption_execution_report.md`](m1_2_1_database_adoption_execution_report.md)).
+> Current state: [`phase3_baseline.md`](phase3_baseline.md).
+
 | | |
 |---|---|
 | Date | 2026-11-15 |

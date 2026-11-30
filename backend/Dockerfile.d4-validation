@@ -1,0 +1,39 @@
+# ── D4 validation image (TESTS ONLY - never deployed) ───────────────────────
+# Runs the backend test suite and the D4 platform validation
+# (tests/d4_validation.py) on Linux against the real production image.
+#
+# It is built FROM the production backend image (backend/Dockerfile, built
+# unchanged and tagged BASE_IMAGE), so the exact production dependency set is
+# what gets tested. Only this image adds the tests, the synthetic fixtures,
+# the test-only Python packages and the Poppler/MuPDF tools; the production
+# image stays as it is. Its own ignore file
+# (Dockerfile.d4-validation.dockerignore) lets tests/ into the build context
+# while still excluding .env, databases, uploads and generated PDFs.
+#
+#   docker build -t casesync-backend:d4-base .
+#   docker build -f Dockerfile.d4-validation --build-arg BASE_IMAGE=casesync-backend:d4-base \
+#       -t casesync-backend:d4-validation .
+#   docker run --rm --network none -v "$PWD/d4-results:/out" casesync-backend:d4-validation
+# ─────────────────────────────────────────────────────────────────────────────
+
+ARG BASE_IMAGE=casesync-backend:d4-base
+FROM ${BASE_IMAGE}
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        poppler-utils \
+        mupdf-tools \
+    && rm -rf /var/lib/apt/lists/*
+
+# Test-only Python packages (the runtime pins are already installed in the
+# base image and are not changed here). PyMuPDF is used by the validation
+# script's extraction matrix only.
+COPY requirements.txt requirements-dev.txt constraints.txt /tmp/d4/
+RUN pip install --no-cache-dir -r /tmp/d4/requirements-dev.txt -c /tmp/d4/constraints.txt \
+        "pymupdf>=1.26" \
+    && pip check
+
+COPY pytest.ini /app/pytest.ini
+COPY tests /app/tests
+
+ENV PYTHONDONTWRITEBYTECODE=1
+CMD ["sh", "-c", "python -m pytest -p no:cacheprovider -q -rf && python tests/d4_validation.py --out /out --poppler-bin /usr/bin --mutool /usr/bin/mutool"]

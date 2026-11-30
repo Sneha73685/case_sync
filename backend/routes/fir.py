@@ -15,7 +15,7 @@ from schemas.schemas import (
     FIRDraftResponse, FIRDraftUpdate, FIRGenerateRequest, FIRGenerateResponse
 )
 from services.fir_service import fir_service
-from services.case_status import ensure_not_approved, return_to_draft
+from services.case_status import ensure_not_approved, ensure_not_processing, return_to_draft
 from services.entity_provenance import fir_draft_response, is_stale_source
 from core.errors import internal_error
 
@@ -58,6 +58,7 @@ def _generate_and_store(
         raise HTTPException(status_code=404, detail="Case not found")
 
     ensure_not_approved(db, case_uuid)
+    ensure_not_processing(db, case_uuid)
 
     existing_fir = db.query(FIRDraft).filter(FIRDraft.case_id == case_uuid).first()
     if existing_fir and not replace_existing:

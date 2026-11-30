@@ -275,8 +275,8 @@ def test_repeated_upgrade_to_head_changes_nothing(at_0005):
 
 def test_model_matches_the_migrated_fir_drafts_table(at_0005, tmp_path):
     """
-    At 0006 the table is the model's table without the one column 0007 adds
-    (the complete match at head is in test_rejection_reason_migration.py).
+    At 0006 the table is the model's table without the columns 0007 and 0008
+    add (the complete match at head is in test_approval_time_migration.py).
     """
     from database import Base
     from models import models  # noqa: F401
@@ -289,8 +289,10 @@ def test_model_matches_the_migrated_fir_drafts_table(at_0005, tmp_path):
 
     migrated = without_version_table(schema(at_0005))["tables"]["fir_drafts"]
     modelled = schema(reference)["tables"]["fir_drafts"]
-    assert modelled["columns"][-1][0] == "rejection_reason"  # added by 0007
-    assert migrated == {**modelled, "columns": modelled["columns"][:-1]}
+    assert [c[0] for c in modelled["columns"][-5:]] == [  # 0007, 0008, 0009
+        "rejection_reason", "approved_at",
+        "reviewed_by_officer_id", "approved_by_officer_id", "rejected_by_officer_id"]
+    assert migrated == {**modelled, "columns": modelled["columns"][:-5]}
 
 
 # --- Downgrade ----------------------------------------------------------------------

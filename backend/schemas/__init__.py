@@ -30,7 +30,8 @@ from .schemas import (
     FIRDraftUpdate,
     
     # Audio upload schemas
-    AudioUploadResponse,
+    ProcessingAcceptedResponse,
+    ProcessingStatusResponse,
     
     # NER schemas
     NERExtractionRequest,
@@ -75,7 +76,8 @@ __all__ = [
     "FIRDraftCreate",
     "FIRDraftResponse",
     "FIRDraftUpdate",
-    "AudioUploadResponse",
+    "ProcessingAcceptedResponse",
+    "ProcessingStatusResponse",
     "NERExtractionRequest",
     "NERExtractionResponse",
     "FIRGenerateRequest",

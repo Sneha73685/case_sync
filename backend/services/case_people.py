@@ -80,7 +80,7 @@ def people_query(db: Session, case_id: UUID):
 
 
 # The model entity types the extraction service promotes into person_names
-# (services/ner_service.py, category_by_type).
+# (services/extraction/ner.py, MODEL_TYPE_CATEGORY).
 MODEL_PERSON_TYPES = frozenset({"PER", "PERSON", "B-PER", "I-PER"})
 
 

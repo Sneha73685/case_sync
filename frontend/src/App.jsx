@@ -16,12 +16,20 @@ import Upload from "./pages/Upload";
 import Dashboard from "./pages/Dashboard";
 import Review from "./pages/Review";
 import Register from "./pages/Register";
+import Login from "./pages/Login";
 import useStore from "./store/useStore";
+import useAuth, { connectAuthToApi } from "./store/useAuth";
+import { loginPathFor } from "./utils/authRedirect";
+
+// A request refused with 401 ends the officer's session in the interface
+connectAuthToApi();
 
 // Navigation Header Component
 function Header() {
   const location = useLocation();
   const currentCase = useStore((state) => state.currentCase);
+  const officer = useAuth((state) => state.officer);
+  const signedIn = useAuth((state) => state.status === "authenticated");
 
   const isActive = (path) => location.pathname === path;
 
@@ -60,49 +68,70 @@ function Header() {
             </div>
           </Link>
 
-          {/* Navigation Links */}
-          <nav className="flex items-center space-x-4">
-            <Link
-              to="/dashboard"
-              className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                isActive("/dashboard")
-                  ? "bg-primary-600"
-                  : "hover:bg-primary-700"
-              }`}
-            >
-              Dashboard
-            </Link>
-            <Link
-              to="/cases/new"
-              className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                isActive("/cases/new")
-                  ? "bg-primary-600"
-                  : "hover:bg-primary-700"
-              }`}
-            >
-              New Case
-            </Link>
-            <Link
-              to="/upload"
-              className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                isActive("/upload") ? "bg-primary-600" : "hover:bg-primary-700"
-              }`}
-            >
-              Upload Audio
-            </Link>
-            {currentCase && (
+          {/* Navigation Links: only for a signed-in officer */}
+          {signedIn && (
+            <nav className="flex items-center space-x-4">
               <Link
-                to={`/review/${currentCase.id}`}
+                to="/dashboard"
                 className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
-                  location.pathname.includes("/review")
+                  isActive("/dashboard")
                     ? "bg-primary-600"
                     : "hover:bg-primary-700"
                 }`}
               >
-                Current Case
+                Dashboard
               </Link>
-            )}
-          </nav>
+              <Link
+                to="/cases/new"
+                className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
+                  isActive("/cases/new")
+                    ? "bg-primary-600"
+                    : "hover:bg-primary-700"
+                }`}
+              >
+                New Case
+              </Link>
+              <Link
+                to="/upload"
+                className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
+                  isActive("/upload") ? "bg-primary-600" : "hover:bg-primary-700"
+                }`}
+              >
+                Upload Audio
+              </Link>
+              {currentCase && (
+                <Link
+                  to={`/review/${currentCase.id}`}
+                  className={`px-3 py-2 rounded-md text-sm font-medium transition-colors ${
+                    location.pathname.includes("/review")
+                      ? "bg-primary-600"
+                      : "hover:bg-primary-700"
+                  }`}
+                >
+                  Current Case
+                </Link>
+              )}
+            </nav>
+          )}
+
+          {/* The signed-in officer, from the server session. Signing out
+              happens when the sign-in page is reached (state.signOut), so an
+              unsaved-changes guard can still keep the officer here. */}
+          {signedIn && (
+            <div className="flex items-center space-x-3 pl-4 ml-4 border-l border-primary-700">
+              <div className="text-right leading-tight" data-testid="signed-in-officer">
+                <p className="text-sm font-medium">{officer?.name}</p>
+                <p className="text-xs text-gray-300">Badge {officer?.badge_id}</p>
+              </div>
+              <Link
+                to="/login"
+                state={{ signOut: true }}
+                className="px-3 py-2 rounded-md text-sm font-medium transition-colors hover:bg-primary-700"
+              >
+                Sign out
+              </Link>
+            </div>
+          )}
         </div>
       </div>
     </header>
@@ -217,6 +246,44 @@ function Footer() {
   );
 }
 
+// Shown instead of a page while the session is being checked, or when the
+// server cannot be reached to check it
+function SessionCheck() {
+  const status = useAuth((state) => state.status);
+  const checkSession = useAuth((state) => state.checkSession);
+
+  if (status === "unavailable") {
+    return (
+      <div className="max-w-md mx-auto px-4 py-16 text-center" role="alert">
+        <p className="text-gray-700 mb-4">
+          The server could not be reached to check your session.
+        </p>
+        <button type="button" className="btn btn-primary" onClick={checkSession}>
+          Try again
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="max-w-md mx-auto px-4 py-16 text-center text-gray-600" role="status">
+      Checking your session…
+    </div>
+  );
+}
+
+// Every application page requires a signed-in officer. Without one, the
+// officer is sent to the sign-in page, which returns here afterwards.
+// The server enforces this too: every API route except sign-in refuses a
+// request without a valid session.
+export function RequireAuth() {
+  const location = useLocation();
+  const status = useAuth((state) => state.status);
+
+  if (status === "authenticated") return <Outlet />;
+  if (status === "anonymous") return <Navigate to={loginPathFor(location)} replace />;
+  return <SessionCheck />;
+}
+
 // Page frame shared by every route
 function Layout() {
   // Arriving with state.newCase (the logo) starts afresh: the current case
@@ -227,6 +294,13 @@ function Layout() {
   useEffect(() => {
     if (startNewCase) reset();
   }, [startNewCase, location.key, reset]);
+
+  // Ask the server once who is signed in (the session cookie is HttpOnly)
+  const authStatus = useAuth((state) => state.status);
+  const checkSession = useAuth((state) => state.checkSession);
+  useEffect(() => {
+    if (authStatus === "unknown") checkSession();
+  }, [authStatus, checkSession]);
 
   return (
     <div className="min-h-screen flex flex-col">
@@ -250,17 +324,24 @@ function RegistrationFirst() {
 }
 
 // Registration first; the audio-first upload stays available at /upload.
+// Every page except /login requires a signed-in officer (RequireAuth).
 // A data router is used because only it lets a page hold back a navigation
 // (the unsaved-changes guards). Exported for tests.
 export const routes = [
   {
     element: <Layout />,
     children: [
-      { path: "/", element: <RegistrationFirst /> },
-      { path: "/cases/new", element: <Register /> },
-      { path: "/upload", element: <Upload /> },
-      { path: "/dashboard", element: <Dashboard /> },
-      { path: "/review/:caseId", element: <Review /> },
+      { path: "/login", element: <Login /> },
+      {
+        element: <RequireAuth />,
+        children: [
+          { path: "/", element: <RegistrationFirst /> },
+          { path: "/cases/new", element: <Register /> },
+          { path: "/upload", element: <Upload /> },
+          { path: "/dashboard", element: <Dashboard /> },
+          { path: "/review/:caseId", element: <Review /> },
+        ],
+      },
     ],
   },
 ];

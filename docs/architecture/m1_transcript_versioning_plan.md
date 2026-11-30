@@ -1,5 +1,14 @@
 # M1 — Transcript Versioning Implementation Plan
 
+> **Historical document: implemented.** Status note added 2026-11-20. This
+> plan has since been implemented (migrations `0002_transcript_versions` and
+> `0003_transcript_provenance`, the versioned transcript API of M1.3), and the
+> schema has moved on to `0007_rejection_reason`. The "Status: Plan only"
+> line below and all "Existing" descriptions record the repository as it was
+> when the plan was written and are kept unchanged. For the current state see
+> [`phase3_baseline.md`](phase3_baseline.md) and
+> [`backend/migrations/README.md`](../../backend/migrations/README.md).
+
 | | |
 |---|---|
 | Status | Plan only. Nothing in this document is implemented |

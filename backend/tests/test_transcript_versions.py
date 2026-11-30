@@ -21,9 +21,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from migration_support import (
-    APP_TABLES, BACKEND_DIR, BASELINE, BASELINE_DDL, HEAD, PEOPLE_TABLES, PEOPLE_TRIGGERS,
-    TRANSCRIPT_VERSIONS,
-    build_legacy_database, config, connect, objects, revision, schema,
+    APP_TABLES, BACKEND_DIR, BASELINE, BASELINE_DDL, HEAD, INTAKE_TRIGGERS, SEGMENT_TRIGGERS, OFFICER_TABLES, OFFICER_TRIGGERS,
+    CASE_OFFICER_TABLES, PEOPLE_TABLES, PEOPLE_TRIGGERS, REVIEW_TABLES, REVIEW_TRIGGERS, SEGMENT_TABLES, TRANSCRIPT_VERSIONS,
+    build_legacy_database, config, connect, grant_deletion_permit, objects, revision, schema,
     without_version_table,
 )
 
@@ -173,10 +173,11 @@ def test_empty_database_migrates_to_head(head):
     snapshot = schema(head)
 
     assert revision(head) == [HEAD]
-    assert set(snapshot["tables"]) == APP_TABLES | PEOPLE_TABLES | {"alembic_version"}
+    assert set(snapshot["tables"]) == (APP_TABLES | PEOPLE_TABLES | OFFICER_TABLES | SEGMENT_TABLES | REVIEW_TABLES
+                                       | CASE_OFFICER_TABLES | {"alembic_version"})
     # The head schema also has the case_people trigger of 0005_case_people
     assert {name for kind, name in snapshot["objects"] if kind == "trigger"} == \
-        TRIGGERS | PEOPLE_TRIGGERS
+        TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS | SEGMENT_TRIGGERS | REVIEW_TRIGGERS
     assert not [key for key in snapshot["objects"] if key[0] == "view"]
 
 
@@ -369,7 +370,7 @@ def test_triggers_are_created_after_the_backfill(legacy):
     trigger creation is the last statement of upgrade().
     """
     command.upgrade(config(legacy), "head")
-    assert {name for kind, name in objects(legacy) if kind == "trigger"} == TRIGGERS | PEOPLE_TRIGGERS
+    assert {name for kind, name in objects(legacy) if kind == "trigger"} == TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS | SEGMENT_TRIGGERS | REVIEW_TRIGGERS
 
     source = pyinspect.getsource(_migration_module().upgrade)
     statements = [line.strip() for line in source.splitlines()
@@ -775,11 +776,16 @@ def test_genuinely_new_versions_are_still_inserted(conn, verb):
 
 
 def test_a_deleted_version_number_can_be_used_again(conn):
-    """The trigger restricts replacement, not deletion or later insertion."""
+    """
+    The replace trigger restricts replacement, not a later insertion. (A
+    version is deleted only under its case's deletion permit,
+    0012_transcript_segments.)
+    """
     case, v1 = conn.info["case"], conn.info["v1"]
     v2 = _insert_version(conn, case, version=2, origin="HUMAN_CORRECTION", parent=v1)
     conn.commit()
 
+    grant_deletion_permit(conn, case)
     conn.execute(text("DELETE FROM transcripts WHERE id = :id"), {"id": v2})
     _insert_version(conn, case, version=2, origin="HUMAN_CORRECTION", parent=v1)
     conn.commit()
@@ -787,18 +793,56 @@ def test_a_deleted_version_number_can_be_used_again(conn):
     assert conn.execute(text("SELECT COUNT(*) FROM transcripts")).scalar() == 2
 
 
-def test_there_is_no_delete_trigger(head):
-    for (kind, _name), ddl in objects(head).items():
-        if kind == "trigger":
+def test_the_only_delete_triggers_are_deliberate(head):
+    # officers_reject_delete (0009_officer_auth) is a deliberate DELETE
+    # trigger: officers are deactivated, never deleted, and nothing about a
+    # case cascades to or from them. No trigger may stop a case's data from
+    # being deleted.
+    # The two from 0012_transcript_segments do not stop a case's deletion
+    # either:
+    # - transcript_segments_reject_delete refuses a segment's DELETE only
+    #   while its version exists, and SQLite runs the ON DELETE CASCADE after
+    #   the version is gone;
+    # - transcripts_reject_delete refuses a version's DELETE only while its
+    #   case exists without a deletion permit, which deleting the case grants
+    #   (services/case_files.delete_case_and_files).
+    # (Deletion of a case with versions and segments: test_asr_adapter.py,
+    # test_transcript_segments_migration.py.)
+    # The three from 0014_field_review do not stop a case's deletion either:
+    # - field_decisions_reject_delete and fir_snapshots_reject_delete refuse a
+    #   DELETE only while the case exists without a deletion permit, exactly
+    #   like transcripts_reject_delete;
+    # - audit_events_reject_delete refuses every DELETE, but audit events are
+    #   not case data: they have no foreign key to the case and outlive it.
+    # (Deletion of a case with decisions, a snapshot and audit events:
+    # test_field_review_models.py.)
+    deliberate = {"officers_reject_delete", "transcript_segments_reject_delete",
+                  "transcripts_reject_delete", "field_decisions_reject_delete",
+                  "fir_snapshots_reject_delete", "audit_events_reject_delete"}
+    for (kind, name), ddl in objects(head).items():
+        if kind == "trigger" and name not in deliberate:
             assert "DELETE" not in ddl.upper()
+    segment_guard = objects(head)[("trigger", "transcript_segments_reject_delete")]
+    assert "WHERE version.id = OLD.transcript_id" in segment_guard
+    version_guard = objects(head)[("trigger", "transcripts_reject_delete")]
+    assert "WHERE owner.id = OLD.case_id" in version_guard
+    assert "WHERE permit.case_id = OLD.case_id" in version_guard
+    for name in ("field_decisions_reject_delete", "fir_snapshots_reject_delete"):
+        review_guard = objects(head)[("trigger", name)]
+        assert "WHERE owner.id = OLD.case_id" in review_guard
+        assert "WHERE permit.case_id = OLD.case_id" in review_guard
+    # Audit events refer to the officer only, never to the case
+    assert [fk[1] for fk in schema(head)["tables"]["audit_events"]["foreign_keys"]] == ["officers"]
 
 
 # --- Deletion: RESTRICT, and nothing beyond it ---------------------------------------------
 
 def test_a_version_referenced_by_a_correction_cannot_be_deleted(conn):
+    """Even while its case is being deleted (a permit): RESTRICT still holds."""
     case, v1 = conn.info["case"], conn.info["v1"]
     _insert_version(conn, case, version=2, origin="HUMAN_CORRECTION", parent=v1)
     conn.commit()
+    grant_deletion_permit(conn, case)
 
     message = _rejected(conn, "DELETE FROM transcripts WHERE id = :id", {"id": v1})
 
@@ -806,12 +850,17 @@ def test_a_version_referenced_by_a_correction_cannot_be_deleted(conn):
     assert conn.execute(text("SELECT COUNT(*) FROM transcripts")).scalar() == 2
 
 
-def test_unreferenced_versions_can_still_be_deleted_newest_first(conn):
-    """No deletion restriction beyond the parent reference."""
+def test_unreferenced_versions_are_deleted_newest_first_only_under_a_permit(conn):
+    """While the case exists, only its deletion permit lets versions go (newest first)."""
     case, v1 = conn.info["case"], conn.info["v1"]
     v2 = _insert_version(conn, case, version=2, origin="HUMAN_CORRECTION", parent=v1)
     conn.commit()
 
+    message = _rejected(conn, "DELETE FROM transcripts WHERE id = :id", {"id": v2})
+    assert "cannot be deleted while its case exists" in message
+    assert conn.execute(text("SELECT COUNT(*) FROM transcripts")).scalar() == 2
+
+    grant_deletion_permit(conn, case)
     conn.execute(text("DELETE FROM transcripts WHERE id = :id"), {"id": v2})
     conn.execute(text("DELETE FROM transcripts WHERE id = :id"), {"id": v1})
     conn.commit()
@@ -824,6 +873,7 @@ def test_deleting_a_correction_does_not_cascade_to_its_parent(conn):
     v2 = _insert_version(conn, case, version=2, origin="HUMAN_CORRECTION", parent=v1)
     conn.commit()
 
+    grant_deletion_permit(conn, case)
     conn.execute(text("DELETE FROM transcripts WHERE id = :id"), {"id": v2})
     conn.commit()
 
@@ -928,9 +978,10 @@ def test_model_schema_is_identical_to_the_migrated_schema(head, tmp_path):
         # SQLite quotes the name of a table that a migration rebuilt and renamed
         if key == ("table", "transcripts"):
             assert clauses(_unquoted(migrated["objects"][key])) == clauses(ddl)
-        elif key in (("table", "cases"), ("table", "fir_drafts")):
-            # 0004_case_registration (cases) and 0006_rejection_attribution
-            # (fir_drafts) add columns with ALTER TABLE ADD COLUMN (no
+        elif key in (("table", "cases"), ("table", "fir_drafts"), ("table", "entities")):
+            # 0004_case_registration (cases), 0006_rejection_attribution
+            # (fir_drafts) and 0013_extractor_version (entities) add columns
+            # with ALTER TABLE ADD COLUMN (no
             # rebuild), which SQLite splices into the stored DDL without the
             # line breaks create_all() writes. Same text otherwise.
             assert " ".join(_unquoted(migrated["objects"][key]).split()) == " ".join(ddl.split()), key
@@ -1069,13 +1120,17 @@ def test_bulk_update_bypassing_the_orm_guard_is_stopped_by_the_trigger(session):
 
 
 def test_deleting_a_case_removes_all_of_its_versions(session):
-    """Corrections are deleted before their parents, satisfying RESTRICT."""
+    """
+    Corrections are deleted before their parents, satisfying RESTRICT, under
+    the case's deletion permit (what delete_case_and_files grants first).
+    """
     from models.models import Case, Transcript
 
     doomed = _orm_case_with_versions(session, count=4)
     kept = _orm_case_with_versions(session, count=2)
     session.expire_all()
 
+    grant_deletion_permit(session, doomed.id)
     session.delete(session.get(Case, doomed.id))
     session.commit()
 
@@ -1083,6 +1138,8 @@ def test_deleting_a_case_removes_all_of_its_versions(session):
     assert {v.case_id for v in remaining} == {kept.id}
     assert len(remaining) == 2
     assert session.execute(text("PRAGMA foreign_key_check")).fetchall() == []
+    # The permit went with its case
+    assert session.execute(text("SELECT COUNT(*) FROM transcript_deletion_permits")).scalar() == 0
 
 
 def test_create_all_builds_the_triggers_too(tmp_path):
@@ -1100,7 +1157,7 @@ def test_create_all_builds_the_triggers_too(tmp_path):
         assert connection.execute(text("SELECT text FROM transcripts")).scalar() == "synthetic v1"
     engine.dispose()
 
-    assert {name for kind, name in objects(path) if kind == "trigger"} == TRIGGERS | PEOPLE_TRIGGERS
+    assert {name for kind, name in objects(path) if kind == "trigger"} == TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS | SEGMENT_TRIGGERS | REVIEW_TRIGGERS
 
 
 def test_trigger_ddl_is_identical_after_migration_and_after_create_all(head, tmp_path):
@@ -1110,7 +1167,7 @@ def test_trigger_ddl_is_identical_after_migration_and_after_create_all(head, tmp
     def triggers(database):
         return {key: ddl for key, ddl in objects(database).items() if key[0] == "trigger"}
 
-    assert set(name for _kind, name in triggers(head)) == TRIGGERS | PEOPLE_TRIGGERS
+    assert set(name for _kind, name in triggers(head)) == TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS | SEGMENT_TRIGGERS | REVIEW_TRIGGERS
     assert triggers(head) == triggers(path)
 
 

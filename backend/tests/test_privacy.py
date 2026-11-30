@@ -38,6 +38,10 @@ class FakeResponse:
 class FakeSession:
     calls = []
 
+    def __init__(self, *args, **kwargs):
+        # The service passes its explicit request timeout (timeout=...)
+        pass
+
     async def __aenter__(self):
         return self
 
@@ -50,17 +54,17 @@ class FakeSession:
 
 
 def test_mip_opt_out_enabled_in_request_parameters():
-    from services.whisper_service import whisper_service
+    from services.asr.deepgram import deepgram_service
 
     for language in (None, "en", "hi"):
-        assert whisper_service._build_params(language)["mip_opt_out"] == "true"
+        assert deepgram_service._build_params(language)["mip_opt_out"] == "true"
 
 
 def test_transcribe_sends_opt_out_and_logs_no_sensitive_data(monkeypatch, caplog, tmp_path):
     from core.config import settings
     import sys
-    import services.whisper_service  # noqa: F401
-    module = sys.modules["services.whisper_service"]
+    import services.asr.deepgram  # noqa: F401
+    module = sys.modules["services.asr.deepgram"]
 
     monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", FAKE_KEY)
     monkeypatch.setattr(module.aiohttp, "ClientSession", FakeSession)
@@ -70,7 +74,7 @@ def test_transcribe_sends_opt_out_and_logs_no_sensitive_data(monkeypatch, caplog
     audio.write_bytes(b"RIFF synthetic bytes, not a recording")
 
     with caplog.at_level(logging.DEBUG):
-        result = asyncio.run(module.whisper_service.transcribe(str(audio)))
+        result = asyncio.run(module.deepgram_service.transcribe(str(audio)))
 
     assert result["text"] == SECRET_TRANSCRIPT
     assert len(FakeSession.calls) == 1
@@ -215,8 +219,9 @@ def test_fir_edit_still_refuses_approved_drafts(client, db, make_case):
 
     case = make_case(entities={"incident": "Synthetic incident."})
     assert client.post(f"/api/fir/generate/{case.id}").status_code == 200
-    draft = db.query(FIRDraft).filter(FIRDraft.case_id == case.id).one()
-    draft.status = CaseStatusEnum.APPROVED
+    # SQL: the models never approve a draft (models.APPROVAL_INVARIANT)
+    from sqlalchemy import text
+    db.execute(text("UPDATE fir_drafts SET status = 'APPROVED' WHERE case_id = :id"), {"id": case.id.hex})
     db.commit()
 
     assert client.put(f"/api/review/edit/{case.id}", json={"content": "x"}).status_code == 400
@@ -229,7 +234,7 @@ def test_no_endpoint_takes_sensitive_text_as_a_url_parameter(client):
         "complainant_name", "complainant_address", "officer_name", "person_names",
         "author_label", "reason", "correction_reason",
     }
-    schema = client.get("/openapi.json").json()
+    schema = client.app.openapi()
     checked = 0
     for path, operations in schema["paths"].items():
         for method, operation in operations.items():

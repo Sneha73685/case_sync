@@ -23,7 +23,7 @@ Usage:
     python dataset_intake.py /path/to/dataset --dry-run
     python dataset_intake.py /path/to/dataset --pending-staging-dir /path/to/pilot-staging
     python dataset_intake.py /path/to/dataset --consent-status granted_local \\
-        --only CS-HI-003 CS-EN-006
+        --recording-device "Android phone, built-in recorder" --only CS-HI-003 CS-EN-006
 
 Exit codes:
     0    every examined file was accepted, staged or already present
@@ -43,6 +43,16 @@ Design constraints:
 - Consent is never assumed. Formal acceptance needs an explicit granted
   --consent-status together with --only naming the recordings it covers.
   A recording whose consent is pending never enters audio/ or manifest.csv.
+- Nothing unconfirmed is registered. Formal acceptance needs a real
+  --recording-device, and refuses a recording whose speaker or noise
+  condition is still 'pending' in the coverage matrix.
+- Cohorts (dataset spec 1.1): the cohort, speaker, scenario and noise
+  condition come from the coverage matrix. Supplemental recordings (IDs from
+  009) may exceed the 90 s target only under a named exception in the matrix,
+  and never the 120 s supplemental maximum.
+- Pilot recordings, identified by the SHA-256 of their audio in
+  pilot_recordings.csv, are never formally accepted (they may be staged for
+  pilot work). A missing or malformed registry stops the run.
 - Files in incoming/ are opened read-only and are never modified, moved or
   deleted. Symbolic links are not followed.
 - A recording becomes visible in audio/ only after its conversion has been
@@ -79,7 +89,7 @@ import intake_audio as audio  # noqa: E402
 import intake_fs as fs  # noqa: E402
 import intake_manifest as manifests  # noqa: E402
 
-INTAKE_VERSION = "1.1.1"
+INTAKE_VERSION = "1.2.0"
 
 DIR_INCOMING = "incoming"
 DIR_WORK = ".intake-work"
@@ -89,6 +99,11 @@ DEFAULT_MATRIX = _TOOL_DIR / "recording_coverage_matrix.csv"
 DEFAULT_MIN_DURATION, DEFAULT_MAX_DURATION = spec.TARGET_DURATION_RANGE
 
 UNKNOWN_DEVICE = "unknown"
+# Values that do not describe a device. Formal acceptance refuses them: the
+# manifest never receives an unconfirmed device (dataset spec 1.1).
+DEVICE_PLACEHOLDERS = frozenset({
+    "unknown", "pending", "tbd", "todo", "n/a", "na", "none", "unspecified", "?", "-",
+})
 DEFAULT_CONSENT = "pending"
 # 'withdrawn' recordings are deleted, never taken in.
 INTAKE_CONSENT_CHOICES = tuple(s for s in spec.CONSENT_STATUSES if s != "withdrawn")
@@ -156,6 +171,7 @@ class Options:
     consent_status: str = DEFAULT_CONSENT
     only: Optional[Set[str]] = None
     pending_staging_dir: Optional[os.PathLike] = None
+    pilot_registry: Optional[os.PathLike] = None
 
     @property
     def consent_granted(self) -> bool:
@@ -222,6 +238,14 @@ class IntakeReport:
                 "already_staged": self.count(SKIPPED, "ALREADY_STAGED"),
                 "rejected": self.count(REJECTED),
                 "recordings_in_manifest": self.registered_total,
+                # never pooled: one count per cohort
+                "by_cohort": {
+                    cohort: {status: sum(1 for r in self.results if r.status == status
+                                         and r.details.get("cohort") == cohort)
+                             for status in (ACCEPTED, STAGED, WOULD_ACCEPT, WOULD_STAGE,
+                                            CHECKED)}
+                    for cohort in spec.COHORTS
+                },
             },
             "notes": self.notes,
             "files": [r.to_dict() for r in self.results],
@@ -253,6 +277,8 @@ class IntakeReport:
                     f"{_INDENT}source: {details['codec']} ({details['container']}), "
                     f"{details['sample_rate']} Hz, {details['channels']} channel(s); "
                     f"standardized duration {details['duration_seconds']} s")
+            if "cohort" in details:
+                lines.append(f"{_INDENT}cohort: {details['cohort']}")
             if "consent_status" in details:
                 suffix = {True: " (registered in manifest.csv)",
                           False: " (NOT registered; pilot staging only)"}.get(
@@ -490,7 +516,8 @@ class _Run:
 
     def __init__(self, root: Path, action: str, target: _Target, work: Path,
                  tools: audio.AudioTools, coverage: Dict[str, manifests.CoverageEntry],
-                 manifest: manifests.Manifest, options: Options):
+                 manifest: manifests.Manifest, options: Options,
+                 pilot_hashes: Optional[Dict[str, str]] = None):
         self.root = root
         self.action = action
         self.target = target
@@ -499,6 +526,7 @@ class _Run:
         self.coverage = coverage
         self.manifest = manifest
         self.options = options
+        self.pilot_hashes = pilot_hashes or {}
         self.interrupted = False
         # original audio already in the dataset (or earlier in this run)
         self.known_audio: Dict[str, str] = {
@@ -566,6 +594,14 @@ class _Run:
                 "this recording ID is already registered with different audio; "
                 "registered recordings are never replaced")
 
+        entry = self.coverage[rid]
+        pending = entry.pending_fields
+        if pending and self.action == _ACCEPT:
+            raise _Rejected(
+                "METADATA_PENDING",
+                f"the coverage matrix still lists {', '.join(pending)} as 'pending' for "
+                "this recording; confirm it in the matrix before formal acceptance")
+
         skipped = self._check_destination(source, rid)
         if skipped is not None:
             return skipped
@@ -578,6 +614,13 @@ class _Run:
             fs.make_private_directory(directory)
         original_sha = audio.copy_with_sha256(source, work_original)
 
+        pilot_of = self.pilot_hashes.get(original_sha)
+        if pilot_of is not None and self.action != _STAGE:
+            raise _Rejected(
+                "PILOT_RECORDING",
+                f"this is the audio of pilot recording {pilot_of} (pilot_recordings.csv); "
+                "pilot recordings are never formal dataset recordings")
+
         duplicate_of = self.known_audio.get(original_sha)
         if duplicate_of is not None:
             raise _Rejected("DUPLICATE_AUDIO",
@@ -585,10 +628,10 @@ class _Run:
 
         info = audio.probe(self.tools, work_original)
         if info.duration_seconds is not None:
-            self._check_duration(info.duration_seconds)
+            self._check_duration(info.duration_seconds, entry)
         audio.convert_to_standard(self.tools, work_original, work_normalized)
         duration = audio.inspect_standard_wav(work_normalized)
-        self._check_duration(duration)
+        self._check_duration(duration, entry)
         if (info.duration_seconds is not None and
                 abs(info.duration_seconds - duration) > spec.DURATION_TOLERANCE_SECONDS):
             raise _Rejected(
@@ -611,12 +654,21 @@ class _Run:
             "channels": info.channels,
             "source_duration_seconds": info.duration_seconds,
             "duration_seconds": f"{duration:.3f}",
+            "cohort": entry.cohort,
             "consent_status": options.consent_status,
             "recording_device": device,
             "original_sha256": original_sha,
             "normalized_sha256": normalized_sha,
         })
         self.known_audio[original_sha] = rid
+        if pending:
+            result.warnings.append(
+                f"{', '.join(pending)} still 'pending' in the coverage matrix; formal "
+                "acceptance will be refused until it is confirmed")
+        if pilot_of is not None:
+            result.warnings.append(
+                f"pilot recording {pilot_of}: staged for pilot work only; it can never "
+                "be formally accepted")
 
         if self.action == _CHECK:
             result.status, result.code = CHECKED, "CHECKS_PASSED"
@@ -647,10 +699,7 @@ class _Run:
 
         result.details["original_path"] = f"{self.target.rel_original}/{name}"
         result.details["normalized_path"] = f"{self.target.rel_normalized}/{rid}.wav"
-        if options.recording_device is None:
-            result.warnings.append(
-                "recording_device was not supplied and is registered as "
-                f"'{UNKNOWN_DEVICE}'; correct it in manifest.csv before the freeze")
+        # Formal acceptance always has a real device (_check_options).
         if options.dry_run:
             result.status, result.code = WOULD_ACCEPT, "WOULD_ACCEPT"
             result.message = (f"{rid} passes every intake check and would be registered; "
@@ -672,8 +721,20 @@ class _Run:
                           "is unchanged")
         return result
 
-    def _check_duration(self, seconds: float) -> None:
+    def _limits(self, entry: manifests.CoverageEntry) -> Tuple[float, float]:
+        """Duration limits for one recording. Core: the run's limits (default
+        45-90 s). Supplemental: the same, except that a named exception in the
+        coverage matrix raises the maximum, and never beyond the supplemental
+        hard maximum."""
         low, high = self.options.min_duration, self.options.max_duration
+        if entry.cohort == spec.COHORT_SUPPLEMENTAL:
+            if entry.max_duration_seconds is not None:
+                high = entry.max_duration_seconds
+            high = min(high, spec.SUPPLEMENTAL_MAX_DURATION)
+        return low, high
+
+    def _check_duration(self, seconds: float, entry: manifests.CoverageEntry) -> None:
+        low, high = self._limits(entry)
         if seconds < low:
             raise _Rejected("DURATION_TOO_SHORT",
                             f"duration {seconds:.1f} s is below the {low:g} s minimum")
@@ -820,6 +881,12 @@ def _check_options(options: Options) -> str:
             raise IntakeSetupError(
                 "--pending-staging-dir is for recordings whose consent is pending; "
                 "it cannot be combined with a granted --consent-status")
+        device = (options.recording_device or "").strip()
+        if (not device or device.lower() in DEVICE_PLACEHOLDERS
+                or "<" in device or ">" in device):
+            raise IntakeSetupError(
+                "formal acceptance needs --recording-device with the device class and "
+                "app actually used; an unknown or placeholder device is never registered")
         return _ACCEPT
     if options.pending_staging_dir is not None:
         return _STAGE
@@ -878,6 +945,12 @@ def run_intake(dataset_dir: os.PathLike, options: Optional[Options] = None,
         coverage = manifests.load_coverage_matrix(Path(matrix_path or DEFAULT_MATRIX))
     except manifests.ManifestError as exc:
         raise IntakeSetupError(str(exc)) from exc
+    try:
+        pilot_hashes = spec.load_pilot_registry(
+            Path(options.pilot_registry or spec.DEFAULT_PILOT_REGISTRY))
+    except spec.PilotRegistryError as exc:
+        raise IntakeSetupError(
+            f"{exc}; pilot recordings cannot be excluded without it") from exc
 
     report = IntakeReport(str(root), options.dry_run, action, options.consent_status,
                           str(staging) if staging else None, tools.version)
@@ -930,7 +1003,8 @@ def run_intake(dataset_dir: os.PathLike, options: Optional[Options] = None,
             _prepare_for_writing(root, work, target,
                                  root / manifests.MANIFEST_TEMP_NAME, report)
 
-        run = _Run(root, action, target, work, tools, coverage, manifest, options)
+        run = _Run(root, action, target, work, tools, coverage, manifest, options,
+                   pilot_hashes)
         try:
             for candidate in candidates:
                 report.results.append(run.process(candidate))
@@ -1052,7 +1126,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--recording-device", metavar="TEXT",
         help="device class and app for the recordings of this run, e.g. "
              "'Android phone, built-in recorder' (no serial numbers or names). "
-             f"Registered as '{UNKNOWN_DEVICE}' if omitted")
+             "Required for formal acceptance; staging and dry runs report it as "
+             f"'{UNKNOWN_DEVICE}' if omitted")
     parser.add_argument("--min-duration", type=float, default=DEFAULT_MIN_DURATION,
                         metavar="SECONDS", help="default: %(default)g")
     parser.add_argument("--max-duration", type=float, default=DEFAULT_MAX_DURATION,
@@ -1060,6 +1135,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--coverage-matrix", metavar="CSV", default=str(DEFAULT_MATRIX),
         help="recording coverage matrix (default: the one next to this script)")
+    parser.add_argument(
+        "--pilot-registry", metavar="CSV", default=str(spec.DEFAULT_PILOT_REGISTRY),
+        help="pilot recording registry; audio listed there is never formally "
+             "accepted (default: the one next to this script)")
     parser.add_argument("--format", choices=("text", "json"), default="text",
                         help="report format printed to stdout")
     parser.add_argument("--json-report", metavar="FILE",
@@ -1088,6 +1167,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             consent_status=args.consent_status,
             only=_recording_ids(args.only),
             pending_staging_dir=args.pending_staging_dir,
+            pilot_registry=args.pilot_registry,
         )
         report = run_intake(dataset_dir, options, args.coverage_matrix)
     except IntakeSetupError as exc:

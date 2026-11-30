@@ -18,8 +18,14 @@ finds the people introduced by "My name is" and "Mr.".
 
 from pathlib import Path
 
+from uuid import UUID
+
 import pytest
 
+from conftest import assign_officer, officer_label
+from routes.review import LEGACY_APPROVAL_RETIRED_MESSAGE
+from test_field_approval import approve, decide_all
+from conftest import INTAKE_FORM
 from core.config import settings
 
 STATEMENT = "My name is Asha Verma. I saw Mr. Ravi Kumar near Lakeview Market."
@@ -38,7 +44,7 @@ def speech(monkeypatch):
     A fake speech service, as in test_case_registration.py. Returns the dict
     it answers with; a test sets its "text" before uploading.
     """
-    from services.whisper_service import whisper_service
+    from asr_fakes import install_fake_asr
 
     result = {
         "text": STATEMENT, "language": "en", "confidence": 0.9, "duration": 4.0,
@@ -49,9 +55,7 @@ def speech(monkeypatch):
     async def fake_transcribe(path, language=None):
         assert Path(path).exists()
         return dict(result)
-
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
-    monkeypatch.setattr(whisper_service, "transcribe", fake_transcribe)
+    install_fake_asr(monkeypatch, fake_transcribe)
     return result
 
 
@@ -62,12 +66,16 @@ def _register_and_upload(client):
     case_id = registered.json()["id"]
 
     upload = client.post(f"/api/upload/audio/{case_id}",
-                         files={"file": ("statement.wav", SYNTHETIC_AUDIO, "audio/wav")})
-    assert upload.status_code == 200
-    body = upload.json()
-    assert (body["case_id"], body["transcript"], body["transcript_version"]) == (
-        case_id, STATEMENT, 1)
-    return case_id, body["transcript_id"]
+                         data=INTAKE_FORM, files={"file": ("statement.wav", SYNTHETIC_AUDIO, "audio/wav")})
+    # 202: queued; the test client returns once the background processing
+    # (transcription and extraction) has finished
+    assert upload.status_code == 202
+    assert upload.json()["case_id"] == case_id
+    assert upload.json()["processing_status"] == "queued"
+    assert client.get(f"/api/cases/{case_id}/processing").json()["processing_status"] == "ready"
+    transcript = client.get(f"/api/upload/transcript/{case_id}").json()
+    assert (transcript["text"], transcript["version_number"]) == (STATEMENT, 1)
+    return case_id, transcript["id"]
 
 
 def _remove_files(case_id):
@@ -76,13 +84,63 @@ def _remove_files(case_id):
         path.unlink()
 
 
+# The officers acting in these workflows, each a separate signed-in officer
+# (conftest.officer_client). The server records "Name (BADGE)" from the
+# session (L(name)); the name sent in the request body is ignored.
+BADGES = {
+    "Synthetic Reviewer One": "OW-REV1",
+    "Synthetic Reviewer Two": "OW-REV2",
+    "Synthetic Reviewer": "OW-REV",
+    "Second Synthetic Reviewer": "OW-REV-SECOND",
+    "Synthetic Approver": "OW-APPROVER",
+    "Synthetic Rejecting Officer": "OW-REJECTER",
+    "Synthetic Officer": "OW-OFFICER",
+}
+_officer_client = None
+
+
+def L(name):
+    """The label the server records for the officer called ``name``."""
+    return officer_label(BADGES[name], name)
+
+
+@pytest.fixture(autouse=True)
+def _acting_officers(officer_client):
+    global _officer_client
+    _officer_client = officer_client
+    yield
+    _officer_client = None
+
+
+_ASSIGNED = set()
+
+
+def _acting(case_id, officer):
+    """The client of the signed-in ``officer``, assigned to the case (services/case_access.py)."""
+    acting = _officer_client(BADGES[officer], officer)
+    if (str(case_id), officer) not in _ASSIGNED:
+        assign_officer(UUID(str(case_id)), BADGES[officer])
+        _ASSIGNED.add((str(case_id), officer))
+    return acting
+
+
+def _field_approve(case_id, officer):
+    """Approval as it is made now (M5): every required field decided, then field approval."""
+    approver = _acting(case_id, officer)
+    decide_all(approver, case_id)
+    response = approve(approver, case_id)
+    assert response.status_code == 201, response.text
+    assert response.json()["approved_by"]["label"] == L(officer)
+    return response.json()
+
+
 def _set_status(client, case_id, status, officer=None, notes=None):
-    body = {"status": status}
-    if officer is not None:
-        body["officer_name"] = officer
+    """The status change made by the signed-in ``officer`` (or ``client``)."""
+    acting = client if officer is None else _acting(case_id, officer)
+    body = {"status": status, "officer_name": "Spoofed Name (ignored)"}
     if notes is not None:
         body["notes"] = notes
-    return client.put(f"/api/review/status/{case_id}", json=body)
+    return acting.put(f"/api/review/status/{case_id}", json=body)
 
 
 def _detail(client, case_id):
@@ -173,7 +231,7 @@ def test_e2_transcript_correction_and_recovery_through_to_approval(client, speec
     assert reviewed.status_code == 200
     reviewed_draft = _draft(client, case_id)
     assert (reviewed_draft["status"], reviewed_draft["reviewed_by"],
-            reviewed_draft["officer_notes"]) == ("REVIEWED", "Synthetic Reviewer One",
+            reviewed_draft["officer_notes"]) == ("REVIEWED", L("Synthetic Reviewer One"),
                                                  "Synthetic review note.")
     assert _statuses(client, case_id) == ("REVIEWED", "REVIEWED")
     people_before = {p["id"]: p for p in _people(client, case_id)["people"]}
@@ -292,10 +350,10 @@ def test_e2_transcript_correction_and_recovery_through_to_approval(client, speec
 
     # --- Review and approve the regenerated draft
     assert _set_status(client, case_id, "REVIEWED", "Synthetic Reviewer Two").status_code == 200
-    approved = _set_status(client, case_id, "APPROVED", "Synthetic Approver")
-    assert approved.status_code == 200
-    assert (approved.json()["previous_status"], approved.json()["new_status"]) == (
-        "REVIEWED", "APPROVED")
+    # The draft route no longer approves (M5); the approval is field approval
+    refused = _set_status(client, case_id, "APPROVED", "Synthetic Approver")
+    assert (refused.status_code, refused.json()["detail"]) == (400, LEGACY_APPROVAL_RETIRED_MESSAGE)
+    _field_approve(case_id, "Synthetic Approver")
 
     # --- Final stored state
     detail = _detail(client, case_id)
@@ -303,9 +361,12 @@ def test_e2_transcript_correction_and_recovery_through_to_approval(client, speec
     assert (detail["transcript"]["id"], detail["transcript"]["version_number"]) == (v2, 2)
     assert (detail["entities"]["source_transcript_id"], detail["entities"]["is_stale"]) == (v2, False)
     final = detail["fir_draft"]
+    # The draft keeps its own review; the approval is the case's snapshot
     assert (final["status"], final["reviewed_by"], final["approved_by"],
             final["source_transcript_id"], final["is_stale"]) == (
-        "APPROVED", "Synthetic Reviewer Two", "Synthetic Approver", v2, False)
+        "REVIEWED", L("Synthetic Reviewer Two"), None, v2, False)
+    snapshot = client.get(f"/api/fields/{case_id}/snapshot").json()
+    assert snapshot["approved_by"]["label"] == L("Synthetic Approver")
     assert final["content"] == new_draft["content"]
     assert client.get(f"/api/upload/transcript/{case_id}/versions").json()["total"] == 2
 
@@ -330,16 +391,17 @@ def test_e6_rejection_edit_re_review_and_approval(client, speech):
     assert (generated["status"], generated["source_transcript_id"], generated["is_stale"]) == (
         "DRAFT", v1, False)
 
-    # Invalid from DRAFT: straight to APPROVED or REJECTED; nothing changes
-    for status in ("APPROVED", "REJECTED"):
+    # Invalid from DRAFT: REJECTED; APPROVED never through the draft (M5); nothing changes
+    for status, detail in (("APPROVED", LEGACY_APPROVAL_RETIRED_MESSAGE),
+                           ("REJECTED", "Invalid status transition from DRAFT to REJECTED")):
         refused = _set_status(client, case_id, status, "Synthetic Officer")
         assert refused.status_code == 400
-        assert refused.json()["detail"] == f"Invalid status transition from DRAFT to {status}"
+        assert refused.json()["detail"] == detail
     assert _draft(client, case_id) == generated
 
     # --- Review
     assert _set_status(client, case_id, "REVIEWED", "Synthetic Reviewer").status_code == 200
-    assert _draft(client, case_id)["reviewed_by"] == "Synthetic Reviewer"
+    assert _draft(client, case_id)["reviewed_by"] == L("Synthetic Reviewer")
 
     # --- Reject, with a reason, by another officer. The rejecting officer is
     # recorded in rejected_by (0006_rejection_attribution); the reviewer's name
@@ -352,17 +414,18 @@ def test_e6_rejection_edit_re_review_and_approval(client, speech):
     after_rejection = _draft(client, case_id)
     assert (after_rejection["status"], after_rejection["reviewed_by"],
             after_rejection["approved_by"], after_rejection["officer_notes"]) == (
-        "REJECTED", "Synthetic Reviewer", None,
+        "REJECTED", L("Synthetic Reviewer"), None,
         "Rejected: the place of the incident is incomplete.")
-    assert after_rejection["rejected_by"] == "Synthetic Rejecting Officer"
+    assert after_rejection["rejected_by"] == L("Synthetic Rejecting Officer")
     assert after_rejection["content"] == generated["content"]
     assert _statuses(client, case_id) == ("REJECTED", "REJECTED")
 
-    # Invalid from REJECTED: review or approval without returning to DRAFT
-    for status in ("REVIEWED", "APPROVED"):
+    # Invalid from REJECTED: review without returning to DRAFT; approval never here (M5)
+    for status, detail in (("REVIEWED", "Invalid status transition from REJECTED to REVIEWED"),
+                           ("APPROVED", LEGACY_APPROVAL_RETIRED_MESSAGE)):
         refused = _set_status(client, case_id, status, "Synthetic Officer")
         assert refused.status_code == 400
-        assert refused.json()["detail"] == f"Invalid status transition from REJECTED to {status}"
+        assert refused.json()["detail"] == detail
     assert _draft(client, case_id) == after_rejection
 
     # --- The officer edits the rejected draft (the route the case page uses)
@@ -375,7 +438,7 @@ def test_e6_rejection_edit_re_review_and_approval(client, speech):
     assert after_edit["content"] == edited_text
     # The rejection reason is kept; the edit never changes provenance
     assert after_edit["officer_notes"] == after_rejection["officer_notes"]
-    assert after_edit["rejected_by"] == "Synthetic Rejecting Officer"  # kept as history
+    assert after_edit["rejected_by"] == L("Synthetic Rejecting Officer")  # kept as history
     assert (after_edit["source_transcript_id"], after_edit["is_stale"]) == (v1, False)
     assert _statuses(client, case_id) == ("DRAFT", "DRAFT")
 
@@ -384,19 +447,19 @@ def test_e6_rejection_edit_re_review_and_approval(client, speech):
 
     # --- A new review, then approval
     assert _set_status(client, case_id, "REVIEWED", "Second Synthetic Reviewer").status_code == 200
-    assert _draft(client, case_id)["reviewed_by"] == "Second Synthetic Reviewer"
-    approved = _set_status(client, case_id, "APPROVED", "Synthetic Approver")
-    assert approved.status_code == 200
+    assert _draft(client, case_id)["reviewed_by"] == L("Second Synthetic Reviewer")
+    assert _set_status(client, case_id, "APPROVED", "Synthetic Approver").status_code == 400
+    _field_approve(case_id, "Synthetic Approver")
 
     # --- Final stored state
     final = _draft(client, case_id)
     assert (final["status"], final["reviewed_by"], final["approved_by"]) == (
-        "APPROVED", "Second Synthetic Reviewer", "Synthetic Approver")
+        "REVIEWED", L("Second Synthetic Reviewer"), None)
     assert final["content"] == edited_text
     assert final["officer_notes"] == after_rejection["officer_notes"]
-    assert final["rejected_by"] == "Synthetic Rejecting Officer"  # the earlier rejection
+    assert final["rejected_by"] == L("Synthetic Rejecting Officer")  # the earlier rejection
     assert (final["source_transcript_id"], final["is_stale"]) == (v1, False)
-    assert _statuses(client, case_id) == ("APPROVED", "APPROVED")
+    assert _statuses(client, case_id) == ("APPROVED", "REVIEWED")
 
     # Nothing leaves APPROVED, and the approved text cannot be edited
     for status in ("DRAFT", "REVIEWED", "REJECTED"):

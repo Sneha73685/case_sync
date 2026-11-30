@@ -50,8 +50,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-VALIDATOR_VERSION = "1.0.0"
-DATASET_SPEC_VERSION = "1.0"
+VALIDATOR_VERSION = "1.1.0"
+DATASET_SPEC_VERSION = "1.1"
 ENTITY_SCHEMA_VERSION = "1.0"
 ENV_VAR = "CASESYNC_ASR_EVAL_DIR"
 
@@ -74,13 +74,22 @@ MANIFEST_FIELDS: Tuple[str, ...] = (
     "entity_annotation_filename",
     "annotation_status",
     "consent_status",
+    "cohort",
 )
 
 # language label -> recording ID infix. "hg" (Hinglish) is a project label,
 # not an ISO 639 code.
 LANGUAGES: Dict[str, str] = {"hi": "HI", "en": "EN", "hg": "HG"}
 
-SCENARIOS: Tuple[str, ...] = (
+# Cohorts (dataset spec 1.1, section 1). The cohort is an explicit manifest
+# field; it is never inferred from the recording ID, only checked against it.
+COHORT_CORE = "core"
+COHORT_SUPPLEMENTAL = "supplemental"
+COHORTS: Tuple[str, ...] = (COHORT_CORE, COHORT_SUPPLEMENTAL)
+CORE_MAX_NUMBER = 8                # core IDs are 001-008 in every language
+SUPPLEMENTAL_MIN_NUMBER = 9        # supplemental IDs start at 009
+
+CORE_SCENARIOS: Tuple[str, ...] = (
     "theft_missing_property",
     "lost_mobile_phone",
     "vehicle_incident",
@@ -90,6 +99,16 @@ SCENARIOS: Tuple[str, ...] = (
     "property_damage",
     "witness_description",
 )
+SUPPLEMENTAL_SCENARIOS: Tuple[str, ...] = (
+    "online_payment_fraud",
+    "physical_assault",
+    "mobile_snatching",
+)
+SCENARIOS: Tuple[str, ...] = CORE_SCENARIOS + SUPPLEMENTAL_SCENARIOS
+SCENARIOS_BY_COHORT: Dict[str, Tuple[str, ...]] = {
+    COHORT_CORE: CORE_SCENARIOS,
+    COHORT_SUPPLEMENTAL: SUPPLEMENTAL_SCENARIOS,
+}
 NOISE_CONDITIONS: Tuple[str, ...] = ("quiet", "moderate_noise")
 ANNOTATION_STATUSES: Tuple[str, ...] = (
     "pending", "transcribed", "reviewed", "adjudicated", "frozen",
@@ -129,7 +148,21 @@ WAV_SAMPLE_RATE = 16000
 WAV_CHANNELS = 1
 WAV_SAMPLE_WIDTH_BYTES = 2
 DURATION_TOLERANCE_SECONDS = 0.5
+# Target duration for every recording: outside it is a warning only.
 TARGET_DURATION_RANGE = (45.0, 90.0)
+# Hard limit for supplemental recordings: above it is an error. A supplemental
+# recording between the target and this limit needs a named exception in the
+# coverage matrix to pass intake (dataset spec 1.1, section 1).
+SUPPLEMENTAL_MAX_DURATION = 120.0
+
+# Pilot recordings: never formal dataset recordings (dataset spec 1.1,
+# section 1). Identified by the SHA-256 of their audio, listed in this file.
+PILOT_REGISTRY_NAME = "pilot_recordings.csv"
+PILOT_REGISTRY_FIELDS: Tuple[str, ...] = (
+    "recording_id", "speaker_id", "dataset_role", "original_filename",
+    "original_sha256", "standardized_filename", "standardized_sha256", "note",
+)
+DEFAULT_PILOT_REGISTRY = Path(__file__).resolve().parent / PILOT_REGISTRY_NAME
 
 PROFILES: Dict[str, Dict[str, int]] = {
     "full": {"per_language": 8, "per_noise": 4, "speakers": 8},
@@ -152,6 +185,15 @@ SAFE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
 RECORDING_ID_RE = re.compile(r"^CS-(HI|EN|HG)-(\d{3})$")
 SPEAKER_ID_RE = re.compile(r"^SPK\d{3}$")
+# A speaker ID identifies a person, never a cohort. The dataset owner already
+# has the ID PILOT-SPK-001 from the pilot recordings; the same person keeps
+# that ID in the supplemental cohort (one identity per person). Core
+# recordings use the SPK series only.
+PILOT_SPEAKER_ID_RE = re.compile(r"^PILOT-SPK-\d{3}$")
+SPEAKER_ID_RE_BY_COHORT: Dict[str, Tuple[re.Pattern, ...]] = {
+    "core": (SPEAKER_ID_RE,),
+    "supplemental": (SPEAKER_ID_RE, PILOT_SPEAKER_ID_RE),
+}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 CHECKSUM_LINE_RE = re.compile(r"^([0-9a-f]{64}) [ *](.+)$")
 
@@ -167,6 +209,8 @@ class Report:
         self.mode = mode
         self.profile = profile
         self.recordings = 0
+        # cohort -> recording IDs, reported separately and never pooled
+        self.cohorts: Dict[str, List[str]] = {cohort: [] for cohort in COHORTS}
         self.findings: List[Dict[str, Optional[str]]] = []
 
     def add(self, severity: str, code: str, message: str,
@@ -220,6 +264,12 @@ class Report:
                 "passed": self.passed,
                 "benchmark_ready": self.passed and self.mode == "benchmark-ready",
             },
+            # One section per cohort. Results must be reported per cohort and
+            # are never pooled (dataset spec 1.1, section 1).
+            "cohorts": {
+                cohort: {"recordings": len(ids), "recording_ids": sorted(ids)}
+                for cohort, ids in self.cohorts.items()
+            },
             "findings": self.findings,
         }
 
@@ -230,8 +280,11 @@ class Report:
             f"Validator: {VALIDATOR_VERSION} (dataset spec {DATASET_SPEC_VERSION})",
             f"Mode:      {self.mode}    Profile: {self.profile}",
             f"Recordings in manifest: {self.recordings}",
-            "",
         ]
+        for cohort, ids in self.cohorts.items():
+            lines.append(f"  {cohort} cohort: {len(ids)}"
+                         + (f" ({', '.join(sorted(ids))})" if ids else ""))
+        lines.append("")
         for title, items in (("ERRORS", self.errors), ("WARNINGS", self.warnings)):
             lines.append(f"{title} ({len(items)})")
             for f in items:
@@ -249,6 +302,70 @@ class Report:
                 "benchmark-readiness result)"
             )
         return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------
+# Cohorts, speakers and pilot recordings (shared with dataset_intake.py)
+# --------------------------------------------------------------------------
+
+def cohort_id_problem(cohort: str, recording_id: str) -> Optional[str]:
+    """Why `recording_id` cannot belong to `cohort`, or None. The cohort is
+    stated explicitly; the ID number only has to agree with it."""
+    match = RECORDING_ID_RE.match(recording_id)
+    if cohort not in COHORTS or not match:
+        return None  # reported by the field checks
+    number = int(match.group(2))
+    if cohort == COHORT_CORE and not 1 <= number <= CORE_MAX_NUMBER:
+        return f"core recording IDs are numbered 001 to {CORE_MAX_NUMBER:03d}"
+    if cohort == COHORT_SUPPLEMENTAL and number < SUPPLEMENTAL_MIN_NUMBER:
+        return (f"supplemental recording IDs start at {SUPPLEMENTAL_MIN_NUMBER:03d}; "
+                f"001 to {CORE_MAX_NUMBER:03d} are reserved for the core cohort")
+    return None
+
+
+def speaker_id_allowed(cohort: str, speaker_id: str) -> bool:
+    """True if `speaker_id` is a valid anonymous ID for a recording of `cohort`."""
+    patterns = SPEAKER_ID_RE_BY_COHORT.get(cohort, (SPEAKER_ID_RE,))
+    return any(p.match(speaker_id) for p in patterns)
+
+
+class PilotRegistryError(Exception):
+    """The pilot registry is missing or malformed (protection cannot be applied)."""
+
+
+def load_pilot_registry(path: Path) -> Dict[str, str]:
+    """SHA-256 -> pilot recording ID, for the original and standardized audio
+    of every pilot recording. A missing or malformed registry raises
+    PilotRegistryError: pilot protection is never silently switched off."""
+    if path.is_symlink() or not path.is_file():
+        raise PilotRegistryError(f"pilot registry not found: {path.name}")
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(MAX_MANIFEST_BYTES + 1)
+        if len(data) > MAX_MANIFEST_BYTES:
+            raise PilotRegistryError("pilot registry is too large")
+        records = list(csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline=""),
+                                      strict=True))
+    except (OSError, UnicodeDecodeError, csv.Error) as exc:
+        raise PilotRegistryError("pilot registry could not be read") from exc
+    hashes: Dict[str, str] = {}
+    for number, record in enumerate(records, start=2):
+        if tuple(record) != PILOT_REGISTRY_FIELDS:
+            raise PilotRegistryError("pilot registry columns differ from the documented ones")
+        rid = (record["recording_id"] or "").strip()
+        if (not RECORDING_ID_RE.match(rid) or record["dataset_role"].strip() != "pilot"
+                or not PILOT_SPEAKER_ID_RE.match(record["speaker_id"].strip())):
+            raise PilotRegistryError(f"pilot registry line {number} is not a valid pilot entry")
+        for field in ("original_sha256", "standardized_sha256"):
+            value = record[field].strip()
+            if not value and field == "standardized_sha256":
+                continue
+            if not SHA256_RE.match(value):
+                raise PilotRegistryError(f"pilot registry line {number}: invalid {field}")
+            hashes[value] = rid
+    if not hashes:
+        raise PilotRegistryError("pilot registry lists no recordings")
+    return hashes
 
 
 # --------------------------------------------------------------------------
@@ -496,11 +613,26 @@ def check_row_fields(ctx: _Context, row: Dict[str, str]) -> None:
         report.error("INVALID_LANGUAGE",
                      "language does not match the language code in recording_id", rid)
 
-    if row["speaker_id"] and not SPEAKER_ID_RE.match(row["speaker_id"]):
+    cohort = row["cohort"]
+    if cohort and cohort not in COHORTS:
+        report.error("INVALID_COHORT", f"cohort must be one of {', '.join(COHORTS)}", rid)
+    elif cohort and id_match:
+        problem = cohort_id_problem(cohort, row["recording_id"])
+        if problem:
+            report.error("INVALID_COHORT", problem, rid)
+
+    if row["speaker_id"] and not speaker_id_allowed(cohort, row["speaker_id"]):
         report.error("INVALID_SPEAKER_ID",
-                     "speaker_id must be an anonymous ID such as SPK001", rid)
+                     "speaker_id must be an anonymous ID such as SPK001"
+                     + (" (or the existing PILOT-SPK-NNN ID of the same person)"
+                        if cohort == COHORT_SUPPLEMENTAL else ""), rid)
     if row["scenario"] and row["scenario"] not in SCENARIOS:
         report.error("INVALID_SCENARIO", f"scenario must be one of {', '.join(SCENARIOS)}", rid)
+    elif row["scenario"] and cohort in COHORTS and \
+            row["scenario"] not in SCENARIOS_BY_COHORT[cohort]:
+        report.error("INVALID_SCENARIO",
+                     f"scenario is not a {cohort} scenario "
+                     f"({', '.join(SCENARIOS_BY_COHORT[cohort])})", rid)
     if row["noise_condition"] and row["noise_condition"] not in NOISE_CONDITIONS:
         report.error("INVALID_NOISE_CONDITION",
                      f"noise_condition must be one of {', '.join(NOISE_CONDITIONS)}", rid)
@@ -665,6 +797,10 @@ def check_audio(ctx: _Context, row: Dict[str, str]) -> None:
         report.error("DURATION_MISMATCH",
                      f"duration_seconds is {declared:g} but the standardized WAV "
                      f"lasts {actual:.2f} s", rid, rel)
+    if row["cohort"] == COHORT_SUPPLEMENTAL and actual > SUPPLEMENTAL_MAX_DURATION:
+        report.error("DURATION_EXCEEDS_MAXIMUM",
+                     f"duration {actual:.1f} s is above the {SUPPLEMENTAL_MAX_DURATION:g} s "
+                     "hard maximum for supplemental recordings", rid, rel)
     low, high = TARGET_DURATION_RANGE
     if not low <= actual <= high:
         report.warning("DURATION_OUT_OF_TARGET",
@@ -943,7 +1079,11 @@ def _check_phone_placeholder(report: Report, normalized_value: Any, label: str,
 # --------------------------------------------------------------------------
 
 def check_composition(ctx: _Context, rows: Sequence[Dict[str, str]], profile: str) -> str:
-    """Check the corpus against the full (24) or fallback (12) design."""
+    """Check the CORE cohort against the full (24) or fallback (12) design.
+
+    Only rows whose cohort is 'core' are counted: supplemental recordings never
+    change the core counts, noise balance or speaker design."""
+    rows = [row for row in rows if row["cohort"] == COHORT_CORE]
     if profile == "auto":
         if len(rows) == 3 * PROFILES["full"]["per_language"]:
             profile = "full"
@@ -951,8 +1091,9 @@ def check_composition(ctx: _Context, rows: Sequence[Dict[str, str]], profile: st
             profile = "fallback"
         else:
             ctx.relaxed("CORPUS_COMPOSITION",
-                        f"manifest lists {len(rows)} recordings; the design requires "
-                        "24 (8 per language) or the 12-recording fallback (4 per language)")
+                        f"manifest lists {len(rows)} core recordings; the core design "
+                        "requires 24 (8 per language) or the 12-recording fallback "
+                        "(4 per language)")
             return "auto"
     design = PROFILES[profile]
     listed = {row["recording_id"] for row in rows}
@@ -991,6 +1132,39 @@ def check_composition(ctx: _Context, rows: Sequence[Dict[str, str]], profile: st
             f"recording per language; found {len(by_speaker)} speakers"
             + ("" if balanced else " with uneven language coverage"))
     return profile
+
+
+def check_supplemental(ctx: _Context, rows: Sequence[Dict[str, str]]) -> None:
+    """Supplemental cohort: open-ended, no count or balance target, but each
+    supplemental scenario is used at most once per language."""
+    seen: Dict[Tuple[str, str], List[str]] = {}
+    for row in rows:
+        if row["cohort"] == COHORT_SUPPLEMENTAL and row["scenario"] in SUPPLEMENTAL_SCENARIOS:
+            seen.setdefault((row["language"], row["scenario"]), []).append(_row_label(row))
+    for (language, scenario), ids in sorted(seen.items()):
+        if len(ids) > 1:
+            ctx.report.error("SUPPLEMENTAL_SCENARIO_REPEAT",
+                             f"supplemental scenario '{scenario}' is used more than once "
+                             f"for '{language}' ({', '.join(sorted(ids))})")
+
+
+def check_pilot_audio(ctx: _Context, rows: Sequence[Dict[str, str]],
+                      registry: Optional[Path]) -> None:
+    """No manifest row may carry the audio of a pilot recording, whatever its ID."""
+    try:
+        pilot = load_pilot_registry(registry or DEFAULT_PILOT_REGISTRY)
+    except PilotRegistryError as exc:
+        ctx.report.error("PILOT_REGISTRY_INVALID",
+                         f"{exc}; pilot recordings cannot be excluded without it")
+        return
+    for row in rows:
+        for field in ("original_sha256", "normalized_sha256"):
+            if row[field] in pilot:
+                ctx.report.error(
+                    "PILOT_RECORDING",
+                    f"{field} is the audio of pilot recording {pilot[row[field]]}; pilot "
+                    "recordings are never formal dataset recordings", _row_label(row))
+                break
 
 
 def expected_files(rows: Sequence[Dict[str, str]]) -> Set[str]:
@@ -1106,8 +1280,11 @@ def check_unexpected_files(ctx: _Context, expected: Set[str], recording_ids: Set
 # --------------------------------------------------------------------------
 
 def validate_dataset(dataset_dir: os.PathLike, profile: str = "auto",
-                     allow_in_progress: bool = False) -> Report:
-    """Validate a dataset directory and return the report."""
+                     allow_in_progress: bool = False,
+                     pilot_registry: Optional[os.PathLike] = None) -> Report:
+    """Validate a dataset directory and return the report.
+
+    `pilot_registry` defaults to pilot_recordings.csv next to this file."""
     if profile not in ("auto", *PROFILES):
         raise ValueError(f"unknown profile: {profile}")
     root = Path(dataset_dir)
@@ -1122,7 +1299,7 @@ def validate_dataset(dataset_dir: os.PathLike, profile: str = "auto",
     report.dataset_root = str(root)
     ctx = _Context(root, report, allow_in_progress)
     try:
-        _run_checks(ctx, profile)
+        _run_checks(ctx, profile, Path(pilot_registry) if pilot_registry else None)
     except OSError as exc:
         # Unreadable or vanished file: report it instead of crashing mid-run.
         report.error("IO_ERROR",
@@ -1140,16 +1317,21 @@ def _relative(root: Path, filename: Any) -> Optional[str]:
         return None
 
 
-def _run_checks(ctx: _Context, profile: str) -> None:
+def _run_checks(ctx: _Context, profile: str, pilot_registry: Optional[Path]) -> None:
     report = ctx.report
     rows = load_manifest(ctx)
     if rows is None:
         return
     report.recordings = len(rows)
+    for row in rows:
+        if row["cohort"] in report.cohorts and RECORDING_ID_RE.match(row["recording_id"]):
+            report.cohorts[row["cohort"]].append(row["recording_id"])
 
     for row in rows:
         check_row_fields(ctx, row)
     check_uniqueness(ctx, rows)
+    check_supplemental(ctx, rows)
+    check_pilot_audio(ctx, rows, pilot_registry)
 
     seen: Set[str] = set()
     for row in rows:
@@ -1209,6 +1391,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="report format printed to stdout")
     parser.add_argument("--json-report", metavar="FILE",
                         help="also write the JSON report to FILE")
+    parser.add_argument(
+        "--pilot-registry", metavar="CSV", default=str(DEFAULT_PILOT_REGISTRY),
+        help="pilot recording registry (default: the one next to this script)")
     args = parser.parse_args(argv)
 
     dataset_dir = args.dataset_dir or os.environ.get(ENV_VAR)
@@ -1223,7 +1408,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"error: {problem}", file=sys.stderr)
             return 2
 
-    report = validate_dataset(dataset_dir, args.profile, args.allow_in_progress)
+    report = validate_dataset(dataset_dir, args.profile, args.allow_in_progress,
+                              args.pilot_registry)
     payload = json.dumps(report.to_dict(), ensure_ascii=False, indent=2) + "\n"
     if args.json_report:
         Path(args.json_report).write_text(payload, encoding="utf-8")

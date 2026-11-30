@@ -38,6 +38,7 @@ import {
   removePersonRole,
   renamePerson,
 } from "../api/api";
+import { formatTimestamp } from "../utils/timestamps";
 
 // The backend's fixed role order (PersonRoleEnum in backend/schemas/schemas.py)
 export const ROLE_LABELS = Object.freeze([
@@ -70,34 +71,6 @@ export function roleLabels(roles) {
     .map((role) => ROLE_NAME[role] ?? role);
 }
 
-const UTC_STAMP =
-  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/;
-
-/**
- * A server timestamp shown in UTC. The backend stores UTC without an offset
- * ("2026-11-18T10:00:00"); such a value is read as UTC, never as local
- * time. Returns null for anything that is not a timestamp.
- */
-export function formatUtcTimestamp(value) {
-  if (typeof value !== "string") return null;
-  const match = UTC_STAMP.exec(value.trim());
-  if (!match) return null;
-  const [, year, month, day, hour, minute, second = "0", offset] = match;
-  const time = offset
-    ? Date.parse(value.trim())
-    : Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second));
-  if (!Number.isFinite(time)) return null;
-  return new Date(time).toLocaleString("en-IN", {
-    timeZone: "UTC",
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
-}
-
 // "version N" only when the referenced version is the one shown on the page
 const versionOf = (transcriptId, transcript) =>
   transcriptId != null && transcript?.id != null && transcriptId === transcript.id &&
@@ -128,7 +101,7 @@ function ConfirmationLine({ person, transcript, textClass }) {
   if (person.confirmed_against_transcript_id == null) {
     return <p>Not confirmed by an officer.</p>;
   }
-  const stamp = formatUtcTimestamp(person.confirmed_at);
+  const stamp = formatTimestamp(person.confirmed_at);
   return (
     <div className="space-y-0.5">
       {person.is_confirmation_current === true ? (
@@ -141,7 +114,7 @@ function ConfirmationLine({ person, transcript, textClass }) {
           Confirmed against an earlier transcript version — no longer current.
         </p>
       )}
-      {stamp && <p>Recorded {stamp} (UTC, server time).</p>}
+      {stamp && <p>Recorded {stamp}.</p>}
       <p>
         {person.confirmed_by_label ? (
           <>

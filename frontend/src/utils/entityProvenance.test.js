@@ -172,6 +172,59 @@ describe("record-level conditions", () => {
     expect(incidentComparison(entities({ incident: "Edited statement" }), transcript)).toBe("different");
     expect(incidentComparison(entities({ incident: null }), transcript)).toBe("different");
   });
+
+  // The masked form is what the backend stores (services/extraction/rules.py,
+  // mask_aadhaar_in_text): every digit of the number but the last four is "X".
+  describe("Aadhaar masking", () => {
+    const compare = (source, incident) =>
+      incidentComparison(entities({ incident }), { id: "t2", text: source });
+
+    it("is the same when the statement is the transcript exactly", () => {
+      const source = "Mera aadhaar 2345 6789 0123 hai.";
+      expect(compare(`  ${source}\n`, source)).toBe("same");
+    });
+
+    it.each([
+      ["4-4-4 with spaces", "Mera aadhaar 2345 6789 0123 hai.", "Mera aadhaar XXXX XXXX 0123 hai."],
+      ["12 digits together", "UID 234567890123.", "UID XXXXXXXX0123."],
+      ["hyphens", "number 2345-6789-0123", "number XXXX-XXXX-0123"],
+      ["Devanagari digits", "मेरा आधार २३४५ ६७८९ ०१२३ है", "मेरा आधार XXXX XXXX ०१२३ है"],
+      ["a whole mixed run", "011-2345 6789 0000-0000-0000", "XXX-XXXX XXXX XXXX-XXXX-0000"],
+      ["an 11-digit number after the keyword", "aadhar 2345 6789 012", "aadhar XXXX XXX9 012"],
+    ])("is masked when only an Aadhaar-like number is masked (%s)", (_name, source, incident) => {
+      expect(compare(source, incident)).toBe("masked");
+    });
+
+    it("is masked when several numbers are masked", () => {
+      const source = "आधार 2345 6789 0123 और UID 987654321098, phone 9876543210.";
+      const incident = "आधार XXXX XXXX 0123 और UID XXXXXXXX1098, phone 9876543210.";
+      expect(compare(source, incident)).toBe("masked");
+    });
+
+    it.each([
+      ["ordinary wording changed", "My phone was stolen.", "My bag was stolen."],
+      ["a digit changed", "Paid 5000 rupees.", "Paid 6000 rupees."],
+      ["a short number shown as X", "Room 1234 was open.", "Room XX34 was open."],
+      ["the last four digits masked as well", "aadhaar 2345 6789 0123", "aadhaar XXXX XXXX XXXX"],
+      ["only part of a run masked", "aadhaar 2345 6789 0123", "aadhaar XXXX 6789 0123"],
+      ["a letter replaced by X", "aadhaar 2345 6789 0123 Ravi", "aadhaar XXXX XXXX 0123 XAvi"],
+      ["text added", "aadhaar 2345 6789 0123", "aadhaar XXXX XXXX 0123 extra"],
+    ])("is different for any other change (%s)", (_name, source, incident) => {
+      expect(compare(source, incident)).toBe("different");
+    });
+
+    it("is different when masking comes with an unrelated wording change", () => {
+      const source = "Mera aadhaar 2345 6789 0123 hai. Phone chori hua.";
+      const incident = "Mera aadhaar XXXX XXXX 0123 hai. Bag chori hua.";
+      expect(compare(source, incident)).toBe("different");
+    });
+
+    it("is different when one of several numbers is masked and another is altered", () => {
+      const source = "aadhaar 2345 6789 0123, UID 987654321098";
+      const incident = "aadhaar XXXX XXXX 0123, UID 987654321099";
+      expect(compare(source, incident)).toBe("different");
+    });
+  });
 });
 
 describe("extraction details", () => {

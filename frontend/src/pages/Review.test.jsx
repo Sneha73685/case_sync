@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import Review from "./Review";
@@ -6,6 +6,7 @@ import Review from "./Review";
 const DRAFT_NOTE =
   "Changes to extracted information do not automatically update an existing FIR draft. Regenerate the draft to incorporate the latest information, then review it again.";
 import useStore from "../store/useStore";
+import useAuth from "../store/useAuth";
 import {
   extractEntities,
   generateFIR,
@@ -13,12 +14,21 @@ import {
   getPeople,
   regenerateFIR,
   updateCaseStatus,
+  getFieldReview,
   updateEntities,
   updateRegistration,
   updateTranscript,
   uploadAudioToCase,
+  getProcessingStatus,
+  retryProcessing,
+  createTranscriptRevision,
+  getExtractionStaleness,
+  getTranscriptSegments,
+  getTranscriptVersions,
 } from "../api/api";
 import { renderRoute } from "../test/renderRoute";
+import { localDisplay } from "../test/timezone";
+import { CONSENT_STATEMENT } from "../components/RecordingDeclarations";
 
 vi.mock("../api/api", () => ({
   getCaseDetail: vi.fn(),
@@ -29,15 +39,28 @@ vi.mock("../api/api", () => ({
   generateFIR: vi.fn(),
   downloadPDF: vi.fn(),
   uploadAudioToCase: vi.fn(),
+  getProcessingStatus: vi.fn(),
+  retryProcessing: vi.fn(),
   updateRegistration: vi.fn(),
   regenerateFIR: vi.fn(),
   updateTranscript: vi.fn(),
   getTranscriptVersions: vi.fn(),
+  getTranscriptSegments: vi.fn(),
+  createTranscriptRevision: vi.fn(),
+  getExtractionStaleness: vi.fn(),
+  caseAudioUrl: (caseId) => `/api/cases/${caseId}/audio`,
   getPeople: vi.fn(),
+  // Field review (C12): tested in components/FieldReviewPanel.test.jsx;
+  // here the fields are not yet extracted unless a test says otherwise
+  getFieldReview: vi.fn(),
+  recordFieldDecision: vi.fn(),
+  reextractFields: vi.fn(),
+  getApprovalPreview: vi.fn(),
+  approveFields: vi.fn(),
 }));
 
 const CASE_ID = "11111111-2222-3333-4444-555555555555";
-const STAMP = "2026-11-17T10:00:00";
+const STAMP = "2026-11-17T10:00:00Z"; // API contract: ISO 8601 UTC with "Z"
 
 const registeredCase = (overrides = {}) => ({
   id: CASE_ID,
@@ -91,6 +114,9 @@ const openReview = () => {
 };
 
 const audio = (name = "statement.flac") => new File(["sound"], name, { type: "" });
+const attachButton = () => screen.getByRole("button", { name: "Attach recording" });
+const consentBox = () => screen.getByRole("checkbox", { name: CONSENT_STATEMENT });
+const languageSelect = () => screen.getByRole("combobox", { name: /Language of the recording/ });
 
 // By default the server agrees with the page: no people, and the current
 // transcript version is the one the page shows
@@ -103,6 +129,34 @@ const peopleAsShown = () => ({
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(getPeople).mockImplementation(async () => peopleAsShown());
+  vi.mocked(getFieldReview).mockResolvedValue({
+    case_id: CASE_ID, state: "no_extraction", message: null, approved: false, locked: false,
+    processing: false, transcript_id: null, transcript_version: null, extractor_version: null,
+    catalogue_version: "iif-i-51-v1", sections: [], required_field_ids: [], unassigned_mentions: [],
+    people: [], approval: { ready: false, blocked_by: ["no_extraction"], undecided: [], needs_review: [],
+      content_sha256: null }, snapshot: null,
+  });
+  // Transcript workspace (TranscriptView): the version the page shows is
+  // the only one, without timed segments, and nothing is out of date
+  vi.mocked(getTranscriptVersions).mockImplementation(async () => {
+    const current = useStore.getState().transcript;
+    return {
+      case_id: CASE_ID,
+      current_version: current?.version_number ?? 1,
+      total: 1,
+      versions: current ? [current] : [],
+    };
+  });
+  vi.mocked(getTranscriptSegments).mockResolvedValue({
+    case_id: CASE_ID, version_number: 1, current_version: 1, origin: "ASR_ORIGINAL",
+    derived: false, segments: [],
+  });
+  vi.mocked(getExtractionStaleness).mockResolvedValue({
+    case_id: CASE_ID, current_version: 1, stale: false,
+    entities: { exists: false, source_version: null, stale: false },
+    fir_draft: { exists: false, source_version: null, stale: false },
+    people: { exists: false, source_version: null, stale: false },
+  });
 });
 
 describe("Attach Recording panel", () => {
@@ -110,7 +164,7 @@ describe("Attach Recording panel", () => {
     vi.mocked(getCaseDetail).mockResolvedValue(detail(registeredCase()));
     openReview();
     expect(await screen.findByLabelText("Complaint recording")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Attach and transcribe" }).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Attach recording" }).disabled).toBe(true);
   });
 
   it("is not shown once a transcript exists", async () => {
@@ -136,31 +190,44 @@ describe("Attach Recording panel", () => {
 
     await user.upload(input, audio("statement.txt"));
     expect(screen.getByText(/Unsupported file format/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Attach and transcribe" }).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Attach recording" }).disabled).toBe(true);
 
     await user.upload(input, audio("Statement.FLAC"));
     expect(screen.queryByText(/Unsupported file format/)).toBeNull();
-    expect(screen.getByRole("button", { name: "Attach and transcribe" }).disabled).toBe(false);
+    // Still waits for the consent
+    expect(attachButton().disabled).toBe(true);
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(consentBox());
+    expect(screen.getByRole("button", { name: "Attach recording" }).disabled).toBe(false);
   });
 
-  it("uploads to the case, reloads it and stops at transcription", async () => {
+  it("uploads to the case (202), reloads it and shows it queued for processing", async () => {
     vi.mocked(getCaseDetail)
       .mockResolvedValueOnce(detail(registeredCase()))
-      .mockResolvedValue(detail(registeredCase(), { transcript }));
-    vi.mocked(uploadAudioToCase).mockResolvedValue({ case_id: CASE_ID });
+      .mockResolvedValue(detail(registeredCase({ processing_status: "queued" })));
+    vi.mocked(uploadAudioToCase).mockResolvedValue({
+      success: true, message: "", case_id: CASE_ID, processing_status: "queued",
+    });
     const { user } = openReview();
 
     await user.upload(await screen.findByLabelText("Complaint recording"), audio());
-    await user.click(screen.getByRole("button", { name: "Attach and transcribe" }));
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(consentBox());
+    await user.click(screen.getByRole("button", { name: "Attach recording" }));
 
-    expect(await screen.findByText("Recorded statement")).toBeTruthy();
-    expect(uploadAudioToCase).toHaveBeenCalledWith(CASE_ID, expect.any(File));
+    expect(await screen.findByText(/Processing the recording: Waiting to start/)).toBeTruthy();
+    expect(uploadAudioToCase).toHaveBeenCalledWith(
+      CASE_ID, expect.any(File), { consent: true, declaredLanguage: "en" },
+    );
     expect(getCaseDetail).toHaveBeenCalledTimes(2);
-    expect(useStore.getState().successMessage).toMatch(/Recording attached and transcribed/);
-    // Nothing further runs on its own; the explicit action is offered
+    expect(useStore.getState().successMessage).toMatch(/being transcribed in the background/);
+    // Never claims that the transcription is done
+    expect(useStore.getState().successMessage).not.toMatch(/attached and transcribed/);
+    // The form is gone: the recording is stored and waits to be processed
+    expect(screen.queryByLabelText("Complaint recording")).toBeNull();
+    expect(screen.getByText(/Its transcript appears here when transcription has finished/)).toBeTruthy();
     expect(extractEntities).not.toHaveBeenCalled();
     expect(generateFIR).not.toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: "Extract information" })).toBeTruthy();
   });
 
   it("reloads the case before reporting a failed upload", async () => {
@@ -171,7 +238,9 @@ describe("Attach Recording panel", () => {
     const { user } = openReview();
 
     await user.upload(await screen.findByLabelText("Complaint recording"), audio());
-    await user.click(screen.getByRole("button", { name: "Attach and transcribe" }));
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(consentBox());
+    await user.click(screen.getByRole("button", { name: "Attach recording" }));
 
     expect(await screen.findByText(/Attaching the recording failed: Speech-to-text/)).toBeTruthy();
     expect(getCaseDetail).toHaveBeenCalledTimes(2);
@@ -186,18 +255,226 @@ describe("Attach Recording panel", () => {
   it("reports the stored recording when only the answer was lost", async () => {
     vi.mocked(getCaseDetail)
       .mockResolvedValueOnce(detail(registeredCase()))
-      .mockResolvedValue(detail(registeredCase(), { transcript }));
+      .mockResolvedValue(detail(registeredCase({ processing_status: "transcribing" })));
     vi.mocked(uploadAudioToCase).mockRejectedValue(
       Object.assign(new Error("timeout of 300000ms exceeded"), { status: null }),
     );
     const { user } = openReview();
 
     await user.upload(await screen.findByLabelText("Complaint recording"), audio());
-    await user.click(screen.getByRole("button", { name: "Attach and transcribe" }));
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(consentBox());
+    await user.click(screen.getByRole("button", { name: "Attach recording" }));
 
-    expect(await screen.findByText("Recorded statement")).toBeTruthy();
+    expect(await screen.findByText(/Processing the recording: Transcribing/)).toBeTruthy();
     expect(useStore.getState().error).toBeNull();
-    expect(useStore.getState().successMessage).toMatch(/was stored and transcribed/);
+    expect(useStore.getState().successMessage).toMatch(/The recording was stored/);
+  });
+});
+
+describe("Attach Recording declarations", () => {
+  const openAttach = async (caseOverrides = {}) => {
+    vi.mocked(getCaseDetail).mockResolvedValue(detail(registeredCase(caseOverrides)));
+    const view = openReview();
+    await screen.findByLabelText("Complaint recording");
+    return view;
+  };
+
+  it("shows the consent unchecked by default and the 10-minute limit", async () => {
+    await openAttach();
+    expect(consentBox().checked).toBe(false);
+    expect(document.body.textContent).toMatch(/up to 50MB and 10 minutes/);
+  });
+
+  it("suggests Hindi when Hindi was chosen at registration", async () => {
+    const { user } = await openAttach({ language: "hi" });
+    expect(languageSelect().value).toBe("hi");
+    expect(screen.getByText(/Suggested from the language recorded at registration/)).toBeTruthy();
+
+    // Only the consent is then missing
+    await user.upload(screen.getByLabelText("Complaint recording"), audio());
+    await user.click(consentBox());
+    expect(attachButton().disabled).toBe(false);
+  });
+
+  it.each([
+    // The registration form starts at English and the server defaults to
+    // English, so a stored "en" does not show that anyone chose it
+    ["English, which may be the registration default", "en"],
+    ["an unknown value", "fr"],
+    ["a missing value", null],
+    ["mixed, which is never assumed", "mixed"],
+  ])("requires an explicit choice for %s", async (_name, registered) => {
+    const { user } = await openAttach({ language: registered });
+    expect(languageSelect().value).toBe("");
+    expect(screen.queryByText(/Suggested from the language recorded at registration/)).toBeNull();
+
+    await user.upload(screen.getByLabelText("Complaint recording"), audio());
+    await user.click(consentBox());
+    expect(attachButton().disabled).toBe(true);
+    expect(screen.getByText(/Before attaching: choose the language of the recording\./)).toBeTruthy();
+
+    await user.selectOptions(languageSelect(), "mixed");
+    expect(attachButton().disabled).toBe(false);
+  });
+
+  it("does not suggest a language for a case created by an audio upload", async () => {
+    // No registered_at: the stored language may have been detected
+    await openAttach({ language: "hi", registered_at: null });
+    expect(languageSelect().value).toBe("");
+  });
+
+  it("submits English only after the officer chooses it", async () => {
+    vi.mocked(uploadAudioToCase).mockResolvedValue({
+      success: true, message: "", case_id: CASE_ID, processing_status: "queued",
+    });
+    const { user } = await openAttach({ language: "en" });
+    await user.upload(screen.getByLabelText("Complaint recording"), audio());
+    await user.click(consentBox());
+    expect(attachButton().disabled).toBe(true);
+
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(attachButton());
+    await waitFor(() => expect(uploadAudioToCase).toHaveBeenCalledWith(
+      CASE_ID, expect.any(File), { consent: true, declaredLanguage: "en" },
+    ));
+  });
+
+  it("does not suggest a language once the case was processed", async () => {
+    // The case language may then be the detected one, not the registered one
+    vi.mocked(getCaseDetail).mockResolvedValue(detail(registeredCase({
+      language: "hi", processing_status: "failed", processing_error_code: "audio_missing",
+    })));
+    vi.mocked(getProcessingStatus).mockResolvedValue({
+      case_id: CASE_ID, processing_status: "failed", processing_error_code: "audio_missing",
+      processing_error_message: "The stored recording of this case could not be found.",
+      processing_attempts: 1, processing_updated_at: STAMP,
+    });
+    openReview();
+    await screen.findByLabelText("Complaint recording");
+    expect(languageSelect().value).toBe("");
+  });
+
+  it("cannot attach without consent", async () => {
+    const { user } = await openAttach();
+    await user.upload(screen.getByLabelText("Complaint recording"), audio());
+    await user.selectOptions(languageSelect(), "en");
+
+    expect(attachButton().disabled).toBe(true);
+    expect(screen.getByText(/Before attaching: confirm the recording consent\./)).toBeTruthy();
+    await user.click(attachButton());
+    expect(uploadAudioToCase).not.toHaveBeenCalled();
+  });
+
+  it("submits the language the officer changed it to", async () => {
+    vi.mocked(uploadAudioToCase).mockResolvedValue({
+      success: true, message: "", case_id: CASE_ID, processing_status: "queued",
+    });
+    const { user } = await openAttach({ language: "hi" });
+    await user.upload(screen.getByLabelText("Complaint recording"), audio());
+    await user.selectOptions(languageSelect(), "mixed");
+    await user.click(consentBox());
+    await user.click(attachButton());
+
+    await waitFor(() => expect(uploadAudioToCase).toHaveBeenCalledWith(
+      CASE_ID, expect.any(File), { consent: true, declaredLanguage: "mixed" },
+    ));
+  });
+
+  it.each([
+    [413, "Request failed with status code 413", "The file is too large to upload. Maximum size: 50MB. Nothing was stored."],
+    [422, "The recording is damaged or cannot be read. Nothing was stored.",
+      "The recording was not accepted: The recording is damaged or cannot be read. Nothing was stored."],
+  ])("explains a refused upload (%s) without reporting success", async (status, message, shown) => {
+    vi.mocked(uploadAudioToCase).mockRejectedValue(Object.assign(new Error(message), { status }));
+    const { user } = await openAttach();
+    await user.upload(screen.getByLabelText("Complaint recording"), audio());
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(consentBox());
+    await user.click(attachButton());
+
+    expect(await screen.findByText(`Attaching the recording failed: ${shown}`)).toBeTruthy();
+    expect(useStore.getState().error).toBe(shown);
+    expect(useStore.getState().successMessage).toBeNull();
+  });
+
+  it("reports a refusal, not a stored recording, for a case whose recording was lost", async () => {
+    // Failed with audio_missing before and after the refused attempt
+    const lost = registeredCase({ processing_status: "failed", processing_error_code: "audio_missing" });
+    vi.mocked(getCaseDetail).mockResolvedValue(detail(lost));
+    vi.mocked(getProcessingStatus).mockResolvedValue({
+      case_id: CASE_ID, processing_status: "failed", processing_error_code: "audio_missing",
+      processing_error_message: "The stored recording of this case could not be found.",
+      processing_attempts: 1, processing_updated_at: STAMP,
+    });
+    vi.mocked(uploadAudioToCase).mockRejectedValue(
+      Object.assign(new Error("The file is empty. Nothing was stored."), { status: 422 }),
+    );
+    const { user } = openReview();
+    await user.upload(await screen.findByLabelText("Complaint recording"), audio());
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(consentBox());
+    await user.click(attachButton());
+
+    expect(await screen.findByText(/Attaching the recording failed: The recording was not accepted/)).toBeTruthy();
+    expect(useStore.getState().successMessage).toBeNull();
+  });
+
+  it("does not report success when the session has ended (401)", async () => {
+    vi.mocked(uploadAudioToCase).mockRejectedValue(
+      Object.assign(new Error("Authentication required."), { status: 401 }),
+    );
+    const { user } = await openAttach();
+    await user.upload(screen.getByLabelText("Complaint recording"), audio());
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(consentBox());
+    await user.click(attachButton());
+
+    expect(await screen.findByText("Attaching the recording failed: Authentication required.")).toBeTruthy();
+    expect(useStore.getState().successMessage).toBeNull();
+  });
+
+  it("attaches once however often the button is pressed", async () => {
+    let resolve;
+    vi.mocked(uploadAudioToCase).mockReturnValue(new Promise((res) => { resolve = res; }));
+    const { user } = await openAttach();
+    await user.upload(screen.getByLabelText("Complaint recording"), audio());
+    await user.selectOptions(languageSelect(), "en");
+    await user.click(consentBox());
+    const button = attachButton();
+    const onClick = button[Object.keys(button).find((key) => key.startsWith("__reactProps"))].onClick;
+
+    await act(async () => {
+      onClick();
+      onClick();
+    });
+    expect(screen.getByRole("button", { name: "Uploading the recording…" }).disabled).toBe(true);
+    await act(async () => resolve({ success: true, message: "", case_id: CASE_ID, processing_status: "queued" }));
+    expect(uploadAudioToCase).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("timestamps on the case page", () => {
+  it("shows created, registered and extraction times in the viewer's timezone", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(detail(
+      registeredCase({ created_at: "2026-11-17T09:10:00Z", registered_at: "2026-11-17T09:12:00Z" }),
+      {
+        transcript,
+        entities: {
+          ...entities,
+          source_transcript_id: "t1", source_version_number: 1, is_stale: false,
+          extracted_at: "2026-11-17T20:15:00", // legacy value without an offset: UTC
+        },
+      },
+    ));
+    openReview();
+    expect(await screen.findByText(`Created: ${localDisplay(2026, 11, 17, 9, 10)}`)).toBeTruthy();
+    expect(screen.getByText(`Registered: ${localDisplay(2026, 11, 17, 9, 12)}`)).toBeTruthy();
+    expect(screen.getByTestId("entity-provenance").textContent)
+      .toContain(`on ${localDisplay(2026, 11, 17, 20, 15)} — the current version`);
+    // Officer-entered incident date and time are shown as entered, never converted
+    expect(screen.getByText("2026-03-25")).toBeTruthy();
+    expect(screen.getByText("21:30")).toBeTruthy();
   });
 });
 
@@ -355,7 +632,7 @@ describe("Transcript panel on the review page", () => {
   it("replaces the old transcript card", async () => {
     vi.mocked(getCaseDetail).mockResolvedValue(detail(registeredCase(), { transcript: versioned(1) }));
     openReview();
-    expect(await screen.findByText("Version 1 (current)")).toBeTruthy();
+    expect(await screen.findByText("Viewing Version 1 — Original (current version)")).toBeTruthy();
     expect(screen.getByText(/Automatic transcription — not independently verified/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Correct transcript" })).toBeTruthy();
     expect(screen.getAllByRole("heading", { name: "Transcript" })).toHaveLength(1);
@@ -373,7 +650,7 @@ describe("Transcript panel on the review page", () => {
       detail(registeredCase({ status: "APPROVED" }), { transcript: versioned(1), fir_draft: draft("APPROVED") }),
     );
     openReview();
-    expect(await screen.findByText("Version 1 (current)")).toBeTruthy();
+    expect(await screen.findByText("Viewing Version 1 — Original (current version)")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Correct transcript" })).toBeNull();
   });
 
@@ -410,24 +687,38 @@ describe("Transcript panel on the review page", () => {
       .mockResolvedValue(
         detail(registeredCase(), { transcript: versioned(2), entities: staleEntities, fir_draft: staleDraft }),
       );
-    vi.mocked(updateTranscript).mockResolvedValue({ ...versioned(2), version_created: true });
+    vi.mocked(createTranscriptRevision).mockResolvedValue({ ...versioned(2), version_created: true });
+    vi.mocked(getExtractionStaleness)
+      .mockResolvedValueOnce({
+        case_id: CASE_ID, current_version: 1, stale: false,
+        entities: { exists: true, source_version: 1, stale: false },
+        fir_draft: { exists: true, source_version: 1, stale: false },
+        people: { exists: false, source_version: null, stale: false },
+      })
+      .mockResolvedValue({
+        case_id: CASE_ID, current_version: 2, stale: true,
+        entities: { exists: true, source_version: 1, stale: true },
+        fir_draft: { exists: true, source_version: 1, stale: true },
+        people: { exists: false, source_version: null, stale: false },
+      });
     const { user } = openReview();
     await user.click(await screen.findByRole("button", { name: "Correct transcript" }));
     await user.type(screen.getByLabelText("Corrected transcript text"), " corrected");
+    // A reason is required before anything can be saved
+    expect(screen.getByRole("button", { name: "Save as new version" }).disabled).toBe(true);
+    await user.type(screen.getByLabelText("Reason for the correction (required)"), "Misheard word");
     await user.click(screen.getByRole("button", { name: "Save as new version" }));
 
-    expect(await screen.findByText(/Version 2 saved as an officer correction/)).toBeTruthy();
-    expect(updateTranscript).toHaveBeenCalledWith(CASE_ID, "Recorded statement v1 corrected", 1, {
-      authorLabel: null, reason: null,
+    expect(await screen.findByText(/Version 2 saved\. Version 1 and every earlier version are unchanged/)).toBeTruthy();
+    expect(createTranscriptRevision).toHaveBeenCalledWith(CASE_ID, {
+      baseVersion: 1, reason: "Misheard word", authorLabel: null,
+      text: "Recorded statement v1 corrected",
     });
+    expect(updateTranscript).not.toHaveBeenCalled();
     expect(getCaseDetail).toHaveBeenCalledTimes(2);
-    expect(screen.getByText("Version 2 (current)")).toBeTruthy();
+    expect(await screen.findByText("Viewing Version 2 — Officer correction (current version)")).toBeTruthy();
     // Now out of date, and offered to the officer, but nothing was run
-    // The transcript panel's out-of-date notice (the entities panel has its own)
-    expect(
-      screen.getAllByRole("note").some((note) =>
-        /Made from an earlier transcript version[\s\S]*The extracted information/.test(note.textContent)),
-    ).toBe(true);
+    expect(await screen.findByText("Transcript changed — re-run extraction")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Extract again from the current transcript" })).toBeTruthy();
     expect(extractEntities).not.toHaveBeenCalled();
     expect(regenerateFIR).not.toHaveBeenCalled();
@@ -459,7 +750,7 @@ describe("Recovery after a transcript correction", () => {
       detail(registeredCase(), { transcript: versioned(1), entities: currentEntities }),
     );
     openReview();
-    await screen.findByText("Version 1 (current)");
+    await screen.findByText("Viewing Version 1 — Original (current version)");
     expect(screen.queryByRole("button", { name: "Extract again from the current transcript" })).toBeNull();
   });
 
@@ -540,7 +831,7 @@ describe("Recovery after a transcript correction", () => {
       }),
     );
     openReview();
-    await screen.findByText("Version 2 (current)");
+    await screen.findByText("Viewing Version 2 — Officer correction (current version)");
     expect(screen.queryByRole("button", { name: "Regenerate FIR draft" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Extract again from the current transcript" })).toBeNull();
   });
@@ -692,7 +983,8 @@ describe("review actions for an out-of-date draft", () => {
 
   it.each([
     ["DRAFT", ["Mark as Reviewed"]],
-    ["REVIEWED", ["Return to Draft", "Reject FIR", "Approve FIR"]],
+    // The draft is no longer approved here (M5): field review approves
+    ["REVIEWED", ["Return to Draft", "Reject FIR"]],
   ])("keeps the actions of a current %s draft unchanged", async (status, buttons) => {
     vi.mocked(getCaseDetail).mockResolvedValue(
       detail(registeredCase({ status }), {
@@ -701,6 +993,8 @@ describe("review actions for an out-of-date draft", () => {
     );
     openReview();
     for (const name of buttons) expect(await screen.findByRole("button", { name })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Approve FIR" })).toBeNull();
+    if (status === "REVIEWED") expect(screen.getByTestId("approval-moved").textContent).toMatch(/field review/);
     expect(screen.queryByText(/before it can be reviewed or approved/)).toBeNull();
     // Step 6: a current draft can be regenerated (after confirmation), never as a stale-draft step
     expect(screen.getByRole("button", { name: "Regenerate FIR draft" }).disabled).toBe(false);
@@ -715,10 +1009,9 @@ describe("review actions for an out-of-date draft", () => {
     );
     vi.mocked(updateCaseStatus).mockResolvedValue({});
     const { user } = openReview();
-    await user.type(await screen.findByPlaceholderText("Enter your name"), "Officer Synthetic");
-    await user.click(screen.getByRole("button", { name: "Mark as Reviewed" }));
+    await user.click(await screen.findByRole("button", { name: "Mark as Reviewed" }));
     await waitFor(() =>
-      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REVIEWED", "Officer Synthetic", ""),
+      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REVIEWED", ""),
     );
   });
 });
@@ -796,15 +1089,16 @@ describe("Re-extraction while edits are unsaved", () => {
       .mockResolvedValue(
         detail(registeredCase(), { transcript: versioned(2), entities: currentWithProvenance({ is_stale: true }) }),
       );
-    vi.mocked(updateTranscript).mockResolvedValue({ ...versioned(2), version_created: true });
+    vi.mocked(createTranscriptRevision).mockResolvedValue({ ...versioned(2), version_created: true });
     const { user } = openReview();
 
     await user.click(await screen.findByRole("button", { name: "Edit extracted information" }));
     await user.type(screen.getByLabelText("Locations"), "Civil Lines");
     await user.click(screen.getByRole("button", { name: "Correct transcript" }));
     await user.type(screen.getByLabelText("Corrected transcript text"), " corrected");
+    await user.type(screen.getByLabelText("Reason for the correction (required)"), "Misheard word");
     await user.click(screen.getByRole("button", { name: "Save as new version" }));
-    await screen.findByText(/Version 2 saved as an officer correction/);
+    await screen.findByText(/Version 2 saved\. Version 1/);
 
     // The entity edits are kept (now read-only) and block extracting again
     expect(screen.getByLabelText("Locations").value).toBe("Civil Lines");
@@ -949,13 +1243,14 @@ describe("People panel on the review page", () => {
       ...peopleAsShown(),
       people: [extractedPerson({ is_stale: useStore.getState().transcript?.id !== "t1" })],
     }));
-    vi.mocked(updateTranscript).mockResolvedValue({ ...versioned(2), version_created: true });
+    vi.mocked(createTranscriptRevision).mockResolvedValue({ ...versioned(2), version_created: true });
     const { user } = openReview();
     const panel = await peoplePanel();
     await within(panel).findByText(/AI-extracted from the current transcript version/);
 
     await user.click(screen.getByRole("button", { name: "Correct transcript" }));
     await user.type(screen.getByLabelText("Corrected transcript text"), " corrected");
+    await user.type(screen.getByLabelText("Reason for the correction (required)"), "Misheard word");
     await user.click(screen.getByRole("button", { name: "Save as new version" }));
 
     expect(await within(panel).findByText(/AI-extracted from an earlier transcript version/)).toBeTruthy();
@@ -1050,7 +1345,7 @@ describe("left column", () => {
       openReview();
       // Registration card, transcript, entities and people all rendered together
       await screen.findByRole("heading", { name: "People and Roles" });
-      expect(await screen.findByText("Version 1 (current)")).toBeTruthy();
+      expect(await screen.findByText("Viewing Version 1 — Original (current version)")).toBeTruthy();
       expect(screen.getByTestId("entity-provenance")).toBeTruthy();
       expect(screen.getAllByRole("heading").some((h) => /Registration/i.test(h.textContent))).toBe(true);
 
@@ -1103,7 +1398,6 @@ describe("status changes while anything is unsaved", () => {
   it.each(Object.keys(MAKE_DIRTY))("are blocked by unsaved %s, in the buttons and the handler", async (panel) => {
     vi.mocked(getCaseDetail).mockResolvedValue(withDraft());
     const { user } = openReview();
-    await user.type(await screen.findByPlaceholderText("Enter your name"), "Officer Synthetic");
     const stillThere = await MAKE_DIRTY[panel](user);
 
     const button = screen.getByRole("button", { name: "Mark as Reviewed" });
@@ -1128,7 +1422,6 @@ describe("status changes while anything is unsaved", () => {
     vi.mocked(generateFIR).mockResolvedValue({});
     const { user } = openReview();
     // Filled in, so that only the unsaved registration can stop the change
-    await user.type(await screen.findByPlaceholderText("Enter your name"), "Officer Synthetic");
     await user.click(await screen.findByRole("button", { name: "Edit registration" }));
     await user.type(screen.getByLabelText(/Phone number/), "+91 98765 43210");
     await user.click(screen.getByRole("button", { name: "Generate FIR draft" }));
@@ -1144,19 +1437,18 @@ describe("status changes while anything is unsaved", () => {
     expect(screen.getByLabelText(/Phone number/).value).toBe("+91 98765 43210");
   });
 
-  it("block approval too, naming every panel with unsaved changes", async () => {
+  it("block rejection too, naming every panel with unsaved changes", async () => {
     vi.mocked(getCaseDetail).mockResolvedValue(withDraft("REVIEWED"));
     const { user } = openReview();
-    await user.type(await screen.findByPlaceholderText("Enter your name"), "Officer Synthetic");
     await MAKE_DIRTY["people and roles"](user);
     await MAKE_DIRTY["transcript correction"](user);
 
-    const approve = screen.getByRole("button", { name: "Approve FIR" });
-    expect(isDisabled(approve)).toBe(true);
+    const reject = screen.getByRole("button", { name: "Reject FIR" });
+    expect(isDisabled(reject)).toBe(true);
     expect(
-      screen.getByText(/unsaved changes first \(transcript correction, people and roles\)/),
-    ).toBeTruthy();
-    await act(async () => reactOnClick(approve)());
+      screen.getAllByText(/unsaved changes first \(transcript correction, people and roles\)/).length,
+    ).toBeGreaterThan(0);
+    await act(async () => reactOnClick(reject)());
     expect(updateCaseStatus).not.toHaveBeenCalled();
   });
 
@@ -1164,7 +1456,6 @@ describe("status changes while anything is unsaved", () => {
     vi.mocked(getCaseDetail).mockResolvedValue(withDraft());
     vi.mocked(updateCaseStatus).mockResolvedValue({});
     const { user } = openReview();
-    await user.type(await screen.findByPlaceholderText("Enter your name"), "Officer Synthetic");
     await MAKE_DIRTY["people and roles"](user);
     expect(isDisabled(screen.getByRole("button", { name: "Mark as Reviewed" }))).toBe(true);
 
@@ -1174,14 +1465,14 @@ describe("status changes while anything is unsaved", () => {
     expect(screen.queryByText(/Save or discard your unsaved changes first/)).toBeNull();
     await user.click(button);
     await waitFor(() =>
-      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REVIEWED", "Officer Synthetic", ""),
+      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REVIEWED", ""),
     );
   });
 
   it("are available with nothing unsaved", async () => {
     vi.mocked(getCaseDetail).mockResolvedValue(withDraft("REVIEWED"));
     openReview();
-    for (const name of ["Return to Draft", "Reject FIR", "Approve FIR"]) {
+    for (const name of ["Return to Draft", "Reject FIR"]) {
       expect(isDisabled(await screen.findByRole("button", { name }))).toBe(false);
     }
     expect(screen.queryByText(/Save or discard your unsaved changes first/)).toBeNull();
@@ -1223,7 +1514,7 @@ describe("draft reminder after editing the extracted information", () => {
 
   it("is shown prominently beside the status actions after a save, until the draft is regenerated", async () => {
     vi.mocked(getCaseDetail).mockResolvedValue(withDraft());
-    vi.mocked(updateEntities).mockResolvedValue(currentWithProvenance({ locations: ["Lakeview Gate"], updated_at: "2026-11-18T10:00:00" }));
+    vi.mocked(updateEntities).mockResolvedValue(currentWithProvenance({ locations: ["Lakeview Gate"], updated_at: "2026-11-18T10:00:00Z" }));
     vi.mocked(regenerateFIR).mockResolvedValue({});
     const { user } = openReview();
 
@@ -1336,13 +1627,12 @@ describe("officer attribution on the FIR draft", () => {
     expect(screen.queryByText(/Reviewed by:/)).toBeNull();
     expect(screen.queryByText(/^Rejected by:/)).toBeNull();
 
-    await user.type(screen.getByPlaceholderText("Enter your name"), "Officer C");
     await user.click(screen.getByRole("button", { name: "Mark as Reviewed" }));
 
     expect(await screen.findByText("Reviewed by: Officer C")).toBeTruthy();
     expect(screen.getByText("Previously rejected by: Officer B")).toBeTruthy();
     expect(screen.queryByText(/^Rejected by:/)).toBeNull();
-    expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REVIEWED", "Officer C", "");
+    expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REVIEWED", "");
   });
 
   it("keeps an earlier rejection visible on an approved draft", async () => {
@@ -1463,7 +1753,6 @@ describe("rejection reason on the FIR draft", () => {
     const { user } = openReview();
     expect(await screen.findByText(`Previous rejection reason: ${R1}`)).toBeTruthy();
 
-    await user.type(screen.getByPlaceholderText("Enter your name"), "Officer E");
     await user.type(screen.getByPlaceholderText("Add any notes..."), R2);
     await user.click(screen.getByRole("button", { name: "Reject FIR" }));
 
@@ -1471,6 +1760,384 @@ describe("rejection reason on the FIR draft", () => {
     expect(screen.getByText("Rejected by: Officer E")).toBeTruthy();
     expect(screen.queryByText(new RegExp(R1.replace(/[.]/g, "\\.")))).toBeNull();
     expect(screen.queryByText(/Previous rejection reason/)).toBeNull();
-    expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REJECTED", "Officer E", R2);
+    expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REJECTED", R2);
+  });
+});
+
+// ============== Extraction review warnings ==============
+
+describe("Extraction review warnings on the review page", () => {
+  const WORDING = "पहले 5000 और फिर 3000 रुपए debit हुए, total 9000";
+  const warning = {
+    entity_group: "REVIEW_WARNING", word: WORDING, start: 0, end: WORDING.length, score: null,
+    source: "rule", warning: "amount_total_mismatch", status: "mismatch", transaction: "outflow",
+    components: [
+      { word: "5000", start: 5, end: 9, normalized: 5000, approximate: false },
+      { word: "3000", start: 18, end: 22, normalized: 3000, approximate: false },
+    ],
+    calculated_sum: 8000,
+    stated_total: { word: "9000", start: 44, end: 48, normalized: 9000, approximate: false },
+    discrepancy: 1000, approximate: false, currency: "INR", review: "officer_review_required",
+  };
+  const unverifiable = {
+    ...warning, warning: "amount_total_unverifiable", status: "unverifiable",
+    components: [{ word: "दो तीन हज़ार", start: 0, end: 11, normalized: null, approximate: false }, warning.components[1]],
+    calculated_sum: null, discrepancy: null,
+  };
+  const withWarnings = (raw, status = "DRAFT") =>
+    detail(registeredCase({ status }), {
+      transcript: versioned(1),
+      entities: { ...currentEntities, raw_entities: raw },
+      fir_draft: { ...draft(status), is_stale: false },
+    });
+
+  it("shows a mismatch apart from the FIR draft, leaving the draft text as it is", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withWarnings([warning]));
+    openReview();
+    const section = await screen.findByRole("region", { name: "Extraction review warnings" });
+    expect(within(section).getByText("Officer verification required")).toBeTruthy();
+    expect(within(section).getByText("Stated total does not match the amounts")).toBeTruthy();
+    expect(within(section).getByText("₹8,000")).toBeTruthy();
+    expect(within(section).getByText(/\+₹1,000/)).toBeTruthy();
+    // Not inside the FIR draft card, and the draft text is unchanged
+    const draftCard = screen.getByRole("heading", { name: "FIR Draft" }).closest(".card");
+    expect(draftCard.contains(section)).toBe(false);
+    expect(within(draftCard).getByText("FIR text")).toBeTruthy();
+    expect(within(draftCard).queryByText(/Stated total/)).toBeNull();
+  });
+
+  it("shows an unverifiable total", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withWarnings([unverifiable]));
+    openReview();
+    const section = await screen.findByRole("region", { name: "Extraction review warnings" });
+    expect(within(section).getByText("Stated total could not be checked")).toBeTruthy();
+    expect(within(section).getByText(/दो तीन हज़ार/)).toBeTruthy();
+    expect(within(section).getAllByText("not available").length).toBe(2);
+  });
+
+  it("shows no warning section when there are no warnings", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withWarnings([]));
+    openReview();
+    await screen.findByRole("heading", { name: "FIR Draft" });
+    await screen.findByRole("button", { name: "Mark as Reviewed" });
+    expect(screen.queryByText("Extraction review warnings")).toBeNull();
+    expect(screen.queryByText("Officer verification required")).toBeNull();
+  });
+
+  it("keeps the draft review workflow unchanged (approval is field review)", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withWarnings([warning], "REVIEWED"));
+    vi.mocked(updateCaseStatus).mockResolvedValue({});
+    const { user } = openReview();
+    await screen.findByRole("region", { name: "Extraction review warnings" });
+    for (const name of ["Return to Draft", "Reject FIR"]) {
+      expect(screen.getByRole("button", { name }).disabled).toBe(false);
+    }
+    expect(screen.queryByRole("button", { name: "Approve FIR" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Reject FIR" }));
+    await waitFor(() =>
+      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REJECTED", ""),
+    );
+    // The draft route is never asked to approve
+    expect(updateCaseStatus).not.toHaveBeenCalledWith(CASE_ID, "APPROVED", expect.anything());
+    // Nothing else is sent: no entity, transcript or draft update
+    expect(updateEntities).not.toHaveBeenCalled();
+    expect(updateTranscript).not.toHaveBeenCalled();
+  });
+});
+
+// ============== Signed-in officer (server-side identity) ==============
+
+describe("the signed-in officer", () => {
+  const OFFICER = {
+    id: "0f000000-0000-0000-0000-000000000001",
+    badge_id: "MH-1234",
+    name: "Asha Inspector",
+    police_station: "Lakeview P.S.",
+  };
+  const withDraft = (fields) =>
+    detail(registeredCase({ status: fields.status ?? "DRAFT" }), {
+      transcript: versioned(1),
+      entities: currentEntities,
+      fir_draft: { ...currentDraft, ...fields },
+    });
+
+  beforeEach(() => {
+    useAuth.setState({ status: "authenticated", officer: OFFICER });
+  });
+
+  it("shows the signed-in officer instead of a name field, and sends no name", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withDraft({}));
+    vi.mocked(updateCaseStatus).mockResolvedValue({});
+    const { user } = openReview();
+
+    expect(await screen.findByTestId("acting-officer")).toHaveProperty(
+      "textContent", "Asha Inspector (MH-1234)",
+    );
+    expect(screen.queryByPlaceholderText("Enter your name")).toBeNull();
+    expect(screen.queryByLabelText(/Officer Name/i)).toBeNull();
+
+    await user.type(screen.getByPlaceholderText("Add any notes..."), "Checked.");
+    await user.click(screen.getByRole("button", { name: "Mark as Reviewed" }));
+
+    await waitFor(() =>
+      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REVIEWED", "Checked."),
+    );
+    // Three arguments only: case, status and notes. No officer name.
+    expect(vi.mocked(updateCaseStatus).mock.calls[0]).toHaveLength(3);
+  });
+
+  it("no longer asks for a name before a status change", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(withDraft({}));
+    vi.mocked(updateCaseStatus).mockResolvedValue({});
+    const { user } = openReview();
+
+    await user.click(await screen.findByRole("button", { name: "Mark as Reviewed" }));
+
+    await waitFor(() => expect(updateCaseStatus).toHaveBeenCalledTimes(1));
+    expect(useStore.getState().error).not.toBe("Please enter officer name");
+  });
+
+  it("marks officer names recorded before sign-in as not verified", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      withDraft({
+        status: "APPROVED",
+        reviewed_by: "Legacy Reviewer", reviewed_by_officer_id: null,
+        approved_by: "Asha Inspector (MH-1234)", approved_by_officer_id: OFFICER.id,
+        rejected_by: "Legacy Rejecter", rejected_by_officer_id: null,
+      }),
+    );
+    openReview();
+
+    expect(await screen.findByText("Reviewed by: Legacy Reviewer")).toBeTruthy();
+    expect(screen.getByText("Approved by: Asha Inspector (MH-1234)")).toBeTruthy();
+    expect(screen.getByTestId("unverified-officer-labels").textContent).toBe(
+      "Not verified (recorded before officer sign-in): reviewer, rejecting officer.",
+    );
+  });
+
+  it("marks nothing when every name was recorded from a signed-in session", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      withDraft({
+        status: "REVIEWED",
+        reviewed_by: "Asha Inspector (MH-1234)", reviewed_by_officer_id: OFFICER.id,
+      }),
+    );
+    openReview();
+
+    expect(await screen.findByText("Reviewed by: Asha Inspector (MH-1234)")).toBeTruthy();
+    expect(screen.queryByTestId("unverified-officer-labels")).toBeNull();
+  });
+});
+
+// ============== Background processing of the recording ==============
+
+describe("processing of the recording on the case page", () => {
+  const MESSAGE = "The speech-to-text service did not answer in time. Retry.";
+  const status = (processing_status, extra = {}) => ({
+    case_id: CASE_ID, processing_status, processing_error_code: null,
+    processing_error_message: null, processing_attempts: 1,
+    processing_updated_at: "2026-11-22T10:00:00Z", ...extra,
+  });
+  const caseAt = (processing_status, extra = {}) =>
+    registeredCase({ processing_status, processing_updated_at: "2026-11-22T10:00:00Z",
+                     processing_attempts: 1, ...extra });
+  const advance = (ms) => act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+
+  beforeEach(() => {
+    // Fake timers for the 2-second polling; real time still passes for typing
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    useAuth.setState({ status: "authenticated", officer: { id: "o", name: "N", badge_id: "B" } });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    useAuth.getState().reset();
+  });
+
+  it("follows each stage, then reloads the case when it is ready", async () => {
+    vi.mocked(getCaseDetail)
+      .mockResolvedValueOnce(detail(caseAt("transcribing")))
+      .mockResolvedValue(detail(caseAt("ready"), { transcript: versioned(1), entities: currentEntities }));
+    vi.mocked(getProcessingStatus)
+      .mockResolvedValueOnce(status("extracting"))
+      .mockResolvedValueOnce(status("ready"));
+    openReview();
+
+    expect(await screen.findByText(/Processing the recording: Transcribing the recording/)).toBeTruthy();
+    expect(screen.getByText(/Its transcript appears here when transcription has finished/)).toBeTruthy();
+    expect(screen.queryByLabelText("Complaint recording")).toBeNull();
+
+    await advance(2000);
+    expect(screen.getByText(/Processing the recording: Extracting the information/)).toBeTruthy();
+    expect(getCaseDetail).toHaveBeenCalledTimes(1);
+
+    await advance(2000);
+    // Ready: the case, transcript and information are loaded again
+    expect(await screen.findByText("Recorded statement v1")).toBeTruthy();
+    expect(getCaseDetail).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId("processing-status")).toBeNull();
+    expect(useStore.getState().successMessage).toMatch(/Processing finished/);
+
+    // Polling has stopped
+    await advance(20000);
+    expect(getProcessingStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it("offers no step the server would refuse while processing runs", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(caseAt("extracting"), { transcript: versioned(1) }),
+    );
+    vi.mocked(getProcessingStatus).mockResolvedValue(status("extracting"));
+    openReview();
+
+    expect(await screen.findByText(/Processing the recording: Extracting the information/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Extract information" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Generate FIR draft" })).toBeNull();
+  });
+
+  it("offers the step again once processing has ended", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(caseAt("failed", { processing_error_code: "extraction_failed" }), { transcript: versioned(1) }),
+    );
+    vi.mocked(getProcessingStatus).mockResolvedValue(status("failed", {
+      processing_error_code: "extraction_failed", processing_error_message: "Not extracted. Retry.",
+    }));
+    openReview();
+
+    expect(await screen.findByRole("button", { name: "Extract information" })).toBeTruthy();
+  });
+
+  it("keeps FIR text being typed when processing finishes", async () => {
+    // A retried extraction of a case that already has a draft
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(caseAt("extracting"), { transcript: versioned(1), entities: currentEntities, fir_draft: currentDraft }),
+    );
+    vi.mocked(getProcessingStatus).mockResolvedValue(status("ready"));
+    const { user } = openReview();
+
+    await user.click(await screen.findByRole("button", { name: "Edit FIR" }));
+    await user.type(screen.getByDisplayValue("FIR text"), " typed meanwhile");
+    await user.type(screen.getByPlaceholderText("Add any notes..."), "My note.");
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(caseAt("ready"), { transcript: versioned(1), entities: currentEntities, fir_draft: currentDraft }),
+    );
+
+    await advance(2000);
+    await waitFor(() => expect(getCaseDetail).toHaveBeenCalledTimes(2));
+
+    expect(screen.getByDisplayValue("FIR text typed meanwhile")).toBeTruthy();
+    expect(screen.getByDisplayValue("My note.")).toBeTruthy();
+  });
+
+  it("shows the fixed message of a failure, and retries", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(caseAt("failed", { processing_error_code: "asr_timeout" })),
+    );
+    vi.mocked(getProcessingStatus)
+      .mockResolvedValueOnce(status("failed", { processing_error_code: "asr_timeout", processing_error_message: MESSAGE }))
+      .mockResolvedValueOnce(status("transcribing"));
+    vi.mocked(retryProcessing).mockResolvedValue({
+      success: true, message: "", case_id: CASE_ID, processing_status: "queued",
+    });
+    const { user } = openReview();
+
+    const alert = await screen.findByText(MESSAGE);
+    expect(alert.closest("[role=alert]")).toBeTruthy();
+    // A failed case with its recording stored: no new upload is offered
+    expect(screen.queryByLabelText("Complaint recording")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Retry processing" }));
+
+    expect(retryProcessing).toHaveBeenCalledWith(CASE_ID);
+    // The stored recording is processed again: nothing is uploaded
+    expect(uploadAudioToCase).not.toHaveBeenCalled();
+    expect(await screen.findByText(/Processing the recording: Waiting to start/)).toBeTruthy();
+    await advance(2000);
+    expect(screen.getByText(/Processing the recording: Transcribing the recording/)).toBeTruthy();
+  });
+
+  it("offers to attach the recording again when it was lost", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(caseAt("failed", { processing_error_code: "audio_missing" })),
+    );
+    vi.mocked(getProcessingStatus).mockResolvedValue(status("failed", {
+      processing_error_code: "audio_missing",
+      processing_error_message: "The stored recording of this case could not be found.",
+    }));
+    openReview();
+
+    expect(await screen.findByText("The stored recording of this case could not be found.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Retry processing" })).toBeNull();
+    expect(screen.getByLabelText("Complaint recording")).toBeTruthy();
+  });
+
+  it("stops polling when the page is left", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(detail(caseAt("queued")));
+    vi.mocked(getProcessingStatus).mockResolvedValue(status("transcribing"));
+    const { router } = openReview();
+    await screen.findByText(/Processing the recording/);
+    await advance(2000);
+    expect(getProcessingStatus).toHaveBeenCalledTimes(1);
+
+    await act(async () => router.navigate("/elsewhere"));
+    await advance(20000);
+
+    expect(getProcessingStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it("does nothing for a case that was never processed", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: versioned(1) }),
+    );
+    openReview();
+    await screen.findByText("Recorded statement v1");
+    await advance(20000);
+    expect(getProcessingStatus).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("processing-status")).toBeNull();
+  });
+});
+
+// ============== Field approval on the case page (M5) ==============
+
+describe("field review on the case page", () => {
+  it("shows the field review panel for a case with a transcript", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: { ...transcript, version_number: 1 }, entities }),
+    );
+    openReview();
+    expect(await screen.findByRole("heading", { name: "Field review and approval" })).toBeTruthy();
+    expect(getFieldReview).toHaveBeenCalledWith(CASE_ID);
+  });
+
+  it("shows a field-approved case as approved and offers the approved PDF, even with a draft in DRAFT", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase({ status: "APPROVED" }), {
+        transcript: { ...transcript, version_number: 1 }, entities, fir_draft: draft("DRAFT"),
+      }),
+    );
+    openReview();
+    expect(await screen.findByRole("button", { name: "Download approved FIR (PDF)" })).toBeTruthy();
+    expect(screen.getAllByText(/Approved/).length).toBeGreaterThan(0);
+    // The draft cannot be edited or reviewed once the case is approved
+    expect(screen.queryByRole("button", { name: "Edit FIR" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Mark as Reviewed" })).toBeNull();
+  });
+
+  it("offers the approved PDF of a field-approved case that has no draft", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase({ status: "APPROVED" }), { transcript: { ...transcript, version_number: 1 }, entities }),
+    );
+    openReview();
+    expect(await screen.findByRole("button", { name: "Download approved FIR (PDF)" })).toBeTruthy();
+  });
+
+  it("labels the PDF of a case that is not approved as a draft", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: { ...transcript, version_number: 1 }, entities, fir_draft: draft() }),
+    );
+    openReview();
+    expect(await screen.findByRole("button", { name: "Download draft PDF" })).toBeTruthy();
   });
 });

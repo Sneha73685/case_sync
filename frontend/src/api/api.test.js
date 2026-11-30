@@ -1,11 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import api, {
+  DECLARED_LANGUAGES,
+  approveFields,
+  downloadPDF,
+  getApprovalPreview,
+  getFieldReview,
+  recordFieldDecision,
+  reextractFields,
   PERSON_ORIGINS,
   PERSON_ROLES,
   addPerson,
   assignPersonRole,
   confirmPerson,
   deletePerson,
+  extractEntities,
   formatValidationErrors,
   getCaseDetail,
   getPeople,
@@ -13,9 +21,17 @@ import api, {
   getTranscript,
   getTranscriptVersions,
   generateFIR,
+  getCurrentOfficer,
+  getProcessingStatus,
+  login,
+  logout,
+  setUnauthorizedHandler,
+  updateCaseStatus,
   importExtractedPeople,
   regenerateFIR,
   registerCase,
+  retryProcessing,
+  uploadAudio,
   removePersonRole,
   renamePerson,
   toApiError,
@@ -23,6 +39,7 @@ import api, {
   updateTranscript,
   uploadAudioToCase,
 } from "./api";
+import { DECLARED_LANGUAGE_OPTIONS } from "../components/RecordingDeclarations";
 
 const PERSONAL = {
   complainant_name: "Ramesh Kumar Singh",
@@ -228,7 +245,7 @@ describe("registration requests", () => {
       return { status: 200, data: { case_id: "c1" }, headers: {}, config };
     });
     const file = new File(["x"], "statement.flac", { type: "audio/flac" });
-    await uploadAudioToCase("c1", file);
+    await uploadAudioToCase("c1", file, { consent: true, declaredLanguage: "hi" });
     expect(seen.method).toBe("post");
     expect(seen.url).toBe("/upload/audio/c1");
     expect(seen.data).toBeInstanceOf(FormData);
@@ -274,7 +291,7 @@ const PERSON_RESPONSE = {
   extracted_from_transcript_id: null, roles: ["WITNESS"],
   confirmed_against_transcript_id: null, confirmed_at: null, confirmed_by_label: null,
   confirmed_by_identity_assurance: null, is_confirmation_current: false, is_stale: false,
-  created_at: "2026-11-18T10:00:00", updated_at: "2026-11-18T10:00:00",
+  created_at: "2026-11-18T10:00:00Z", updated_at: "2026-11-18T10:00:00Z",
 };
 
 describe("transcript requests", () => {
@@ -529,6 +546,24 @@ describe("people errors", () => {
   });
 });
 
+describe("entity extraction", () => {
+  // The backend validates an optional JSON object body: a literal JSON null
+  // is refused with 422 ("Input should be a valid dictionary or object...")
+  // before extraction runs. An empty object reaches the handler.
+  it("posts an empty JSON object, never null, with the long timeout", async () => {
+    const seen = recordRequests({ success: true, case_id: CASE });
+
+    await extractEntities(CASE);
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0].method).toBe("post");
+    expect(seen[0].url).toBe(`/ner/extract/${CASE}`);
+    expect(seen[0].data).toBe("{}");
+    expect(sentBody(seen[0])).toEqual({});
+    expect(seen[0].timeout).toBe(300000);
+  });
+});
+
 describe("FIR regeneration", () => {
   const OVERRIDES = {
     complainant_name: "Asha Verma",
@@ -583,5 +618,301 @@ describe("FIR regeneration", () => {
     expect(logged).toContain(String(status));
     for (const value of Object.values(OVERRIDES)) expect(logged).not.toContain(value);
     expect(logged).not.toContain("detail");
+  });
+});
+
+describe("authentication", () => {
+  const OFFICER = { id: "o-1", badge_id: "MH-1234", name: "Asha Inspector", police_station: "P.S." };
+  const refused = (status, url, method = "get") => () => {
+    throw httpError(status, { detail: "Authentication required. Please sign in." }, { method, url });
+  };
+
+  afterEach(() => setUnauthorizedHandler(null));
+
+  it("signs in with the badge ID and password as JSON", async () => {
+    const seen = recordRequests(OFFICER);
+
+    expect(await login("MH-1234", "synthetic-password")).toEqual(OFFICER);
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0].method).toBe("post");
+    expect(seen[0].url).toBe("/auth/login");
+    expect(sentBody(seen[0])).toEqual({ badge_id: "MH-1234", password: "synthetic-password" });
+  });
+
+  it("never writes the password to the console", async () => {
+    useAdapter(refused(401, "/auth/login", "post"));
+    await expect(login("MH-1234", "synthetic-password")).rejects.toThrow();
+    expect(consoleText()).not.toContain("synthetic-password");
+  });
+
+  it("signs out with POST /auth/logout and reads the officer from GET /auth/me", async () => {
+    const seen = recordRequests(OFFICER);
+
+    await logout();
+    expect(await getCurrentOfficer()).toEqual(OFFICER);
+
+    expect(seen.map((config) => [config.method, config.url])).toEqual([
+      ["post", "/auth/logout"], ["get", "/auth/me"],
+    ]);
+  });
+
+  it("sends no officer name with a status change", async () => {
+    const seen = recordRequests({});
+
+    await updateCaseStatus(CASE, "APPROVED", "Checked.");
+
+    expect(seen[0].url).toBe(`/review/status/${CASE}`);
+    expect(sentBody(seen[0])).toEqual({ status: "APPROVED", notes: "Checked." });
+  });
+
+  it("reports a request refused with 401 to the registered handler", async () => {
+    const handler = vi.fn();
+    setUnauthorizedHandler(handler);
+    useAdapter(refused(401, `/review/case/${CASE}`));
+
+    await expect(getCaseDetail(CASE)).rejects.toMatchObject({
+      status: 401, message: "Authentication required. Please sign in.",
+    });
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not treat a failed sign-in as an ended session", async () => {
+    const handler = vi.fn();
+    setUnauthorizedHandler(handler);
+    useAdapter(() => {
+      throw httpError(401, { detail: "Sign-in failed. Check the badge ID and password." },
+        { method: "post", url: "/auth/login" });
+    });
+
+    await expect(login("MH-1234", "wrong")).rejects.toMatchObject({
+      status: 401, message: "Sign-in failed. Check the badge ID and password.",
+    });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it.each([403, 404, 500])("does not end the session on HTTP %s", async (status) => {
+    const handler = vi.fn();
+    setUnauthorizedHandler(handler);
+    useAdapter(refused(status, `/review/case/${CASE}`));
+
+    await expect(getCaseDetail(CASE)).rejects.toMatchObject({ status });
+    expect(handler).not.toHaveBeenCalled();
+  });
+});
+
+describe("background processing", () => {
+  const ACCEPTED = { success: true, message: "Recording stored.", case_id: CASE, processing_status: "queued" };
+  const DECLARED = { consent: true, declaredLanguage: "en" };
+
+  afterEach(() => setUnauthorizedHandler(null));
+
+  it("uploads a new recording and returns the 202 answer as it is", async () => {
+    const seen = recordRequests(ACCEPTED, 202);
+    const file = new File(["sound"], "statement.wav");
+
+    expect(await uploadAudio(file, DECLARED)).toEqual(ACCEPTED);
+
+    expect(seen[0].method).toBe("post");
+    expect(seen[0].url).toBe("/upload/audio");
+    expect(seen[0].data).toBeInstanceOf(FormData);
+    // The limit covers sending the file only: the answer does not wait for transcription
+    expect(seen[0].timeout).toBe(300000);
+  });
+
+  it("attaches a recording to a case and returns the 202 answer as it is", async () => {
+    const seen = recordRequests(ACCEPTED, 202);
+
+    expect(await uploadAudioToCase(CASE, new File(["sound"], "statement.wav"), DECLARED)).toEqual(ACCEPTED);
+
+    expect(seen[0].url).toBe(`/upload/audio/${CASE}`);
+  });
+
+  it("reads the processing status of a case", async () => {
+    const body = {
+      case_id: CASE, processing_status: "failed", processing_error_code: "asr_timeout",
+      processing_error_message: "Did not answer in time.", processing_attempts: 1,
+      processing_updated_at: "2026-11-22T10:00:00Z",
+    };
+    const seen = recordRequests(body);
+
+    expect(await getProcessingStatus(CASE)).toEqual(body);
+
+    expect(seen.map((config) => [config.method, config.url])).toEqual([["get", `/cases/${CASE}/processing`]]);
+  });
+
+  it("retries a failed case with POST", async () => {
+    const seen = recordRequests(ACCEPTED, 202);
+
+    expect(await retryProcessing(CASE)).toEqual(ACCEPTED);
+
+    expect(seen.map((config) => [config.method, config.url])).toEqual([["post", `/cases/${CASE}/retry`]]);
+    expect(sentBody(seen[0])).toEqual({});
+  });
+
+  it("encodes the case ID in the new routes", async () => {
+    const seen = recordRequests({});
+    await getProcessingStatus("a/b?c");
+    await retryProcessing("a/b?c");
+    expect(seen.map((config) => config.url)).toEqual(["/cases/a%2Fb%3Fc/processing", "/cases/a%2Fb%3Fc/retry"]);
+  });
+
+  it("still ends the session when a status check is refused with 401", async () => {
+    const handler = vi.fn();
+    setUnauthorizedHandler(handler);
+    useAdapter(() => {
+      throw httpError(401, { detail: "Authentication required." }, { method: "get", url: `/cases/${CASE}/processing` });
+    });
+
+    await expect(getProcessingStatus(CASE)).rejects.toMatchObject({ status: 401 });
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("recording declarations in uploads", () => {
+  const ACCEPTED = { success: true, message: "", case_id: CASE, processing_status: "queued" };
+  const file = () => new File(["sound"], "statement.wav");
+  const uploads = [
+    ["a new recording", (declarations) => uploadAudio(file(), declarations)],
+    ["a recording attached to a case", (declarations) => uploadAudioToCase(CASE, file(), declarations)],
+  ];
+
+  afterEach(() => setUnauthorizedHandler(null));
+
+  it("accepts the same language values as the form offers", () => {
+    expect(DECLARED_LANGUAGES).toEqual(["hi", "en", "mixed"]);
+    expect(DECLARED_LANGUAGE_OPTIONS.map((option) => option.value)).toEqual([...DECLARED_LANGUAGES]);
+  });
+
+  describe.each(uploads)("for %s", (_name, upload) => {
+    it.each(["hi", "en", "mixed"])("sends consent=true and declared_language=%s as form fields", async (language) => {
+      const seen = recordRequests(ACCEPTED, 202);
+
+      expect(await upload({ consent: true, declaredLanguage: language })).toEqual(ACCEPTED);
+
+      const body = seen[0].data;
+      expect(body).toBeInstanceOf(FormData);
+      expect(body.get("file").name).toBe("statement.wav");
+      expect(body.get("consent")).toBe("true");
+      expect(body.get("declared_language")).toBe(language);
+      expect([...body.keys()].sort()).toEqual(["consent", "declared_language", "file"]);
+      // Only a hint that keeps axios from sending JSON; no boundary is set
+      // here (in the browser axios drops it and the browser adds its own)
+      expect(seen[0].headers["Content-Type"]).toBe("multipart/form-data");
+    });
+
+    it.each([
+      ["without consent", { declaredLanguage: "hi" }],
+      ["with consent false", { consent: false, declaredLanguage: "hi" }],
+      ["with consent given as text", { consent: "true", declaredLanguage: "hi" }],
+      ["without a language", { consent: true }],
+      ["with an unknown language", { consent: true, declaredLanguage: "fr" }],
+      ["without declarations", undefined],
+    ])("sends nothing %s", async (_case, declarations) => {
+      const seen = recordRequests(ACCEPTED, 202);
+      await expect(upload(declarations)).rejects.toThrow(/Nothing was sent/);
+      expect(seen).toEqual([]);
+    });
+
+    it.each([
+      [413, { detail: "File too large. Maximum size: 50 MB. Nothing was stored." }],
+      [422, { detail: "The recording is longer than the 10-minute limit. Nothing was stored." }],
+    ])("rejects with the status and the server's message for %s", async (status, data) => {
+      useAdapter((config) => {
+        throw httpError(status, data, config);
+      });
+      await expect(upload({ consent: true, declaredLanguage: "hi" })).rejects.toMatchObject({
+        status, message: data.detail,
+      });
+    });
+
+    it("still ends the session when the upload is refused with 401", async () => {
+      const handler = vi.fn();
+      setUnauthorizedHandler(handler);
+      useAdapter((config) => {
+        throw httpError(401, { detail: "Authentication required." }, config);
+      });
+
+      await expect(upload({ consent: true, declaredLanguage: "en" })).rejects.toMatchObject({ status: 401 });
+      expect(handler).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+// ============== Field review (C12) and the approval flow ==============
+
+describe("field review requests", () => {
+  const CASE = "11111111-2222-3333-4444-555555555555";
+
+  it("reads, decides, re-extracts, previews and approves on the field routes only", async () => {
+    const seen = [];
+    useAdapter(async (config) => {
+      seen.push([config.method, config.url, config.data ? JSON.parse(config.data) : undefined, config.timeout]);
+      return { status: 200, data: { ok: config.url }, headers: {}, config };
+    });
+    const decision = { field_id: "IIF1.06A.INF_NAME", action: "accept", source_transcript_id: "t1",
+      expected_revision: null, candidate_id: "c".repeat(64) };
+
+    await getFieldReview(CASE);
+    await recordFieldDecision(CASE, decision);
+    await reextractFields(CASE);
+    await getApprovalPreview(CASE);
+    await approveFields(CASE, "a".repeat(64));
+
+    expect(seen.map(([m, u]) => [m, u])).toEqual([
+      ["get", `/fields/${CASE}`],
+      ["post", `/fields/${CASE}/decisions`],
+      ["post", `/fields/${CASE}/reextract`],
+      ["get", `/fields/${CASE}/approval`],
+      ["post", `/fields/${CASE}/approve`],
+    ]);
+    expect(seen[1][2]).toEqual(decision);
+    expect(seen[2][3]).toBe(300000); // re-extraction may load the language model
+    // The approval sends the server's hash and nothing else (no officer, no values)
+    expect(seen[4][2]).toEqual({ content_sha256: "a".repeat(64) });
+    // Approval never goes through the draft status route
+    expect(seen.some(([, u]) => u.startsWith("/review/status"))).toBe(false);
+  });
+
+  it("keeps a structured refusal (field approval not ready) and shows its message", async () => {
+    const detail = { message: "The fields cannot be approved yet. Nothing was changed.",
+      blocked_by: ["undecided_fields"], undecided: [{ field_id: "IIF1.01.DISTRICT", label: "District" }],
+      needs_review: [] };
+    const error = await toApiError(httpError(422, { detail }));
+    expect(error.message).toBe(detail.message);
+    expect(error.status).toBe(422);
+    expect(error.detail).toEqual(detail);
+  });
+
+  it("a plain refusal has no structured detail", async () => {
+    const error = await toApiError(httpError(409, { detail: "Reload the fields." }));
+    expect(error.detail).toBe(null);
+    expect(error.message).toBe("Reload the fields.");
+  });
+});
+
+describe("PDF download", () => {
+  it("reports which document the server produced", async () => {
+    globalThis.URL.createObjectURL = vi.fn(() => "blob:x");
+    globalThis.URL.revokeObjectURL = vi.fn();
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    useAdapter(async (config) => ({
+      status: 200, data: new Blob(["%PDF"]), config,
+      headers: { "content-disposition": "attachment; filename=FIR_x.pdf",
+        "x-casesync-document": "approved-snapshot" },
+    }));
+    const result = await downloadPDF("11111111-2222-3333-4444-555555555555");
+    expect(result).toEqual({ success: true, filename: "FIR_x.pdf", document: "approved-snapshot" });
+    click.mockRestore();
+  });
+
+  it("shows the server's refusal of an approved case without a snapshot", async () => {
+    const body = { detail: "This case is approved but has no approved FIR snapshot, so an approved FIR PDF cannot be produced." };
+    useAdapter((config) => {
+      throw httpError(409, body, config);
+    });
+    await expect(downloadPDF("11111111-2222-3333-4444-555555555555")).rejects.toMatchObject({
+      status: 409, message: body.detail,
+    });
   });
 });

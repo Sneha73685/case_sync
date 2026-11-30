@@ -12,6 +12,10 @@ officer confirmation against the current transcript version.
   is corrected. The label is unauthenticated free text.
 - An approved case is final: every change is refused with 400. Reading
   stays possible.
+- Role changes (assigning, removing, and the roles a deleted person held)
+  are made by the signed-in officer and audited (services/audit.py:
+  person.role_assigned / person.role_removed, with the person's id and the
+  role only), in the same transaction as the change.
 
 Every write is flushed first (on SQLite this takes the database write
 lock) and the approval state, and where it matters the current transcript
@@ -19,7 +23,7 @@ version, are checked again inside that transaction before the commit.
 """
 
 import logging
-from datetime import datetime, timezone
+from core.timeutils import utc_now
 from typing import Callable, Optional
 from uuid import UUID
 
@@ -27,9 +31,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
+from core.auth import current_officer
 from core.errors import internal_error
 from database import get_db
-from models.models import Case, CasePerson, CasePersonRole, Entity, PersonOrigin, Transcript
+from models.models import Case, CasePerson, CasePersonRole, Entity, Officer, PersonOrigin, Transcript
 from schemas.schemas import (
     PERSON_NAME_MAX_LENGTH, PeopleImportRequest, PeopleImportResponse, PeopleListResponse,
     PersonConfirmRequest, PersonCreate, PersonResponse, PersonRoleAssignment, PersonRoleEnum,
@@ -38,6 +43,7 @@ from schemas.schemas import (
 from services.case_people import (
     classify_extracted_names, current_transcript_id, people_query, person_response,
 )
+from services import audit
 from services.case_status import APPROVED_CASE_MESSAGE, ensure_not_approved, is_approved
 from services.entity_provenance import is_stale_source
 
@@ -95,13 +101,16 @@ def _require_person(db: Session, case_uuid: UUID, person_id: str) -> CasePerson:
 
 def _commit_checked(db: Session, case_uuid: UUID, operation: str,
                     expected_transcript_id: Optional[UUID] = None,
-                    on_integrity_error: Optional[Callable[[], None]] = None) -> None:
+                    on_integrity_error: Optional[Callable[[], None]] = None,
+                    before_commit: Optional[Callable[[], None]] = None) -> None:
     """
     Flush, check again inside the write transaction, then commit; or roll
     back everything. 400 if the case was approved meanwhile; 409 if
     ``expected_transcript_id`` is given and is no longer the current
-    version. An integrity error is passed to ``on_integrity_error`` (which
-    may raise a specific HTTP error) after the rollback, else it is a 500.
+    version. ``before_commit`` (the audit events of the change) runs after
+    those checks, in the same transaction: if it fails, nothing is stored.
+    An integrity error is passed to ``on_integrity_error`` (which may raise
+    a specific HTTP error) after the rollback, else it is a 500.
     """
     try:
         db.flush()
@@ -112,6 +121,8 @@ def _commit_checked(db: Session, case_uuid: UUID, operation: str,
                 and current_transcript_id(db, case_uuid) != expected_transcript_id):
             db.rollback()
             raise HTTPException(status_code=409, detail=TRANSCRIPT_CHANGED_MESSAGE)
+        if before_commit is not None:
+            before_commit()
         db.commit()
     except HTTPException:
         raise
@@ -192,7 +203,7 @@ async def import_extracted_people(
       (add that person with the officer-added operation instead).
     - One person per imported entry, in order. Nothing decides that two
       people are one person. The extraction itself already lists identical
-      names once (services/ner_service.py, known limitation): two people
+      names once (services/extraction/service.py, known limitation): two people
       with the same name cannot both be imported as EXTRACTED.
     - No role and no confirmation is set.
     - Idempotent per transcript version: once EXTRACTED people exist for the
@@ -299,23 +310,40 @@ async def update_person(case_id: str, person_id: str, update: PersonUpdate,
 
 
 @router.delete("/{case_id}/{person_id}")
-async def delete_person(case_id: str, person_id: str, db: Session = Depends(get_db)):
-    """Delete a person and its roles. Transcript versions are not affected."""
+async def delete_person(case_id: str, person_id: str, db: Session = Depends(get_db),
+                        officer: Officer = Depends(current_officer)):
+    """
+    Delete a person and its roles. Transcript versions are not affected.
+    Each role the person held is audited as removed by the signed-in officer.
+    """
     case_uuid = _require_case(db, case_id)
     ensure_not_approved(db, case_uuid)
     person = _require_person(db, case_uuid, person_id)
+    person_uuid, roles = person.id, sorted(r.role for r in person.roles)
 
     db.delete(person)
-    _commit_checked(db, case_uuid, "Deleting a person")
+    _commit_checked(db, case_uuid, "Deleting a person",
+                    before_commit=lambda: [_audit_role(db, officer, "person.role_removed", case_uuid,
+                                                       person_uuid, role) for role in roles])
     return {"success": True, "message": "Person deleted successfully"}
 
 
 # --- roles -------------------------------------------------------------------------
 
+def _audit_role(db: Session, officer: Officer, action: str, case_uuid: UUID,
+                person_uuid: UUID, role: str) -> None:
+    """The audit event of one role change: the person's id and the role, never a name."""
+    audit.record(db, officer, action, case_uuid,
+                 details={"person_id": str(person_uuid), "role": role})
+
+
 @router.post("/{case_id}/{person_id}/roles", response_model=PersonResponse, status_code=201)
 async def assign_role(case_id: str, person_id: str, assignment: PersonRoleAssignment,
-                      db: Session = Depends(get_db)):
-    """Assign a role. 409 if the person already holds it (nothing is duplicated)."""
+                      db: Session = Depends(get_db), officer: Officer = Depends(current_officer)):
+    """
+    Assign a role, as the signed-in officer, audited (person.role_assigned).
+    409 if the person already holds it (nothing is duplicated).
+    """
     case_uuid = _require_case(db, case_id)
     ensure_not_approved(db, case_uuid)
     person = _require_person(db, case_uuid, person_id)
@@ -338,14 +366,19 @@ async def assign_role(case_id: str, person_id: str, assignment: PersonRoleAssign
             raise duplicate
 
     db.add(CasePersonRole(person_id=person_uuid, role=role))
-    _commit_checked(db, case_uuid, "Assigning a role", on_integrity_error=explain_conflict)
+    _commit_checked(db, case_uuid, "Assigning a role", on_integrity_error=explain_conflict,
+                    before_commit=lambda: _audit_role(db, officer, "person.role_assigned",
+                                                      case_uuid, person_uuid, role))
     return _respond(db, case_uuid, person_uuid)
 
 
 @router.delete("/{case_id}/{person_id}/roles/{role}", response_model=PersonResponse)
 async def remove_role(case_id: str, person_id: str, role: PersonRoleEnum,
-                      db: Session = Depends(get_db)):
-    """Remove a role (404 if the person does not have it)."""
+                      db: Session = Depends(get_db), officer: Officer = Depends(current_officer)):
+    """
+    Remove a role, as the signed-in officer, audited (person.role_removed).
+    404 if the person does not have it.
+    """
     case_uuid = _require_case(db, case_id)
     ensure_not_approved(db, case_uuid)
     person = _require_person(db, case_uuid, person_id)
@@ -355,7 +388,9 @@ async def remove_role(case_id: str, person_id: str, role: PersonRoleEnum,
         raise HTTPException(status_code=404, detail=f"The person does not have the role {role.value}")
     person_uuid = person.id
     person.roles.remove(assigned)
-    _commit_checked(db, case_uuid, "Removing a role")
+    _commit_checked(db, case_uuid, "Removing a role",
+                    before_commit=lambda: _audit_role(db, officer, "person.role_removed",
+                                                      case_uuid, person_uuid, role.value))
     return _respond(db, case_uuid, person_uuid)
 
 
@@ -384,7 +419,7 @@ async def confirm_person(case_id: str, person_id: str,
         raise HTTPException(status_code=404, detail="Transcript not found for this case")
 
     person.confirmed_against_transcript_id = current_id
-    person.confirmed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    person.confirmed_at = utc_now()
     person.confirmed_by_label = request.confirmed_by_label if request else None
     person_uuid = person.id
     _commit_checked(db, case_uuid, "Confirming a person", expected_transcript_id=current_id)

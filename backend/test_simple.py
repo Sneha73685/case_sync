@@ -33,7 +33,7 @@ async def test_deepgram_simple():
 
     # Test 3: Direct Deepgram service import (bypassing NER)
     try:
-        from services.whisper_service import DeepgramService
+        from services.asr.deepgram import DeepgramService
         service = DeepgramService()
         print(f"✅ Deepgram service initialized")
         print(f"✅ Supported formats: {service.get_supported_formats()}")

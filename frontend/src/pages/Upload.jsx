@@ -1,9 +1,11 @@
 /**
  * Upload Page Component (audio-first)
- * Uploads a recording as a new, unregistered case and transcribes it.
- * Nothing more happens automatically: extracting the information and
- * generating the FIR draft are the officer's own actions on the case page,
- * as for a registered case (components/AttachRecording.jsx).
+ * Uploads a recording as a new, unregistered case. The server stores it and
+ * answers at once (202); the recording is then transcribed and the
+ * information extracted in the background, and the case page, which opens
+ * straight away, shows the progress. Generating the FIR draft stays the
+ * officer's own action on the case page, as for a registered case
+ * (components/AttachRecording.jsx).
  */
 
 import { useState, useCallback, useRef } from "react";
@@ -13,29 +15,30 @@ import { uploadAudio } from "../api/api";
 // The same file check as attaching a recording to a registered case: the
 // extensions the backend accepts, and its size limit
 import { AUDIO_EXTENSIONS, checkAudioFile } from "../components/AttachRecording";
+import RecordingDeclarations, {
+  MAX_RECORDING_MINUTES,
+  missingForUpload,
+  uploadErrorMessage,
+} from "../components/RecordingDeclarations";
 
-export const TRANSCRIBED_NOTICE =
-  "Recording uploaded and transcribed. Check the transcript on this page, then extract the " +
-  "information and generate the FIR draft yourself: neither has been done.";
+export const QUEUED_NOTICE =
+  "Recording uploaded. It is being transcribed in the background, and the information will be " +
+  "extracted next; this page shows the progress. Check both when they are ready. The FIR draft " +
+  "is generated only when you choose to.";
 
 function Upload() {
   const navigate = useNavigate();
-  const {
-    setCurrentCase,
-    setTranscript,
-    setLoading,
-    setError,
-    setSuccess,
-    setCurrentStep,
-    reset,
-  } = useStore();
+  const { setCurrentCase, setError, setSuccess, reset } = useStore();
 
   // Local state
   const [file, setFile] = useState(null);
   const [dragActive, setDragActive] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState(0);
-  const [transcriptResult, setTranscriptResult] = useState(null);
-  const [processing, setProcessing] = useState(false);
+  // The officer's declarations: never assumed. A new case has no
+  // registration, so there is no language to suggest.
+  const [consent, setConsent] = useState(false);
+  const [declaredLanguage, setDeclaredLanguage] = useState("");
+  // Only the upload itself is waited for: nothing is transcribed meanwhile
+  const [sending, setSending] = useState(false);
   // Set synchronously: a second press before the next render uploads nothing
   const uploading = useRef(false);
 
@@ -52,10 +55,11 @@ function Upload() {
         return;
       }
 
+      // Consent confirmed for one recording does not carry over to another
+      if (file) setConsent(false);
       setFile(selectedFile);
-      setTranscriptResult(null);
     },
-    [setError],
+    [file, setError],
   );
 
   // Handle drag events
@@ -93,70 +97,45 @@ function Upload() {
     [handleFileSelect],
   );
 
-  // Upload and transcribe. Nothing else is started from here.
+  // Upload, then open the case page as soon as the server has accepted the
+  // recording (202). Transcription and extraction run in the background.
+  const missing = missingForUpload({ file, consent, declaredLanguage });
+  const ready = missing.length === 0;
+
   const handleUpload = async () => {
-    if (!file || uploading.current) return;
+    if (!ready || uploading.current) return;
     uploading.current = true;
-
-    setProcessing(true);
-    setLoading(true);
-    setUploadProgress(0);
-
-    // Set once the audio is stored and transcribed. From then on the case
-    // exists, so a later failure must not lead to a second upload.
-    let createdCaseId = null;
+    setSending(true);
 
     try {
-      setUploadProgress(25);
-      const uploadResult = await uploadAudio(file);
-      createdCaseId = uploadResult.case_id;
-
-      setUploadProgress(75);
-      setTranscriptResult(uploadResult);
-
-      // Store case and transcript data (the case page loads both again)
-      setCurrentCase({
-        id: uploadResult.case_id,
-        language: uploadResult.detected_language,
-        status: "DRAFT",
-      });
-
-      setTranscript({
-        text: uploadResult.transcript,
-        audio_filename: uploadResult.audio_filename,
-      });
-
-      setUploadProgress(100);
-      setCurrentStep(2); // Transcribed: the officer checks it next
-      setFile(null);
-      setSuccess(TRANSCRIBED_NOTICE);
-      navigate(`/review/${uploadResult.case_id}`);
-    } catch (error) {
-      if (createdCaseId) {
-        // The recording was saved and transcribed; only a later step failed.
-        // Continue on the case page. The message travels with the
-        // navigation: the case page shows it once the case has been loaded.
-        setFile(null);
-        navigate(`/review/${createdCaseId}`, {
-          state: {
-            notice: `${error.message} The recording was saved and transcribed. You can continue from this case without uploading it again.`,
-          },
-        });
-      } else {
-        setError(error.message);
+      const accepted = await uploadAudio(file, { consent, declaredLanguage });
+      // Only an accepted, queued recording (202) opens a case page
+      if (!accepted?.case_id) {
+        throw new Error("The server did not confirm that the recording was stored.");
       }
+
+      // The case page loads the case again; this is only what is known now
+      setCurrentCase({
+        id: accepted.case_id,
+        status: "DRAFT",
+        processing_status: accepted.processing_status,
+      });
+      setFile(null);
+      setSuccess(QUEUED_NOTICE);
+      navigate(`/review/${accepted.case_id}`);
+    } catch (error) {
+      // Nothing was accepted: the officer stays here and can try again
+      setError(uploadErrorMessage(error));
     } finally {
       uploading.current = false;
-      setProcessing(false);
-      setLoading(false);
+      setSending(false);
     }
   };
 
   // Clear current file
   const handleClear = () => {
     setFile(null);
-    setTranscriptResult(null);
-    setUploadProgress(0);
+    setConsent(false);
     reset();
   };
 
@@ -229,10 +208,11 @@ function Upload() {
           Upload Audio Recording
         </h1>
         <p className="text-gray-600">
-          Upload a complaint audio recording in Hindi or English. It is
-          transcribed and opened as a new case; you then check the transcript,
-          extract the information and generate the FIR draft yourself. To
-          register a case first, use New Case.
+          Upload a complaint audio recording in Hindi, English or mixed
+          Hindi-English. It is opened
+          as a new case at once, and transcribed and its information extracted
+          in the background; you then check both and generate the FIR draft
+          yourself. To register a case first, use New Case.
         </p>
       </div>
 
@@ -402,42 +382,51 @@ function Upload() {
                 <p className="text-sm text-gray-400">
                   Supported: {AUDIO_EXTENSIONS.join(", ")} (max 50MB)
                 </p>
+                <p className="text-sm text-gray-400">
+                  Recordings up to {MAX_RECORDING_MINUTES} minutes long
+                </p>
               </div>
             </label>
           )}
         </div>
 
-        {/* Progress Bar */}
-        {processing && (
-          <div className="mt-6">
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-sm font-medium text-gray-700">
-                Processing...
-              </span>
-              <span className="text-sm text-gray-500">{uploadProgress}%</span>
-            </div>
-            <div className="w-full bg-gray-200 rounded-full h-2.5">
-              <div
-                className="bg-primary-600 h-2.5 rounded-full transition-all duration-300"
-                style={{ width: `${uploadProgress}%` }}
-              ></div>
-            </div>
-            <div className="mt-2 text-sm text-gray-500 text-center">
-              {uploadProgress < 100 && "Uploading and transcribing audio… this can take a few minutes"}
-              {uploadProgress === 100 && "Transcribed."}
-            </div>
+        {/* Only the upload is waited for: transcription is not happening here */}
+        {sending && (
+          <div className="mt-6 flex items-center justify-center gap-3" role="status" aria-live="polite">
+            <div className="loading-spinner w-5 h-5" aria-hidden="true" />
+            <span className="text-sm text-gray-700">
+              Uploading the recording… The case page opens as soon as it is stored.
+            </span>
           </div>
         )}
 
-        {/* Upload Button */}
-        {file && !processing && (
+        <div className="mt-6 border-t border-gray-100 pt-6">
+          <RecordingDeclarations
+            idPrefix="upload"
+            consent={consent}
+            onConsentChange={setConsent}
+            declaredLanguage={declaredLanguage}
+            onLanguageChange={setDeclaredLanguage}
+            disabled={sending}
+          />
+        </div>
+
+        {/* Upload Button: enabled once the recording and both declarations are given */}
+        {!sending && (
           <div className="mt-6 text-center">
             <button
               onClick={handleUpload}
-              className="btn btn-primary px-8 py-3 text-lg"
+              disabled={!ready}
+              aria-describedby={ready ? undefined : "upload-missing"}
+              className="btn btn-primary px-8 py-3 text-lg disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              Upload and Transcribe
+              Upload recording
             </button>
+            {!ready && (
+              <p id="upload-missing" className="mt-2 text-sm text-gray-600">
+                Before uploading: {missing.join("; ")}.
+              </p>
+            )}
           </div>
         )}
       </div>
@@ -479,10 +468,10 @@ function Upload() {
       <div className="card bg-blue-50 border-blue-200">
         <h3 className="font-medium text-gray-900 mb-2">How it works</h3>
         <ol className="list-decimal list-inside space-y-2 text-sm text-gray-600">
-          <li>Upload an audio recording of the complaint (Hindi or English)</li>
-          <li>AI transcribes the audio using Deepgram speech recognition</li>
+          <li>Upload an audio recording of the complaint (Hindi, English or mixed, up to {MAX_RECORDING_MINUTES} minutes), confirm the complainant&apos;s consent and declare its language; the case page opens at once</li>
+          <li>In the background, speech recognition transcribes it in the declared language (by the Deepgram speech-to-text service, when the administrator has enabled it; the recording is then sent to Deepgram), then persons, locations and dates are extracted; the case page shows the progress</li>
           <li>On the case page, check and correct the transcript</li>
-          <li>Extract persons, locations and dates when you choose to, and check them</li>
+          <li>Check the extracted information: it is a suggestion, not a finding</li>
           <li>Generate the FIR draft when you choose to, then review, edit and approve it</li>
           <li>Download the final FIR as PDF</li>
         </ol>

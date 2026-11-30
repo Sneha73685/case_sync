@@ -12,6 +12,12 @@ Correctness rules:
                    (FIR number, police station, officer details, ...)
     unresolved   - the complaint mentions candidate values, but which one
                    applies has not been confirmed by an officer
+  Places fill the complainant's address or the place of occurrence only when
+  the words around them say which (services/complaint_values.py); places
+  with no such cue are reported as mentioned but unassigned, never copied
+  into both fields. Dates and times keep their original wording, followed by
+  a bracketed reading ("[read as 18 November 2026]") or the reason they were
+  not converted (relative date, unclear day/month order, ...).
 - No legal conclusion (offence, jurisdiction, action taken) is generated, and
   no legal provision is assumed: the reference printed under the title comes
   only from configuration (FIR_LEGAL_REFERENCE_EN / FIR_LEGAL_REFERENCE_HI).
@@ -22,12 +28,15 @@ Supports:
 """
 
 from typing import Dict, Any, Optional
-from datetime import datetime
+from core.timeutils import format_utc_display, utc_now
 import re
 
 import logging
 
 from core.config import settings
+from services.complaint_values import (
+    MONTH_NAMES, OCCURRENCE, RESIDENCE, normalize_temporal, resolve_role,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -274,7 +283,7 @@ Date: ______________________
         template = self.hindi_template if language == 'hi' else self.english_template
 
         additional_info = additional_info or {}
-        now = datetime.now()
+        now = utc_now()
 
         # Values extracted from the complaint. They are source-grounded, but
         # their role (who is the complainant, which place is the place of
@@ -284,8 +293,19 @@ Date: ______________________
         dates = self._clean_list(entities.get('dates'))
         incident = (entities.get('incident') or '').strip()
 
-        time_values = [d for d in dates if self._looks_like_time(d)]
+        # Each date/time value is read again from its own wording (the stored
+        # list holds only the original text): its kind decides the field,
+        # and its reading or review reason is shown beside it.
+        readings = {d: normalize_temporal(d) for d in dates}
+        time_values = [d for d in dates if self._is_time(d, readings[d])]
         date_values = [d for d in dates if d not in time_values]
+
+        # A place fills the complainant's address or the place of occurrence
+        # only when its context says which it is; it is never copied into
+        # both just because it was extracted.
+        roles = {loc: resolve_role(incident, loc) for loc in locations}
+        residence = [loc for loc in locations if roles[loc] == RESIDENCE]
+        occurrence = [loc for loc in locations if roles[loc] == OCCURRENCE]
 
         phone = self._extract_phone(incident)
 
@@ -304,16 +324,16 @@ Date: ______________________
             'fir_number': unavailable,
             'district': provided('district') or unavailable,
             'police_station': provided('police_station') or unavailable,
-            'incident_date': self._candidates(date_values, language),
-            'incident_time': self._candidates(time_values, language),
+            'incident_date': self._temporal_candidates(date_values, readings, language),
+            'incident_time': self._temporal_candidates(time_values, readings, language),
             'report_date': unavailable,
             'report_time': unavailable,
             'info_type': unavailable,
             'complainant_name': provided('complainant_name') or self._candidates(person_names, language),
-            'complainant_address': provided('complainant_address') or self._candidates(locations, language),
+            'complainant_address': provided('complainant_address') or self._place_candidates(residence, locations, language),
             'contact_number': self._candidates([phone] if phone else [], language),
             'direction_from_ps': unavailable,
-            'incident_location': self._candidates(locations, language),
+            'incident_location': self._place_candidates(occurrence, locations, language),
             'beat_no': unavailable,
             'accused_details': undetermined,
             'incident_description': incident or self._get_default('missing', language),
@@ -324,7 +344,7 @@ Date: ______________________
             'witness_details': undetermined,
             'registering_officer': unavailable,
             'officer_rank': unavailable,
-            'generation_timestamp': now.strftime('%Y-%m-%d %H:%M:%S')
+            'generation_timestamp': format_utc_display(now)
         }
 
         # Fill template
@@ -362,6 +382,11 @@ Date: ______________________
                 'en': '[Unresolved - not determined automatically; officer to record from statement]',
                 'hi': '[अपुष्ट - स्वतः निर्धारित नहीं; अधिकारी बयान से दर्ज करें]'
             },
+            # Places are mentioned, but none was identified for this field
+            'place_role_undetermined': {
+                'en': '[Unresolved - places are mentioned in the statement, but none was identified for this field; officer to confirm]',
+                'hi': '[अपुष्ट - बयान में स्थान उल्लिखित हैं, पर इस प्रविष्टि के लिए कोई पहचाना नहीं गया; अधिकारी पुष्टि करें]'
+            },
             # No legal provision has been configured for this deployment
             'legal_reference_unset': {
                 'en': '[Legal provision - to be confirmed by officer]',
@@ -396,6 +421,81 @@ Date: ______________________
             if text and text not in cleaned:
                 cleaned.append(text)
         return cleaned
+
+    # Text shown beside a date/time value, per language. "{r}" is the reading.
+    _READING_TEXT = {
+        'read_as': {'en': 'read as {r}', 'hi': 'पढ़ा गया: {r}'},
+        'year_not_stated': {'en': 'read as {r}; year not stated', 'hi': 'पढ़ा गया: {r}; वर्ष उल्लिखित नहीं'},
+        'am_pm_not_stated': {
+            'en': 'read as {r}; morning/evening not stated - officer to confirm',
+            'hi': 'पढ़ा गया: {r}; सुबह/शाम स्पष्ट नहीं - अधिकारी पुष्टि करें',
+        },
+        'relative': {
+            'en': 'relative date - not converted; officer to confirm',
+            'hi': 'सापेक्ष तिथि - परिवर्तित नहीं; अधिकारी पुष्टि करें',
+        },
+        'day_month_order': {
+            'en': 'day/month order unclear - officer to confirm',
+            'hi': 'दिन/माह का क्रम अस्पष्ट - अधिकारी पुष्टि करें',
+        },
+        'two_digit_year': {
+            'en': 'two-digit year - officer to confirm',
+            'hi': 'दो अंकों का वर्ष - अधिकारी पुष्टि करें',
+        },
+        'invalid': {
+            'en': 'could not be read as a valid date or time - officer to confirm',
+            'hi': 'मान्य तिथि या समय के रूप में नहीं पढ़ा जा सका - अधिकारी पुष्टि करें',
+        },
+    }
+
+    def _is_time(self, value: str, reading: Optional[Dict[str, Any]]) -> bool:
+        """A time of day (by its reading; by its wording for unrecognised values)."""
+        if reading is not None:
+            return reading['kind'] == 'time'
+        return self._looks_like_time(value)
+
+    def _annotation(self, reading: Optional[Dict[str, Any]], language: str) -> Optional[str]:
+        """
+        The bracketed note shown after a date/time value: its normalized
+        reading where that adds something (words, numeric dates), or why it
+        was not converted. None when the value speaks for itself.
+        """
+        if reading is None or not reading.get('annotate'):
+            return None
+        review, parts = reading.get('review'), reading.get('reading')
+        if parts and 'month' in parts:
+            text = f"{parts['day']} {MONTH_NAMES[language if language in MONTH_NAMES else 'en'][parts['month'] - 1]}"
+            if 'year' in parts:
+                text += f" {parts['year']}"
+        elif parts and 'hour' in parts:
+            text = f"{parts['hour']:02d}:{parts['minute']:02d}" if review is None else f"{parts['hour']}:{parts['minute']:02d}"
+        else:
+            text = None
+        key = review if review in self._READING_TEXT else ('read_as' if text else 'invalid')
+        if key in ('read_as', 'year_not_stated', 'am_pm_not_stated') and text is None:
+            key = 'invalid'
+        template = self._READING_TEXT[key].get(language, self._READING_TEXT[key]['en'])
+        return template.format(r=text)
+
+    def _temporal_candidates(self, items: list, readings: Dict[str, Any], language: str) -> str:
+        """Date/time candidates, each in its original wording with its note."""
+        rendered = []
+        for item in items:
+            note = self._annotation(readings.get(item), language)
+            rendered.append(f"{item} [{note}]" if note else item)
+        return self._candidates(rendered, language)
+
+    def _place_candidates(self, matching: list, all_places: list, language: str) -> str:
+        """
+        Places for one field (address or place of occurrence): those whose
+        context identified them for it. When places were extracted but none
+        for this field, say so; 'missing' only when no place was found.
+        """
+        if matching:
+            return self._candidates(matching, language)
+        if all_places:
+            return self._get_default('place_role_undetermined', language)
+        return self._get_default('missing', language)
 
     def _looks_like_time(self, value: str) -> bool:
         """True if an extracted date/time entry is a time of day."""

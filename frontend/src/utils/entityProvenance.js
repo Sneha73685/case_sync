@@ -9,7 +9,7 @@
  * MIRRORS THE BACKEND. The qualification rules intentionally mirror
  * backend/services/case_people.py (_is_ai_person_span, ai_backed_names,
  * classify_extracted_names), generalised from person names to every
- * category with the category tables of backend/services/ner_service.py.
+ * category with the category tables of backend/services/extraction (ner.py, service.py).
  * A change to either implementation must be made in both, with tests on
  * both sides (frontend/src/utils/entityProvenance.test.js and
  * backend/tests/test_case_people.py) and review.
@@ -35,7 +35,7 @@
 export const IN_AI_OUTPUT = "In AI output";
 export const NOT_IN_AI_OUTPUT = "Not in AI output — added or changed after extraction";
 
-// category -> regex group and model types (backend/services/ner_service.py)
+// category -> regex group and model types (backend/services/extraction/ner.py)
 export const ENTITY_CATEGORIES = Object.freeze({
   person_names: Object.freeze({ regexGroup: "PER", modelTypes: Object.freeze(["PER", "PERSON", "B-PER", "I-PER"]) }),
   locations: Object.freeze({ regexGroup: "LOC", modelTypes: Object.freeze(["LOC", "LOCATION", "GPE", "B-LOC", "I-LOC"]) }),
@@ -119,16 +119,82 @@ export function valueProvenance(entities, transcript) {
   return result;
 }
 
+// ASCII and Devanagari digits, as the backend masks them
+const isDigit = (ch) => /^[0-9०-९]$/.test(ch);
+const isGroupSeparator = (ch) => ch === " " || ch === "-";
+// The backend masks a run only when it has at least this many digits
+const MIN_MASKED_RUN_DIGITS = 8;
+
+/** A run as the backend masks it: every digit but the last four becomes "X". */
+function maskRun(run) {
+  const total = run.filter(isDigit).length;
+  let seen = 0;
+  return run.map((ch) => {
+    if (!isDigit(ch)) return ch;
+    seen += 1;
+    return seen <= total - 4 ? "X" : ch;
+  });
+}
+
+/**
+ * True when `shown` is `source` with one or more Aadhaar-like numbers masked
+ * and nothing else changed (both arrays of code points). Mirrors
+ * mask_aadhaar_in_text in backend/services/extraction/rules.py: a maximal
+ * run of digit groups joined by single spaces or hyphens is masked whole,
+ * every digit but the last four replaced by "X", and only a run of at least
+ * eight digits is ever masked. Any other difference, including a digit
+ * changed into "X" outside that pattern, is not masking.
+ */
+function isAadhaarMaskingOnly(shown, source) {
+  if (shown.length !== source.length) return false;
+  let masked = false;
+  let i = 0;
+  while (i < source.length) {
+    if (!isDigit(source[i])) {
+      if (shown[i] !== source[i]) return false;
+      i += 1;
+      continue;
+    }
+    // The maximal run of digit groups starting here
+    let end = i;
+    while (end < source.length) {
+      if (isDigit(source[end])) end += 1;
+      else if (isGroupSeparator(source[end]) && isDigit(source[end + 1] ?? "")) end += 1;
+      else break;
+    }
+    const run = source.slice(i, end);
+    const shownRun = shown.slice(i, end).join("");
+    if (shownRun !== run.join("")) {
+      if (run.filter(isDigit).length < MIN_MASKED_RUN_DIGITS) return false;
+      if (shownRun !== maskRun(run).join("")) return false;
+      masked = true;
+    }
+    i = end;
+  }
+  return masked;
+}
+
 /**
  * Whether the stored incident statement is the source transcript text. The
- * extraction stores that text trimmed of surrounding whitespace
- * (ner_service._extract_incident_summary). "same", "different", or null when
- * the source text is not certainly available.
+ * extraction stores that text trimmed of surrounding whitespace, with
+ * Aadhaar-like numbers masked (backend/services/extraction/service.py).
+ *
+ * - "same": exactly the trimmed transcript text;
+ * - "masked": the trimmed transcript text with Aadhaar-like numbers masked,
+ *   and no other difference;
+ * - "different": any other difference;
+ * - null when the source text is not certainly available.
  */
 export function incidentComparison(entities, transcript) {
   const text = sourceTextOf(entities, transcript);
   if (text === null) return null;
-  return (entities.incident ?? "") === text.trim() ? "same" : "different";
+  const incident = entities.incident ?? "";
+  const source = text.trim();
+  if (incident === source) return "same";
+  if (typeof incident === "string" && isAadhaarMaskingOnly(Array.from(incident), Array.from(source))) {
+    return "masked";
+  }
+  return "different";
 }
 
 /**

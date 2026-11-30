@@ -1,6 +1,13 @@
 /**
  * CaseSync API Client
  * Handles all API communication with the FastAPI backend
+ *
+ * Timestamps: every instant the API returns (created_at, updated_at,
+ * registered_at, extracted_at, confirmed_at, ...) is ISO 8601 UTC text with a
+ * "Z" suffix, e.g. "2026-11-20T04:30:00Z". Display them only through
+ * utils/timestamps.js, which shows them in the viewer's timezone. Officer-
+ * entered incident_date ("YYYY-MM-DD") and incident_time ("HH:MM:SS") are
+ * wall-clock values without a zone and are never converted.
  */
 
 import axios from "axios";
@@ -14,11 +21,16 @@ const api = axios.create({
   },
 });
 
-// Transcription and entity extraction can take minutes (long recordings, or
-// the first extraction after a restart, which loads the language model).
-// These calls get a longer limit so that a slow but successful operation is
-// not reported as failed.
+// A manual entity extraction runs within its request and can take minutes
+// (the first extraction after a restart loads the language model): it gets a
+// longer limit so that a slow but successful extraction is not reported as
+// failed.
 const LONG_OPERATION_TIMEOUT = 300000; // 5 minutes
+
+// An upload is answered (202) as soon as the recording is stored: it no
+// longer waits for transcription, which runs in the background. Its limit
+// covers only sending the file (up to 50 MB) over a slow connection.
+const UPLOAD_TRANSFER_TIMEOUT = 300000; // 5 minutes
 
 // Request interceptor for debugging
 api.interceptors.request.use(
@@ -100,8 +112,10 @@ export async function toApiError(error) {
     ({ message, fieldErrors } = formatValidationErrors(data.detail));
   } else {
     // Only the backend's own message text is shown ("detail", or "message"
-    // of the generic error). Anything else falls back to a plain message.
-    message = [data?.detail, data?.message].find(
+    // of the generic error, or the "message" of a structured detail such as
+    // a field approval that is not ready). Anything else falls back to a
+    // plain message.
+    message = [data?.detail, data?.detail?.message, data?.message].find(
       (value) => typeof value === "string" && value.trim() !== "",
     );
   }
@@ -111,8 +125,31 @@ export async function toApiError(error) {
   );
   result.status = error.response?.status ?? null;
   result.fieldErrors = fieldErrors;
+  // A structured refusal (an object "detail", e.g. the blocking fields of a
+  // field approval that is not ready), kept for the page to show
+  result.detail =
+    data?.detail && typeof data.detail === "object" && !Array.isArray(data.detail)
+      ? data.detail
+      : null;
   return result;
 }
+
+// Called when the server answers 401 to any request except sign-in: the
+// officer's session has ended (logout elsewhere, idle or absolute expiry,
+// deactivation). Registered by the authentication store (store/useAuth.js),
+// which this module does not import, to keep the two independent.
+let unauthorizedHandler = null;
+
+/**
+ * Register the function called when a request is refused with 401.
+ * @param {Function|null} handler
+ */
+export function setUnauthorizedHandler(handler) {
+  unauthorizedHandler = handler;
+}
+
+// A failed sign-in is answered with 401 too; it is not an ended session.
+const isSignInRequest = (config) => config?.url === "/auth/login";
 
 // Response interceptor for error handling
 api.interceptors.response.use(
@@ -127,50 +164,146 @@ api.interceptors.response.use(
       error.response?.status ?? "no response",
     );
 
+    if (error.response?.status === 401 && !isSignInRequest(error.config) && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
+
     return Promise.reject(await toApiError(error));
   },
 );
 
-// ============== Audio Upload APIs ==============
+// ============== Authentication APIs ==============
+//
+// The session is an HttpOnly cookie set by the server (path /api): this
+// code never sees or stores the token. Requests are same-origin (Vite proxy
+// in development, nginx in Docker), so the browser sends it automatically.
 
 /**
- * Upload audio file for transcription
- * @param {File} file - Audio file to upload
- * @returns {Promise} Response with case_id, transcript, and detected_language
+ * Sign in with a badge ID and password.
+ * @returns {Promise} The signed-in officer { id, badge_id, name, police_station }
  */
-export const uploadAudio = async (file) => {
+export const login = async (badgeId, password) => {
+  const response = await api.post("/auth/login", { badge_id: badgeId, password });
+  return response.data;
+};
+
+/**
+ * End the current session.
+ * @returns {Promise} { success: true }
+ */
+export const logout = async () => {
+  const response = await api.post("/auth/logout", {});
+  return response.data;
+};
+
+/**
+ * The signed-in officer; rejected with status 401 when there is no session.
+ * @returns {Promise} { id, badge_id, name, police_station }
+ */
+export const getCurrentOfficer = async () => {
+  const response = await api.get("/auth/me");
+  return response.data;
+};
+
+// ============== Audio Upload APIs ==============
+
+// The values the server accepts for declared_language
+export const DECLARED_LANGUAGES = Object.freeze(["hi", "en", "mixed"]);
+
+/**
+ * The multipart body of a recording upload: the file and the officer's
+ * declarations, which the server requires (422 otherwise). Nothing is sent
+ * unless consent was explicitly confirmed and a valid language chosen.
+ *
+ * The "multipart/form-data" header given with these requests only stops
+ * axios from turning the FormData into JSON (the instance default); in the
+ * browser axios removes it, and the browser sets the header with its
+ * boundary.
+ */
+function recordingForm(file, { consent, declaredLanguage } = {}) {
+  if (consent !== true) {
+    throw new Error("Confirm the recording consent before uploading. Nothing was sent.");
+  }
+  if (!DECLARED_LANGUAGES.includes(declaredLanguage)) {
+    throw new Error("Choose the language of the recording before uploading. Nothing was sent.");
+  }
   const formData = new FormData();
   formData.append("file", file);
+  formData.append("consent", "true");
+  formData.append("declared_language", declaredLanguage);
+  return formData;
+}
+
+/**
+ * Upload a recording as a new case (audio-first). Answered with HTTP 202 as
+ * soon as the recording is stored and queued: transcription and extraction
+ * run in the background (follow them with getProcessingStatus).
+ * @param {File} file - Audio file to upload
+ * @param {{consent: boolean, declaredLanguage: string}} declarations - consent
+ *   must be true; declaredLanguage one of DECLARED_LANGUAGES
+ * @returns {Promise<{success: boolean, message: string, case_id: string, processing_status: string}>}
+ */
+export const uploadAudio = async (file, declarations) => {
+  const formData = recordingForm(file, declarations);
 
   const response = await api.post("/upload/audio", formData, {
     headers: {
       "Content-Type": "multipart/form-data",
     },
-    timeout: LONG_OPERATION_TIMEOUT,
+    timeout: UPLOAD_TRANSFER_TIMEOUT,
   });
 
   return response.data;
 };
 
 /**
- * Attach the recording of a registered case and transcribe it (version 1 of
- * its transcript). Refused (409) when the case already has a recording.
- * Only transcribes: extraction and FIR generation are separate actions.
+ * Attach the recording of a registered case. Answered with HTTP 202 once it
+ * is stored and queued; it is then transcribed (version 1 of the transcript)
+ * and the information extracted in the background. Refused (409) when the
+ * case already has a recording or is being processed.
  * @param {string} caseId - Case UUID
  * @param {File} file - Audio file to upload
+ * @param {{consent: boolean, declaredLanguage: string}} declarations - As for uploadAudio
  * @returns {Promise} Same shape as uploadAudio
  */
-export const uploadAudioToCase = async (caseId, file) => {
-  const formData = new FormData();
-  formData.append("file", file);
+export const uploadAudioToCase = async (caseId, file, declarations) => {
+  const formData = recordingForm(file, declarations);
 
-  const response = await api.post(`/upload/audio/${caseId}`, formData, {
+  const response = await api.post(`/upload/audio/${segment(caseId)}`, formData, {
     headers: {
       "Content-Type": "multipart/form-data",
     },
-    timeout: LONG_OPERATION_TIMEOUT,
+    timeout: UPLOAD_TRANSFER_TIMEOUT,
   });
 
+  return response.data;
+};
+
+// ============== Background processing APIs ==============
+
+/**
+ * Where the processing of a case's recording stands.
+ * @param {string} caseId - Case UUID
+ * @returns {Promise<{case_id: string, processing_status: string|null,
+ *   processing_error_code: string|null, processing_error_message: string|null,
+ *   processing_attempts: number|null, processing_updated_at: string|null}>}
+ *   The error code and its fixed message are given only while failed.
+ */
+export const getProcessingStatus = async (caseId) => {
+  const response = await api.get(`/cases/${segment(caseId)}/processing`);
+  return response.data;
+};
+
+/**
+ * Queue a case whose processing failed again (HTTP 202). It resumes with
+ * extraction when the case has a transcript, otherwise with transcription.
+ * Refused (409) unless the processing failed, or when the recording is
+ * missing; (400) for an approved case.
+ * @param {string} caseId - Case UUID
+ * @returns {Promise<{success: boolean, message: string, case_id: string, processing_status: string}>}
+ */
+export const retryProcessing = async (caseId) => {
+  const response = await api.post(`/cases/${segment(caseId)}/retry`, {});
   return response.data;
 };
 
@@ -248,13 +381,80 @@ export const getTranscriptVersions = async (caseId) => {
 
 // ============== NER (Entity Extraction) APIs ==============
 
+// ============== Transcript workspace (C9) ==============
+
+/**
+ * Timed segments of one transcript version, in time order
+ * (GET /upload/transcript/{case_id}/segments?version=N; current version
+ * when `version` is omitted). Each segment: index, start_seconds,
+ * end_seconds, char_start, char_end, text, flags. `derived` is true for a
+ * correction: its segments carry the recording's times into its own text.
+ * An empty list means the version has no timed segments (plain text only).
+ *
+ * @param {string} caseId
+ * @param {number} [version]
+ */
+export const getTranscriptSegments = async (caseId, version) => {
+  const response = await api.get(`/upload/transcript/${segment(caseId)}/segments`, {
+    params: version === undefined || version === null ? {} : { version },
+  });
+  return response.data;
+};
+
+/**
+ * Store a correction as a NEW transcript version from the workspace
+ * (POST /upload/transcript/{case_id}/revisions). A reason is required.
+ * Give `segmentEdits` ([{index, text}] of the changed segments of
+ * `baseVersion`) or, for a version without segments, `text`.
+ *
+ * Answers with the stored version (`version_created` true), or with the
+ * current version and `version_created` false when nothing changed.
+ * Refused, storing nothing: 409 when `baseVersion` is no longer current,
+ * 400 once the case is approved, 422 for a missing reason or invalid edit.
+ *
+ * @param {string} caseId
+ * @param {{baseVersion: number, reason: string, authorLabel?: (string|null),
+ *          segmentEdits?: Array<{index: number, text: string}>, text?: string}} revision
+ */
+export const createTranscriptRevision = async (
+  caseId,
+  { baseVersion, reason, authorLabel = null, segmentEdits, text },
+) => {
+  const body = { base_version: baseVersion, reason };
+  if (authorLabel) body.author_label = authorLabel;
+  if (segmentEdits !== undefined) body.segment_edits = segmentEdits;
+  if (text !== undefined) body.text = text;
+  const response = await api.post(`/upload/transcript/${segment(caseId)}/revisions`, body);
+  return response.data;
+};
+
+/**
+ * Whether the extraction results or the FIR draft were made from an older
+ * transcript version (GET /cases/{case_id}/extraction-staleness). Decided
+ * by the server from stored version identifiers.
+ *
+ * @param {string} caseId
+ */
+export const getExtractionStaleness = async (caseId) => {
+  const response = await api.get(`/cases/${segment(caseId)}/extraction-staleness`);
+  return response.data;
+};
+
+/**
+ * URL of the case's recording for an <audio> element. Same-origin: the
+ * browser sends the session cookie, and the server answers Range requests.
+ *
+ * @param {string} caseId
+ */
+export const caseAudioUrl = (caseId) => `/api/cases/${segment(caseId)}/audio`;
+
 /**
  * Extract entities from transcript
  * @param {string} caseId - Case UUID
  * @returns {Promise} Extracted entities
  */
 export const extractEntities = async (caseId) => {
-  const response = await api.post(`/ner/extract/${caseId}`, null, {
+  const response = await api.post(`/ner/extract/${caseId}`, {}, {
     timeout: LONG_OPERATION_TIMEOUT,
   });
   return response.data;
@@ -338,22 +538,20 @@ export const updateFIRDraft = async (caseId, data) => {
 // ============== Review APIs ==============
 
 /**
- * Update case status
+ * Update the status of the FIR draft (template draft workflow). The officer
+ * recorded for a review or rejection is the signed-in officer, taken by the
+ * server from the session; no officer name is sent.
+ *
+ * APPROVED is refused by the server: a case is approved only through field
+ * review (approveFields below), which stores the immutable snapshot.
  * @param {string} caseId - Case UUID
- * @param {string} status - New status (DRAFT, REVIEWED, APPROVED)
- * @param {string} officerName - Optional officer name
+ * @param {string} status - New status (DRAFT, REVIEWED, REJECTED)
  * @param {string} notes - Optional notes
  * @returns {Promise} Status update response
  */
-export const updateCaseStatus = async (
-  caseId,
-  status,
-  officerName = null,
-  notes = null,
-) => {
+export const updateCaseStatus = async (caseId, status, notes = null) => {
   const response = await api.put(`/review/status/${caseId}`, {
     status,
-    officer_name: officerName,
     notes,
   });
   return response.data;
@@ -424,9 +622,13 @@ export const deleteCase = async (caseId) => {
 // ============== PDF APIs ==============
 
 /**
- * Generate and download PDF
+ * Generate and download the FIR PDF. The server decides which document it
+ * is: the approved FIR rendered from the case's immutable snapshot, or, for a
+ * case not approved, the draft marked as such (header X-CaseSync-Document).
+ * An approved case without a valid snapshot is refused (409), never printed
+ * from its draft.
  * @param {string} caseId - Case UUID
- * @returns {Promise} PDF blob for download
+ * @returns {Promise} { success, filename, document: "approved-snapshot" | "draft" | null }
  */
 export const downloadPDF = async (caseId) => {
   const response = await api.get(`/pdf/generate/${caseId}`, {
@@ -455,7 +657,11 @@ export const downloadPDF = async (caseId) => {
   link.remove();
   window.URL.revokeObjectURL(url);
 
-  return { success: true, filename };
+  return {
+    success: true,
+    filename,
+    document: response.headers["x-casesync-document"] ?? null,
+  };
 };
 
 /**
@@ -465,6 +671,70 @@ export const downloadPDF = async (caseId) => {
  */
 export const getPDFPreview = async (caseId) => {
   const response = await api.get(`/pdf/preview/${caseId}`);
+  return response.data;
+};
+
+// ============== Field review (C12) APIs ==============
+//
+// The IIF-I fields of a case with their AI candidates, evidence and the
+// officer's decisions, and the field approval that stores the immutable FIR
+// snapshot. The server is authoritative for everything here: readiness, the
+// approval hash and every refusal. The client never computes the hash.
+
+const fieldsPath = (caseId) => `/fields/${segment(caseId)}`;
+
+/**
+ * The field review state (GET /api/fields/{case_id}): fields by FIR section,
+ * candidates with evidence, current decisions, unassigned mentions and the
+ * approval readiness (with the server's preview hash).
+ */
+export const getFieldReview = async (caseId) => {
+  const response = await api.get(fieldsPath(caseId));
+  return response.data;
+};
+
+/**
+ * Record one decision on one field. `decision` holds field_id, action,
+ * source_transcript_id and expected_revision (the field's revision as shown,
+ * null when it had none), and the keys the action takes (candidate_id,
+ * source, value, evidence, reason, phone_owner_confirmed). A field decided
+ * meanwhile by someone else is refused with 409: nothing is overwritten.
+ */
+export const recordFieldDecision = async (caseId, decision) => {
+  const response = await api.post(`${fieldsPath(caseId)}/decisions`, decision);
+  return response.data;
+};
+
+/**
+ * Extract again from the current transcript (audited). Decisions are kept;
+ * those resting on an earlier version are reported as needing review.
+ */
+export const reextractFields = async (caseId) => {
+  const response = await api.post(`${fieldsPath(caseId)}/reextract`, {}, {
+    timeout: LONG_OPERATION_TIMEOUT,
+  });
+  return response.data;
+};
+
+/**
+ * Approval readiness and the content_sha256 the server would store
+ * (GET /api/fields/{case_id}/approval). Nothing is written.
+ */
+export const getApprovalPreview = async (caseId) => {
+  const response = await api.get(`${fieldsPath(caseId)}/approval`);
+  return response.data;
+};
+
+/**
+ * Approve the fields as reviewed: `contentSha256` is exactly the hash the
+ * server previewed. Returns { snapshot_id, content_sha256, approved_at,
+ * approved_by }. Refused with 409 when the fields changed since the
+ * preview, 422 when they are not ready.
+ */
+export const approveFields = async (caseId, contentSha256) => {
+  const response = await api.post(`${fieldsPath(caseId)}/approve`, {
+    content_sha256: contentSha256,
+  });
   return response.data;
 };
 
@@ -515,7 +785,7 @@ export const getPDFPreview = async (caseId) => {
  * @property {PersonRole[]} roles - In the fixed order of PERSON_ROLES. Independent of confirmation
  * @property {(string|null)} confirmed_against_transcript_id - Version an officer confirmed
  *   the person against; null when unconfirmed. Kept (not erased) when the transcript changes
- * @property {(string|null)} confirmed_at - Server time of the confirmation (UTC, ISO text without offset)
+ * @property {(string|null)} confirmed_at - Server time of the confirmation (ISO 8601 UTC with "Z")
  * @property {(string|null)} confirmed_by_label - Free text typed at confirmation; not an identity
  * @property {("UNAUTHENTICATED"|null)} confirmed_by_identity_assurance - "UNAUTHENTICATED"
  *   whenever a confirmation exists (nobody is authenticated); null when unconfirmed
@@ -524,8 +794,8 @@ export const getPDFPreview = async (caseId) => {
  * @property {boolean} is_stale - Extraction provenance only, not confirmation: true for an
  *   EXTRACTED person whose source is not the current transcript version; always false for
  *   OFFICER_ADDED people
- * @property {string} created_at
- * @property {string} updated_at
+ * @property {string} created_at - ISO 8601 UTC with "Z"
+ * @property {string} updated_at - ISO 8601 UTC with "Z"
  */
 
 /**

@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 from conftest import BACKEND_DIR, REPO_DIR
+from conftest import INTAKE_FORM
 
 
 def test_app_imports_and_serves_health_without_deepgram_credentials(tmp_path):
@@ -37,7 +38,7 @@ import json, sys
 import main
 from fastapi.testclient import TestClient
 from core.config import settings
-from services.ner_service import ner_service
+from services.extraction.ner import pretrained_ner
 with TestClient(main.app) as c:
     r = c.get('/health')
 print(json.dumps({
@@ -45,7 +46,7 @@ print(json.dumps({
     'body': r.json(),
     'key_set': bool(settings.DEEPGRAM_API_KEY),
     'debug': settings.DEBUG,
-    'ner_loaded': ner_service.ner_pipeline is not None or ner_service._model_load_attempted,
+    'ner_loaded': pretrained_ner.ner_pipeline is not None or pretrained_ner._model_load_attempted,
     'transformers_imported': 'transformers' in sys.modules,
 }))
 """
@@ -75,11 +76,11 @@ def test_health_endpoint_without_credentials(client):
 def test_transcription_without_key_fails_with_clear_error():
     import asyncio
     import pytest
-    from services.whisper_service import DeepgramNotConfiguredError, whisper_service
+    from services.asr.deepgram import DeepgramNotConfiguredError, deepgram_service
 
-    assert whisper_service.is_configured() is False
+    assert deepgram_service.is_configured() is False
     with pytest.raises(DeepgramNotConfiguredError, match="DEEPGRAM_API_KEY"):
-        asyncio.run(whisper_service.transcribe("synthetic.wav"))
+        asyncio.run(deepgram_service.transcribe("synthetic.wav"))
 
 
 def test_upload_without_key_returns_503_and_stores_nothing(client, caplog):
@@ -90,16 +91,17 @@ def test_upload_without_key_returns_503_and_stores_nothing(client, caplog):
     with caplog.at_level(logging.DEBUG):
         response = client.post(
             "/api/upload/audio",
-            files={"file": ("synthetic.wav", b"not real audio", "audio/wav")},
+            data=INTAKE_FORM, files={"file": ("synthetic.wav", b"not real audio", "audio/wav")},
         )
     assert response.status_code == 503
     # Clear for the user, without internal configuration details ...
     assert response.json()["detail"] == (
         "Speech-to-text is not configured on the server, so audio cannot be transcribed."
     )
-    assert "DEEPGRAM_API_KEY" not in response.text
-    # ... which stay in the server log for the operator
-    assert "DEEPGRAM_API_KEY is not configured" in caplog.text
+    assert "DEEPGRAM_API_KEY" not in response.text and "model" not in response.text
+    # ... which stay in the server log for the operator (the default engine
+    # is Deepgram, which is disabled until ENABLE_EXTERNAL_ASR=true)
+    assert "ENABLE_EXTERNAL_ASR=true" in caplog.text
     assert set(os.listdir(settings.UPLOAD_DIR)) == before
 
 

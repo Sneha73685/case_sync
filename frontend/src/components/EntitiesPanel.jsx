@@ -27,6 +27,7 @@ import {
   incidentComparison,
   valueProvenance,
 } from "../utils/entityProvenance";
+import { displayTimestamp } from "../utils/timestamps";
 
 export const EDITABLE_CATEGORIES = [
   { key: "person_names", title: "Person Names" },
@@ -153,6 +154,9 @@ function ExtractionDetails({ rawEntities }) {
  * @param {Function} props.onEditingChange - (hasUnsavedChanges) for the page's guard
  * @param {Function} props.formatDate
  * @param {React.ReactNode} [props.staleAction] - The re-extraction control
+ * @param {string|null} [props.blockedReason] - Why the information cannot be
+ *   edited or saved for now (for example while the case is being processed),
+ *   or null. An edit already open is kept; it can be saved afterwards.
  */
 function EntitiesPanel({
   caseId,
@@ -163,8 +167,9 @@ function EntitiesPanel({
   onSaved,
   onRefresh,
   onEditingChange = () => {},
-  formatDate = (value) => value || "Not available",
+  formatDate = displayTimestamp,
   staleAction = null,
+  blockedReason = null,
 }) {
   const textClass = language === "hi" ? "font-hindi" : "";
   const stale = entities.is_stale !== false;
@@ -222,11 +227,13 @@ function EntitiesPanel({
 
   const saveBlockedReason = !canEdit
     ? "This information can no longer be edited."
-    : conflict
-      ? "The stored information changed while you were editing. Choose how to continue before saving."
-      : changedCategories.length === 0
-        ? "Nothing has been changed."
-        : null;
+    : blockedReason
+      ? blockedReason
+      : conflict
+        ? "The stored information changed while you were editing. Choose how to continue before saving."
+        : changedCategories.length === 0
+          ? "Nothing has been changed."
+          : null;
 
   const handleSave = async () => {
     if (saveBlockedReason || saving) return;
@@ -379,7 +386,11 @@ function EntitiesPanel({
         </div>
       )}
 
-      {!editing && canEdit && (
+      {!editing && canEdit && blockedReason && (
+        <p className="mb-4 text-sm text-gray-500">{blockedReason}</p>
+      )}
+
+      {!editing && canEdit && !blockedReason && (
         <button
           type="button"
           onClick={startEditing}
@@ -398,9 +409,11 @@ function EntitiesPanel({
         <p className="mt-1 text-xs text-gray-500" data-testid="incident-comparison">
           {incident === "same"
             ? `Same as the text of transcript version ${entities.source_version_number}.`
-            : incident === "different"
-              ? `Differs from the text of transcript version ${entities.source_version_number}.`
-              : "Cannot be compared: the transcript version it was extracted from is not the one shown."}{" "}
+            : incident === "masked"
+              ? `Same as transcript version ${entities.source_version_number}, except Aadhaar-like numbers, which are masked.`
+              : incident === "different"
+                ? `Differs from the text of transcript version ${entities.source_version_number}.`
+                : "Cannot be compared: the transcript version it was extracted from is not the one shown."}{" "}
           The statement is not edited here; correct its wording through the transcript.
         </p>
       </div>

@@ -12,14 +12,18 @@ Rules (enforced again by the database, see migration 0002):
 """
 
 import logging
+import math
 from typing import Any, Dict, List, NamedTuple, Optional
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from models.models import FIRDraft, IdentityAssurance, Transcript, TranscriptOrigin
+from models.models import (
+    FIRDraft, IdentityAssurance, LanguageEnum, Transcript, TranscriptOrigin, TranscriptSegment,
+)
 from schemas.schemas import TranscriptResponse
+from services.asr.base import AsrTranscription, validate_transcription
 from services.case_status import is_approved, return_to_draft
 
 logger = logging.getLogger(__name__)
@@ -35,23 +39,71 @@ CORRECTION_REASON_MAX_LENGTH = 2000
 _ASR_METADATA_FIELDS = {
     "engine": ("service", (str,), 50),
     "model": ("model", (str,), 100),
+    "model_revision": ("model_revision", (str,), 64),
     "requested_language": ("requested_language", (str,), 20),
     "reported_language": ("reported_language", (str,), 20),
     "confidence": ("confidence", (int, float), None),
     "duration_seconds": ("duration", (int, float), None),
     "word_count": ("word_count", (int,), None),
+    "segment_count": ("segment_count", (int,), None),
 }
+# Deepgram request parameters (the optional external adapter)
 _ASR_REQUEST_OPTIONS = (
     "smart_format", "punctuate", "diarize", "utterances",
     "language", "detect_language", "mip_opt_out",
 )
 _ASR_OPTION_VALUE_MAX_LENGTH = 20
+# Local engine decoding and runtime settings (services/asr/local_whisper.py)
+_ASR_DECODING_OPTIONS = (
+    "task", "beam_size", "condition_on_previous_text", "vad_filter", "vad_parameters",
+    "word_timestamps", "temperature", "compression_ratio_threshold", "log_prob_threshold",
+    "no_speech_threshold", "device", "compute_type", "cpu_threads", "num_workers", "audio_input",
+)
+_ASR_DECODING_VALUE_MAX_LENGTH = 40
+# Package versions of the engine
+_ASR_ENGINE_PACKAGES = ("faster-whisper", "ctranslate2")
+# Guard settings and counts (services/asr/assembly.py): numbers only
+_ASR_GUARD_KEYS = (
+    "repetition_min_run", "repetition_keep", "repetition_max_ngram", "no_speech_threshold",
+    "log_prob_threshold", "compression_ratio_threshold", "segments_from_engine",
+    "segments_dropped_without_content", "segments_repetition_trimmed",
+    "words_removed_by_repetition_guard", "segments_flagged", "timestamps_adjusted",
+    "duration_after_vad_seconds",
+)
+
+
+def _finite_number(value: Any) -> bool:
+    return (not isinstance(value, bool) and isinstance(value, (int, float))
+            and math.isfinite(value))
 
 
 def _permitted(value: Any, types: tuple, max_length: Optional[int]) -> bool:
     if isinstance(value, bool) or not isinstance(value, types):
         return False  # bool is an int in Python; it is not a number here
+    if isinstance(value, float) and not math.isfinite(value):
+        return False  # NaN / infinity are not JSON
     return max_length is None or len(value) <= max_length
+
+
+def _setting_value(value: Any, max_length: int) -> bool:
+    """A bool, a finite number, a short string, or a short list of finite numbers."""
+    if isinstance(value, bool) or _finite_number(value):
+        return True
+    if isinstance(value, str):
+        return len(value) <= max_length
+    if isinstance(value, (list, tuple)):
+        return len(value) <= 10 and all(_finite_number(item) for item in value)
+    return False
+
+
+def _allowlisted(options: Any, names, max_length: int) -> Dict[str, Any]:
+    if not isinstance(options, dict):
+        return {}
+    return {
+        name: list(options[name]) if isinstance(options[name], tuple) else options[name]
+        for name in names
+        if name in options and _setting_value(options[name], max_length)
+    }
 
 
 def build_asr_metadata(result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -59,8 +111,8 @@ def build_asr_metadata(result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     Allowlisted, sanitised ASR execution metadata for an ASR_ORIGINAL version.
 
     Never contains the transcript text, word-level output, the raw engine
-    response, credentials, headers or URLs: none of those is on the list. A
-    value of the wrong type or length is dropped, not converted.
+    response, credentials, headers, URLs or file paths: none of those is on
+    the list. A value of the wrong type or length is dropped, not converted.
     """
     metadata: Dict[str, Any] = {}
     for stored_key, (source_key, types, max_length) in _ASR_METADATA_FIELDS.items():
@@ -82,7 +134,85 @@ def build_asr_metadata(result: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if kept:
             metadata["request_options"] = kept
 
+    decoding = _allowlisted(result.get("decoding"), _ASR_DECODING_OPTIONS,
+                            _ASR_DECODING_VALUE_MAX_LENGTH)
+    if decoding:
+        metadata["decoding"] = decoding
+
+    versions = result.get("engine_versions")
+    if isinstance(versions, dict):
+        kept = {name: versions[name] for name in _ASR_ENGINE_PACKAGES
+                if _permitted(versions.get(name), (str,), 20)}
+        if kept:
+            metadata["engine_versions"] = kept
+
+    guards = result.get("guards")
+    if isinstance(guards, dict):
+        kept = {name: guards[name] for name in _ASR_GUARD_KEYS if _finite_number(guards.get(name))}
+        if kept:
+            metadata["guards"] = kept
+
     return metadata or None
+
+
+def case_language_for(transcription: AsrTranscription) -> LanguageEnum:
+    """The case language (FIR template) for a transcription: the language it was forced to."""
+    return LanguageEnum.HINDI if transcription.language == "hi" else LanguageEnum.ENGLISH
+
+
+def _segment_rows(transcription: AsrTranscription) -> List[TranscriptSegment]:
+    return [
+        TranscriptSegment(
+            segment_index=segment.index,
+            start_seconds=segment.start,
+            end_seconds=segment.end,
+            char_start=segment.char_start,
+            char_end=segment.char_end,
+            text=segment.text,
+            words_json=[word.as_json() for word in segment.words],
+            avg_logprob=segment.avg_logprob,
+            no_speech_prob=segment.no_speech_prob,
+            compression_ratio=segment.compression_ratio,
+            flags=list(segment.flags) or None,
+        )
+        for segment in transcription.segments
+    ]
+
+
+def new_original_transcript(case_id: UUID, transcription: AsrTranscription,
+                            audio_filename: str, *, declared_language: Optional[str] = None,
+                            language_source: str = "declared") -> Transcript:
+    """
+    The original transcript of a case (version 1, ASR_ORIGINAL), built from
+    a successful, validated speech-to-text result, with its segments, not
+    yet added to a session (adding the version adds its segments).
+
+    Machine output: no author label and no identity assurance are recorded
+    (no person produced this text). The ASR metadata is the allowlisted
+    build_asr_metadata() of the transcription's provenance (engine, model,
+    model revision, decoding settings, engine versions, guard report,
+    segment count) plus ``detected_language`` (hi/en: the language the
+    engine was forced to), ``declared_language`` (hi/en/mixed, as declared
+    at upload) and ``language_source`` ("declared", or "case_language" for a
+    case recorded before declarations existed).
+    """
+    validate_transcription(transcription)
+    asr_metadata = build_asr_metadata(transcription.provenance()) or {}
+    asr_metadata["segment_count"] = len(transcription.segments)
+    asr_metadata["detected_language"] = case_language_for(transcription).value
+    asr_metadata["declared_language"] = declared_language
+    asr_metadata["language_source"] = language_source
+    version = Transcript(
+        case_id=case_id,
+        version_number=1,
+        origin=TranscriptOrigin.ASR_ORIGINAL,
+        text=transcription.text,
+        audio_filename=audio_filename,
+        duration_seconds=str(transcription.duration_seconds),
+        asr_metadata=asr_metadata,
+    )
+    version.segments = _segment_rows(transcription)
+    return version
 
 
 # --- Reading ----------------------------------------------------------------

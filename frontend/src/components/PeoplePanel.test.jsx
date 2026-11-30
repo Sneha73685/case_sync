@@ -9,13 +9,13 @@ import PeoplePanel, {
   ROLE_LABELS,
   attestationText,
   confirmBlockedReason,
-  formatUtcTimestamp,
   importBlockedReason,
   importSummary,
   labelProblem,
   nameProblem,
   roleLabels,
 } from "./PeoplePanel";
+import { localDisplay } from "../test/timezone";
 import {
   addPerson,
   assignPersonRole,
@@ -53,7 +53,7 @@ const OFFERED_BUTTONS = ["Import people from the extracted information", "Add pe
 const buttonNames = () => screen.queryAllByRole("button").map((b) => b.textContent);
 
 const CASE_ID = "11111111-2222-3333-4444-555555555555";
-const STAMP = "2026-11-18T10:05:00";
+const STAMP = "2026-11-18T10:05:00Z"; // API contract: ISO 8601 UTC with "Z"
 
 const version = (number) => ({ id: `t${number}`, version_number: number, text: `Statement v${number}` });
 
@@ -293,7 +293,7 @@ describe("confirmation", () => {
     expect(text).not.toMatch(/Confirmed against/);
   });
 
-  it("shows a current confirmation, its UTC time and its unverified label", async () => {
+  it("shows a current confirmation, its time in the viewer's timezone and its unverified label", async () => {
     vi.mocked(getPeople).mockResolvedValue(
       listing([person({
         confirmed_against_transcript_id: "t1",
@@ -307,7 +307,8 @@ describe("confirmation", () => {
     await screen.findByRole("list", { name: "People of this case" });
     const text = rowOf("Asha Verma").textContent;
     expect(text).toContain("Confirmed against the current transcript version (version 1).");
-    expect(text).toContain("Recorded 18 Nov 2026, 10:05 (UTC, server time).");
+    expect(text).toContain(`Recorded ${localDisplay(2026, 11, 18, 10, 5)}.`);
+    expect(text).not.toContain("(UTC");
     expect(text).toContain("Label: SI Sharma (as typed — identity not verified)");
     expect(text).not.toMatch(/\bverified by\b|authenticated officer|identity confirmed|legally/i);
   });
@@ -347,12 +348,17 @@ describe("confirmation", () => {
     expect(text).toContain("Confirmed against the current transcript version (version 2).");
   });
 
-  it("reads a timestamp without an offset as UTC, not local time", () => {
-    expect(formatUtcTimestamp("2026-11-18T23:30:00")).toBe("18 Nov 2026, 23:30");
-    expect(formatUtcTimestamp("2026-11-18T23:30:00.123456")).toBe("18 Nov 2026, 23:30");
-    expect(formatUtcTimestamp("2026-11-19T05:00:00+05:30")).toBe("18 Nov 2026, 23:30");
-    expect(formatUtcTimestamp("not a date")).toBeNull();
-    expect(formatUtcTimestamp(null)).toBeNull();
+  it("reads a legacy confirmation time without an offset as UTC, not local time", async () => {
+    vi.mocked(getPeople).mockResolvedValue(
+      listing([person({
+        confirmed_against_transcript_id: "t1",
+        confirmed_at: "2026-11-18T23:30:00.123456",
+        is_confirmation_current: true,
+      })]),
+    );
+    renderPanel();
+    await screen.findByRole("list", { name: "People of this case" });
+    expect(rowOf("Asha Verma").textContent).toContain(`Recorded ${localDisplay(2026, 11, 18, 23, 30)}.`);
   });
 
   it("omits the time line when the time cannot be read", async () => {
@@ -361,7 +367,7 @@ describe("confirmation", () => {
     );
     renderPanel();
     await screen.findByRole("list", { name: "People of this case" });
-    expect(rowOf("Asha Verma").textContent).not.toContain("UTC, server time");
+    expect(rowOf("Asha Verma").textContent).not.toContain("Recorded");
   });
 });
 
@@ -458,7 +464,7 @@ describe("refetching", () => {
     });
     await screen.findByText(EMPTY_MESSAGE);
 
-    rerenderWith({ entities: extraction({ source_transcript_id: "t2", extracted_at: "2026-11-18T11:00:00" }) });
+    rerenderWith({ entities: extraction({ source_transcript_id: "t2", extracted_at: "2026-11-18T11:00:00Z" }) });
 
     await waitFor(() => expect(getPeople).toHaveBeenCalledTimes(2));
   });
@@ -1211,7 +1217,7 @@ describe("role checkboxes", () => {
       .mockResolvedValueOnce(listing([person({ roles: ["WITNESS"] })]))
       .mockRejectedValueOnce(failure(null, "Network Error"));
     const { rerenderWith } = await panelWith();
-    rerenderWith({ entities: extraction({ updated_at: "2026-11-18T11:00:00" }) });
+    rerenderWith({ entities: extraction({ updated_at: "2026-11-18T11:00:00Z" }) });
 
     expect(
       await screen.findByText("Role changes are paused until the list of people has been loaded again."),
@@ -1461,7 +1467,7 @@ describe("renaming", () => {
     await openRename(user);
     await replaceName(user, "Meera Rao");
 
-    rerenderWith({ entities: extraction({ updated_at: "2026-11-18T11:00:00" }) });
+    rerenderWith({ entities: extraction({ updated_at: "2026-11-18T11:00:00Z" }) });
 
     const alert = await screen.findByText(/A person you were renaming \(“Meera Iyer”\) is no longer in the list/);
     expect(alert.closest("[role=alert]")).toBeTruthy();
@@ -1896,7 +1902,7 @@ describe("confirming", () => {
     await user.click(importButton());
     await user.type(nameInput(), "Meera Iyer");
     await user.click(addButton());
-    rerenderWith({ entities: extraction({ updated_at: "2026-11-18T12:00:00" }) });
+    rerenderWith({ entities: extraction({ updated_at: "2026-11-18T12:00:00Z" }) });
     await waitFor(() => expect(getPeople.mock.calls.length).toBeGreaterThanOrEqual(4));
     expect(confirmPerson).not.toHaveBeenCalled();
     expect(deletePerson).not.toHaveBeenCalled();

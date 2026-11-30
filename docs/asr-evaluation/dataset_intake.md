@@ -30,7 +30,7 @@ nothing anywhere. It is not imported by the CaseSync application.
 | | Formal acceptance | Pilot staging |
 |---|---|---|
 | When | Signed consent exists for the recording | Consent is pending |
-| Options | `--consent-status granted_local --only ID [ID ...]` | `--pending-staging-dir DIR` |
+| Options | `--consent-status granted_local --only ID [ID ...] --recording-device TEXT` | `--pending-staging-dir DIR` |
 | Original goes to | `<dataset>/audio/original/` | `<DIR>/original/` |
 | Standardized WAV goes to | `<dataset>/audio/normalized/` | `<DIR>/normalized/` |
 | Row in `manifest.csv` | Yes | No |
@@ -193,9 +193,10 @@ python docs/asr-evaluation/dataset_intake.py --dry-run \
 | `--only ID [ID ...]` | Examine only these recording IDs. Each must have a file in `incoming/` or be registered already. Required for formal acceptance |
 | `--consent-status` | `pending` (default), `granted_local` or `granted_local_and_external`. A granted value formally accepts the recordings named with `--only` |
 | `--pending-staging-dir DIR` | Stage pending-consent recordings in `DIR`, outside the dataset. Cannot be combined with a granted consent status |
-| `--recording-device TEXT` | Device class and app for the recordings of this run. `unknown`, with a warning, if omitted |
-| `--min-duration`, `--max-duration` | Duration limits in seconds (default 45 and 90) |
+| `--recording-device TEXT` | Device class and app for the recordings of this run. **Required for formal acceptance**; `unknown`, `pending`, `TBD` and similar placeholders are refused (exit code 2). Staging and dry runs report `unknown`, with a warning, if omitted |
+| `--min-duration`, `--max-duration` | Duration limits in seconds (default 45 and 90). A supplemental recording may exceed the maximum only under a named exception in the coverage matrix, and never 120 s (section 13) |
 | `--coverage-matrix CSV` | Coverage matrix to check IDs against (default: the one next to the script) |
+| `--pilot-registry CSV` | Pilot recordings that are never formally accepted (default: `pilot_recordings.csv` next to the script). A missing or malformed registry stops every run (exit code 2) |
 | `--format text\|json` | Report printed to standard output |
 | `--json-report FILE` | Also write the JSON report to a file in an existing directory, outside the dataset or under its `results/` |
 
@@ -329,17 +330,19 @@ Each formally accepted recording appends one row with the columns of
 | Column | Source |
 |---|---|
 | `recording_id`, `language` | File name |
-| `speaker_id`, `scenario`, `noise_condition` | `recording_coverage_matrix.csv` |
+| `speaker_id`, `scenario`, `noise_condition`, `cohort` | `recording_coverage_matrix.csv` |
 | `duration_seconds` | The standardized WAV, three decimals |
 | `original_filename`, `original_sha256` | The file as stored in `audio/original/` |
 | `normalized_filename`, `normalized_sha256` | The standardized WAV |
 | `sample_rate`, `channels` | The original, from ffprobe |
-| `recording_device` | `--recording-device`, or `unknown` |
+| `recording_device` | `--recording-device` (required) |
 | `reference_filename`, `entity_annotation_filename` | Expected names; the files are created during annotation |
 | `annotation_status` | `pending` |
 | `consent_status` | `--consent-status`: `granted_local` or `granted_local_and_external` |
 
-The intake never writes a row with `consent_status` `pending`.
+The intake never writes a row with `consent_status` `pending`, an unknown
+device, or a speaker or noise condition that is still `pending` in the
+coverage matrix.
 
 The codec and container are not manifest columns. They appear in the intake
 report; use `--json-report` to keep them.
@@ -367,12 +370,14 @@ the other files in the run.
 | `INVALID_FILENAME` | Not `<recording_id>.<ext>` | Rename to the assigned ID |
 | `UNSUPPORTED_EXTENSION` | Not a supported audio extension | Use the file exactly as the device saved it |
 | `UNKNOWN_RECORDING_ID` | ID not in the coverage matrix | Check the ID assigned to the participant |
+| `METADATA_PENDING` | Formal acceptance of a recording whose speaker or noise condition is still `pending` in the coverage matrix | Confirm the value and enter it in the matrix, then rerun. Dry runs and staging only warn |
+| `PILOT_RECORDING` | The audio is a pilot recording listed in `pilot_recordings.csv` (matched by SHA-256, whatever the file name) | Pilot recordings are never formally accepted. They may be staged for pilot work |
 | `REQUESTED_ID_NOT_FOUND` | An ID named with `--only` has no file in `incoming/` and is not registered | Check the ID and the file name. With a granted consent status this stops the whole run instead (exit code 2), and no other ID is registered |
 | `NOT_A_REGULAR_FILE` | Directory or symbolic link | Put the file itself directly in `incoming/` |
 | `AMBIGUOUS_SOURCE` | Several files with the same ID | Keep only the device's file |
 | `EMPTY_FILE` | 0 bytes | Transfer the file again |
 | `UNREADABLE_AUDIO` | FFmpeg cannot parse it, or no audio stream | Transfer again or re-record |
-| `DURATION_TOO_SHORT`, `DURATION_TOO_LONG` | Outside the limits | Re-record (recording instructions, section 8) |
+| `DURATION_TOO_SHORT`, `DURATION_TOO_LONG` | Outside the limits (core: the run's limits, default 45-90 s; supplemental: the same, or a named matrix exception, never above 120 s) | Re-record (recording instructions, section 8), or for a supplemental recording document an exception (section 13) |
 | `CONVERSION_FAILED` | Decoding failed, the file is truncated, or the result is not 16 kHz mono PCM16 | Transfer again or re-record |
 | `DUPLICATE_RECORDING_ID` | ID registered with different audio | See section 8 |
 | `DUPLICATE_AUDIO` | Same audio registered under another ID | Check which ID the file belongs to |
@@ -383,8 +388,16 @@ the other files in the run.
 | `REGISTRATION_UNKNOWN` | `manifest.csv` could not be read back after placing the files | See section 11 |
 | `MANIFEST_WRITE_FAILED`, `IO_ERROR` | Disk or permission problem | Fix it and rerun; nothing was registered |
 
-A warning on an accepted file (`recording_device` unknown) does not change the
-exit code. Correct the value in `manifest.csv` before the freeze.
+A warning on a staged or checked file (for example `recording_device`
+unknown, or matrix metadata still pending) does not change the exit code.
+
+A coverage matrix the intake cannot trust stops the run before anything is
+examined (exit code 2): an unknown cohort, a recording ID that disagrees with
+its cohort or language column, a scenario that does not belong to the row's
+cohort, a repeated scenario row or ID, a speaker or noise value that is
+neither valid nor exactly `pending` (for example `TBD` or `<CONFIRM>`), or a
+duration exception that is not on a single-recording supplemental row or
+exceeds 120 s.
 
 ## 11. Recovering from failed processing
 
@@ -435,40 +448,63 @@ current state.
    IDs, exactly as the device saved them.
 2. Run with `--dry-run`.
 3. Consent not yet signed: stage them with `--pending-staging-dir`.
-   Consent signed and filed: accept them with `--consent-status granted_local
-   --only <their IDs>` and the batch's `--recording-device`.
+   Consent signed and filed, and the recording's speaker and noise condition
+   confirmed in the coverage matrix: accept them with `--consent-status
+   granted_local --only <their IDs>` and the batch's `--recording-device`.
 4. Read the report. Exit code 0 means every file was accepted, staged or
    already present.
 5. After a formal acceptance, check progress with the validator:
    `python docs/asr-evaluation/dataset_validator.py <dataset> --allow-in-progress`
 
-## 13. The two pilot recordings
+## 13. Cohorts, pilot recordings and the pending supplemental recordings
 
-`~/CaseSync-ASR-Evaluation/` currently holds two pilot recordings,
-`incoming/CS-HI-001.m4a` and `incoming/CS-HI-002.m4a`, and two WAVs converted
-by hand in `standardized/`. **They have not been taken in or staged by this
-tool.** Their consent and ground-truth requirements are not yet satisfied, so
-they cannot be formally accepted; the tool refuses to register them.
+### Cohorts
 
-That directory was laid out before the intake existed. It maps onto the formal
-structure like this:
+The coverage matrix gives every planned recording a cohort (dataset
+specification, section 1):
 
-| Current pilot directory | Formal structure | Note |
-|---|---|---|
-| `incoming/` | `incoming/` | Used as it is. The intake reads the two `.m4a` files from here |
-| `originals/` (empty) | `audio/original/` | Created by a formal acceptance |
-| `standardized/` (two WAVs) | `audio/normalized/` | Hand-made; not used by the intake, see below |
-| `manifests/` (empty) | `manifest.csv` in the dataset root | One file, not a directory |
-| `ground-truth/` (empty) | `references/transcripts/`, `references/entities/` | Filled during annotation |
-| `annotations/` | `annotations/` | Same name |
-| `results/` | `results/` | Same name |
+- **core**: the fixed 24-recording design, IDs 001 to 008 per language,
+  scenarios SCN-01 to SCN-08. Unchanged.
+- **supplemental**: open-ended, IDs from 009 per language, scenarios from
+  SCN-09. Each supplemental scenario is used at most once per language.
 
-A dry run on 14 November 2026 confirmed that both files pass every intake
-check (AAC, 44100 Hz, mono, 56.401 s and 71.262 s) and left the directory
-unchanged.
+The intake copies the cohort into the manifest row and reports results per
+cohort (`summary.by_cohort` in the JSON report). Core and supplemental counts
+are never added together.
 
-**Now, while consent is pending.** To get reproducible standardized copies for
-pilot preparation without touching the dataset:
+Unconfirmed metadata is written in the matrix as exactly `pending`. Such a
+recording can be checked and staged, but formal acceptance refuses it
+(`METADATA_PENDING`) until the value is confirmed. The recording device is
+not in the matrix; formal acceptance requires it on the command line.
+
+A supplemental recording longer than the 90 s target needs a named exception:
+the matrix column `max_duration_seconds` on that recording's row (one
+recording per row, at most 120 s), together with an entry in the
+specification's exception table. Without it the 90 s maximum applies; with or
+without it, nothing above 120 s is accepted.
+
+### The pilot recordings
+
+`~/CaseSync-ASR-Evaluation/incoming/CS-HI-001.m4a` and `CS-HI-002.m4a` are
+**pilot recordings**, by speaker `PILOT-SPK-001`, described in
+`pilot-annotation-workspace/pilot_metadata.csv`. **They are not, and will
+never become, core recordings**, even though their file names are the core IDs
+CS-HI-001 and CS-HI-002, which remain reserved for the planned core
+recordings by SPK001 and SPK002.
+
+The intake enforces this. `pilot_recordings.csv` (next to the script) lists
+the SHA-256 of each pilot's original audio and of its hand-made standardized
+WAV. Any file in `incoming/` with one of those hashes, under any name, is
+rejected as `PILOT_RECORDING` by formal acceptance and by a dry run; the
+validator rejects a manifest row carrying that audio. A registry that is
+missing or malformed stops the intake and fails validation: the protection is
+never silently off. The original of CS-HI-002 was restored on 2026-11-21
+after it had been overwritten; no hash had been taken before, so the registry
+holds the hash of the restored file, whose duration (71.262 s) agrees with the
+2026-11-14 standardized WAV.
+
+Pilot work without touching the dataset: stage them (a staging run warns that
+they are pilot recordings and never registers them):
 
 ```
 python docs/asr-evaluation/dataset_intake.py ~/CaseSync-ASR-Evaluation \
@@ -477,34 +513,59 @@ python docs/asr-evaluation/dataset_intake.py ~/CaseSync-ASR-Evaluation \
     --recording-device "<device class and app actually used>"
 ```
 
-This creates `~/CaseSync-ASR-Pilot-Staging/original/` and `normalized/` and
-writes nothing inside `~/CaseSync-ASR-Evaluation/`. The files in `incoming/`
-and the hand-made WAVs in `standardized/` stay exactly where they are. The
-hand-made WAVs have different checksums from the intake's output, because the
-intake uses the specification's reference command.
+Because the pilot files occupy the core file names in `incoming/`, a genuine
+core recording CS-HI-001 or CS-HI-002 cannot be placed there while they are.
+Moving the pilot files out of `incoming/` is a separate decision of the
+dataset owner; nothing in the tools moves them.
 
-**Later, once signed consent exists for both recordings** and their speaker,
-scenario and noise condition match `recording_coverage_matrix.csv`
-(CS-HI-001: SPK001, theft or missing property, quiet; CS-HI-002: SPK002, lost
-mobile phone, moderate noise):
+The older directories of that folder map onto the formal structure as
+follows. They were laid out before the intake existed and are not used by it:
 
-```
-python docs/asr-evaluation/dataset_intake.py ~/CaseSync-ASR-Evaluation \
-    --consent-status granted_local \
-    --only CS-HI-001 CS-HI-002 \
-    --recording-device "<device class and app actually used>"
-```
+| Current directory | Formal structure | Note |
+|---|---|---|
+| `incoming/` | `incoming/` | Used as it is |
+| `originals/` (empty) | `audio/original/` | Created by a formal acceptance |
+| `standardized/` (two pilot WAVs) | none | Pilot material; never part of the dataset |
+| `manifests/` (empty) | `manifest.csv` in the dataset root | One file, not a directory |
+| `ground-truth/` (empty) | `references/transcripts/`, `references/entities/` | Filled during annotation |
+| `annotations/`, `results/` | same names | |
+| `pilot-annotation-workspace/` | none | Pilot material; never part of the dataset |
 
-That creates `manifest.csv`, `audio/original/` and `audio/normalized/` next to
-the existing directories and changes nothing else. The older directories
-(`originals/`, `standardized/`, `manifests/`, `ground-truth/`) and the staging
-copies are then redundant; the validator reports files in the older
-directories, and in `incoming/`, as unexpected until the dataset owner removes
-them.
+### The three supplemental recordings (pending)
+
+Three recordings by the dataset owner (speaker `PILOT-SPK-001`, the same
+person as the pilot recordings) are planned as supplemental recordings. They
+are still in `incoming/` under temporary file names that do not match their
+recording IDs, and have not been renamed (the owner's decision):
+
+| Current file in `incoming/` | SHA-256 of the file | Recording ID | Language | Scenario | Duration |
+|---|---|---|---|---|---|
+| `CS-HI-003.m4a` | `2467eba51b314690ae1368a118a26d428ee6dc4ec700c66d6def961e91f09d5d` | CS-HG-009 | Hinglish | SCN-09 `online_payment_fraud` | 78.274 s |
+| `CS-HI-004.m4a` | `641fdeaa312ced39c512f9f37681f57d3b63c0cc4eb290009c96b647f5d7dd9b` | CS-EN-009 | English | SCN-10 `physical_assault` | 68.522 s |
+| `CS-HI-005.m4a` | `fc41c1604e09b604346d66c3c358cd7d08b6c025d6d896f105c8bfe9bc78c4e0` | CS-HI-009 | Hindi | SCN-11 `mobile_snatching` | 111.363 s (named exception) |
+
+**Until they are renamed, do not run a formal intake that names CS-HI-003,
+CS-HI-004 or CS-HI-005**: under those names they would be taken for the
+planned core recordings of SCN-03 to SCN-05. Before their formal intake:
+
+1. Rename each file to its recording ID (preserving the bytes; check the
+   SHA-256 above afterwards).
+2. Confirm and enter the noise condition of each in the coverage matrix
+   (currently `pending`).
+3. Supply the recording device with `--recording-device`.
+4. Run with `--dry-run`, then `--consent-status granted_local --only
+   CS-HG-009 CS-EN-009 CS-HI-009`.
+
+`incoming/SCN-03.m4a` and `SCN-04.m4a` are unidentified. They have no ID,
+cohort, speaker or scenario, and the intake rejects them as
+`INVALID_FILENAME`.
 
 ## 14. Limitations
 
 - One device description and one consent status per run (use `--only`).
+- Pilot protection is by exact audio hash: a pilot recording re-encoded,
+  trimmed or re-exported would not be recognised. Pilot audio must not be
+  edited.
 - The tool records the consent status it is given; it cannot verify that a
   signed form exists.
 - No replace, re-take, withdrawal or deletion workflow; those are manual.

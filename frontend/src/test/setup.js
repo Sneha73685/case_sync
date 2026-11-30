@@ -11,6 +11,9 @@ afterEach(() => {
   // The store is shared by the whole application: start every test afresh
   useStore.getState().reset();
   useStore.setState({ cases: [], totalCases: 0, stats: null });
+  // The authentication store (store/useAuth.js) is not imported here: it
+  // imports the API client, which must stay mockable by each test file.
+  // Test files that use it set its state themselves.
 });
 
 // React Router's data router builds a fetch Request with an AbortSignal.

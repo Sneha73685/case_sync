@@ -18,10 +18,59 @@ REGISTRATION = "0004_case_registration"
 PEOPLE = "0005_case_people"
 REJECTION = "0006_rejection_attribution"
 REASON = "0007_rejection_reason"
-HEAD = REASON  # the newest revision; update when one is added
+APPROVAL_TIME = "0008_approval_time"
+OFFICER_AUTH = "0009_officer_auth"
+PROCESSING_STATUS = "0010_processing_status"
+UPLOAD_INTAKE = "0011_upload_intake"
+TRANSCRIPT_SEGMENTS = "0012_transcript_segments"
+EXTRACTOR_VERSION = "0013_extractor_version"
+FIELD_REVIEW = "0014_field_review"
+CASE_OFFICERS = "0015_case_officers"
+HEAD = CASE_OFFICERS  # the newest revision; update when one is added
+CASE_OFFICER_TABLES = {"case_officers"}  # added by 0015_case_officers
 APP_TABLES = {"cases", "transcripts", "entities", "fir_drafts"}  # the baseline tables
 PEOPLE_TABLES = {"case_people", "case_person_roles"}  # added by 0005_case_people
 PEOPLE_TRIGGERS = {"case_people_reject_provenance_update"}  # added by 0005_case_people
+OFFICER_TABLES = {"officers", "officer_sessions"}  # added by 0009_officer_auth
+OFFICER_TRIGGERS = {  # added by 0009_officer_auth
+    "fir_drafts_officer_reference_insert",
+    "fir_drafts_officer_reference_update",
+    "officers_reject_delete",
+}
+INTAKE_TRIGGERS = {  # added by 0011_upload_intake
+    "cases_consent_officer_reference_insert",
+    "cases_consent_officer_reference_update",
+}
+SEGMENT_TABLES = {  # added by 0012_transcript_segments
+    "transcript_segments",
+    "transcript_deletion_permits",
+}
+SEGMENT_TRIGGERS = {  # added by 0012_transcript_segments
+    "transcript_segments_reject_update",
+    "transcript_segments_reject_replace",
+    "transcript_segments_match_version",
+    "transcript_segments_reject_delete",
+    "transcripts_reject_delete",  # on transcripts: no version deleted while its case exists
+}
+REVIEW_TABLES = {  # added by 0014_field_review
+    "field_decisions",
+    "fir_snapshots",
+    "audit_events",
+}
+REVIEW_TRIGGERS = {  # added by 0014_field_review
+    "field_decisions_reject_update",
+    "field_decisions_reject_replace",
+    "field_decisions_next_revision",
+    "field_decisions_reject_after_approval",
+    "field_decisions_evidence_matches_transcript",
+    "field_decisions_reject_delete",
+    "fir_snapshots_reject_update",
+    "fir_snapshots_reject_replace",
+    "fir_snapshots_reject_delete",
+    "audit_events_reject_update",
+    "audit_events_reject_delete",
+    "audit_events_reject_replace",
+}
 
 # The schema every installation had before migrations were introduced:
 # exactly what create_all() wrote to SQLite from the pre-versioning models.
@@ -160,6 +209,18 @@ def without_version_table(snapshot: dict) -> dict:
         "tables": {k: v for k, v in snapshot["tables"].items() if k != "alembic_version"},
         "objects": {k: v for k, v in snapshot["objects"].items() if "alembic_version" not in k[1]},
     }
+
+
+def grant_deletion_permit(conn, case_id) -> None:
+    """
+    What deleting a case does first (services/case_files.delete_case_and_files):
+    the permit that lets this case's transcript versions be deleted in the
+    current transaction (0012_transcript_segments, transcripts_reject_delete).
+    ``case_id`` as stored: a 32-character hex string, or a UUID.
+    """
+    stored = case_id if isinstance(case_id, str) else case_id.hex
+    conn.execute(text("INSERT INTO transcript_deletion_permits (case_id) VALUES (:id)"),
+                 {"id": stored})
 
 
 def revision(path: Path):

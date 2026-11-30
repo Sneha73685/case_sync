@@ -16,6 +16,8 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import text
+from conftest import legacy_approve
 from sqlalchemy import event, text
 from sqlalchemy.orm import Session
 
@@ -61,7 +63,8 @@ def _confirm(client, case_id, person_id, **body):
 
 def _correct(client, case_id, text_, base_version):
     return client.put(f"/api/upload/transcript/{case_id}",
-                      data={"text": text_, "base_version": base_version})
+                      data={"text": text_, "base_version": base_version,
+                            "reason": "Synthetic correction reason"})
 
 
 def _version_id(db, case_id, number):
@@ -220,7 +223,7 @@ def test_the_stored_extraction_is_ai_backed_regex_output(db, case):
 
 def test_promoted_model_names_are_imported_as_extracted(client, db, make_case, monkeypatch):
     """Model output through the real extraction route: only promoted PER spans back a name."""
-    from services.ner_service import NER_MIN_CONFIDENCE, ner_service
+    from services.extraction.ner import NER_MIN_CONFIDENCE, pretrained_ner
 
     statement = "Asha Verma met Dev Rao at the gate."
 
@@ -231,7 +234,7 @@ def test_promoted_model_names_are_imported_as_extracted(client, db, make_case, m
              "score": NER_MIN_CONFIDENCE - 0.2},  # recorded, not promoted
         ]
 
-    monkeypatch.setattr(ner_service, "ner_pipeline", fake_pipeline)
+    monkeypatch.setattr(pretrained_ner, "ner_pipeline", fake_pipeline)
     modelled = _extracted_case(client, make_case, statement)
     entity = _entity(db, modelled.id)
     assert entity.person_names == ["Asha Verma"]
@@ -657,8 +660,12 @@ def test_confirmation_is_against_the_current_version_with_server_time(client, db
     assert body["confirmed_by_identity_assurance"] == "UNAUTHENTICATED"
     assert body["is_confirmation_current"] is True
     assert body["roles"] == []  # confirmation assigns no role
-    confirmed_at = datetime.fromisoformat(body["confirmed_at"])
-    assert start - timedelta(seconds=1) <= confirmed_at <= end + timedelta(seconds=1)
+    # API contract: an instant is ISO 8601 UTC with a "Z" suffix
+    assert body["confirmed_at"].endswith("Z")
+    confirmed_at = datetime.fromisoformat(body["confirmed_at"].replace("Z", "+00:00"))
+    assert confirmed_at.utcoffset() == timedelta(0)
+    start_utc, end_utc = start.replace(tzinfo=timezone.utc), end.replace(tzinfo=timezone.utc)
+    assert start_utc - timedelta(seconds=1) <= confirmed_at <= end_utc + timedelta(seconds=1)
 
 
 def test_confirmation_without_a_label_records_none(client, imported):
@@ -765,6 +772,9 @@ def test_listing_people_uses_a_fixed_number_of_queries(client, db, make_case):
         def record(*_args):
             statements.append(True)
 
+        # Any pending once-a-minute session refresh (core/auth.py) happens
+        # here, not inside the measured request.
+        assert client.get("/api/auth/me").status_code == 200
         event.listen(engine, "before_cursor_execute", record)
         try:
             assert _people(client, case_id).status_code == 200
@@ -780,7 +790,9 @@ def test_listing_people_uses_a_fixed_number_of_queries(client, db, make_case):
             _assign(client, case_.id, person["id"], "WITNESS")
 
     assert [len(_people(client, c.id).json()["people"]) for c in (small, large)] == [1, 12]
-    assert count_queries(large.id) == count_queries(small.id) <= 4
+    # One of them is the session lookup of the signed-in officer (core/auth.py),
+    # one the case-officer check (services/case_access.py)
+    assert count_queries(large.id) == count_queries(small.id) <= 6
 
 
 # --- case deletion -------------------------------------------------------------------------------------
@@ -814,9 +826,9 @@ def test_approved_case_people_cannot_be_changed(client, db, imported):
     officer = _add(client, imported.id, "Meera Iyer").json()
     _assign(client, imported.id, person_id, "WITNESS")
     assert client.post(f"/api/fir/generate/{imported.id}").status_code == 200
-    for status in ("REVIEWED", "APPROVED"):
-        assert client.put(f"/api/review/status/{imported.id}",
-                          json={"status": status, "officer_name": "Officer Synthetic"}).status_code == 200
+    assert client.put(f"/api/review/status/{imported.id}",
+                      json={"status": "REVIEWED", "officer_name": "Officer Synthetic"}).status_code == 200
+    legacy_approve(imported.id)  # an approved case (the draft route no longer approves)
     before = _stored(db, imported.id)
 
     for response in (
@@ -920,7 +932,9 @@ def test_approval_committed_during_a_people_change_is_respected(client, db, impo
 
     def approve_elsewhere():
         def approve(session):
-            session.query(Case).filter(Case.id == imported.id).one().status = "APPROVED"
+            # SQL: the models refuse an approval without a snapshot
+            session.execute(text("UPDATE cases SET status = 'APPROVED' WHERE id = :id"),
+                            {"id": imported.id.hex})
         _run_in_another_session(approve)
 
     with _BeforeFlush(_writes(CasePersonRole), approve_elsewhere) as hook:

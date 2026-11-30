@@ -14,6 +14,7 @@ from uuid import uuid4
 import pytest
 
 from conftest import BACKEND_DIR
+from conftest import INTAKE_FORM
 from core.config import settings
 
 SECRET_MESSAGE = (
@@ -78,12 +79,13 @@ def assert_generic_500(response, caplog, expected_detail):
 def assert_isolation_active():
     """The autouse network and model-download blocks from conftest are in force."""
     import aiohttp
-    from services.ner_service import ner_service
+    from services.extraction import extraction_service
+    from services.extraction.ner import pretrained_ner
 
     with pytest.raises(AssertionError, match="Network access attempted"):
         aiohttp.ClientSession()
-    assert ner_service.ner_pipeline is None
-    assert ner_service._model_load_attempted is True
+    assert pretrained_ner.ner_pipeline is None
+    assert pretrained_ner._model_load_attempted is True
 
 
 @pytest.fixture(params=[False, True], ids=["debug_off", "debug_on"])
@@ -101,59 +103,82 @@ def fir_case(client, make_case):
 
 # ---------------------------------------------------------------- audio processing
 
+def assert_background_failure_disclosed_nothing(client, response, caplog):
+    """
+    Processing runs in the background: the upload answers 202 and the failure
+    is recorded on the case as a stable code with a fixed message. Neither
+    answer nor the logs carry the exception text; the log names the type and
+    code location once.
+    """
+    from services.pipeline import PROCESSING_ERROR_MESSAGES
+
+    assert response.status_code == 202
+    status = client.get(f"/api/cases/{response.json()['case_id']}/processing")
+    assert status.status_code == 200
+    assert (status.json()["processing_status"], status.json()["processing_error_code"]) == (
+        "failed", "internal")
+    assert status.json()["processing_error_message"] == PROCESSING_ERROR_MESSAGES["internal"]
+    for fragment in SECRET_FRAGMENTS + ("SyntheticFailure",):
+        assert fragment not in response.text + status.text, fragment
+
+    logs = app_logs(caplog)
+    for fragment in SECRET_FRAGMENTS:
+        assert fragment not in logs, fragment
+    assert len(error_records(caplog)) == 1, logs
+    assert "SyntheticFailure at " in logs
+    assert "test_error_disclosure.py" in logs
+
+
 def test_audio_processing_failure_is_generic(client, db, monkeypatch, caplog, debug):
     from models.models import Case
-    from services.whisper_service import whisper_service
-
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
-    monkeypatch.setattr(whisper_service, "transcribe", async_boom)
-    files_before = set(os.listdir(settings.UPLOAD_DIR))
+    from asr_fakes import install_fake_asr
+    install_fake_asr(monkeypatch, async_boom)
     cases_before = db.query(Case).count()
 
     with caplog.at_level(logging.DEBUG):
         response = client.post(
             "/api/upload/audio",
-            files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
+            data=INTAKE_FORM, files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
         )
 
-    assert_generic_500(response, caplog, "Audio processing failed due to an internal error.")
+    assert_background_failure_disclosed_nothing(client, response, caplog)
     assert "dg-synthetic-key-not-real" not in response.text + app_logs(caplog)
-    # Cleanup and rollback still happen
-    assert set(os.listdir(settings.UPLOAD_DIR)) == files_before
+    # The failed case and its recording are kept, for a retry
     db.expire_all()
-    assert db.query(Case).count() == cases_before
+    assert db.query(Case).count() == cases_before + 1
+    client.delete(f"/api/review/case/{response.json()['case_id']}")
 
 
 def test_audio_database_failure_is_generic_and_cleans_up(client, monkeypatch, caplog, debug):
-    """Failure after transcription (while saving) - upstream text must not leak either."""
-    from services.whisper_service import whisper_service
-    import routes.upload as upload_routes
+    """Failure after transcription (while storing it) - upstream text must not leak either."""
+    import services.pipeline as pipeline
+    from asr_fakes import install_fake_asr
 
     async def fake_transcribe(path, language=None):
         return {"text": "Zubeida Marfatia synthetic transcript", "language": "en", "duration": 1.0}
-
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
-    monkeypatch.setattr(whisper_service, "transcribe", fake_transcribe)
-    monkeypatch.setattr(upload_routes, "Transcript", boom)
-    files_before = set(os.listdir(settings.UPLOAD_DIR))
+    install_fake_asr(monkeypatch, fake_transcribe)
+    monkeypatch.setattr(pipeline, "new_original_transcript", boom)
 
     with caplog.at_level(logging.DEBUG):
         response = client.post(
             "/api/upload/audio",
-            files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
+            data=INTAKE_FORM, files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
         )
 
-    assert_generic_500(response, caplog, "Audio processing failed due to an internal error.")
-    assert set(os.listdir(settings.UPLOAD_DIR)) == files_before
+    assert_background_failure_disclosed_nothing(client, response, caplog)
+    transcript = client.get(f"/api/upload/transcript/{response.json()['case_id']}")
+    assert transcript.status_code == 404  # nothing of the result was stored
+    client.delete(f"/api/review/case/{response.json()['case_id']}")
 
 
 # ---------------------------------------------------------------- entity extraction
 
 def test_entity_extraction_failure_is_generic(client, make_case, monkeypatch, caplog, debug):
-    from services.ner_service import ner_service
+    from services.extraction import extraction_service
+    from services.extraction.ner import pretrained_ner
 
     case = make_case(text="Zubeida Marfatia synthetic transcript")
-    monkeypatch.setattr(ner_service, "extract_entities", async_boom)
+    monkeypatch.setattr(extraction_service, "extract_entities", async_boom)
 
     with caplog.at_level(logging.DEBUG):
         response = client.post(f"/api/ner/extract/{case.id}")
@@ -329,14 +354,17 @@ def test_every_route_returns_only_the_generic_body_on_an_unexpected_failure(capl
     def broken_database():
         raise SyntheticFailure(SECRET_MESSAGE)
 
-    strict_client = TestClient(app, raise_server_exceptions=True)
+    # From an allowed frontend origin, so that state-changing requests reach
+    # their route (and its database dependency) instead of the Origin check.
+    strict_client = TestClient(app, raise_server_exceptions=True,
+                               headers={"Origin": "http://localhost:5173"})
     app.dependency_overrides[get_db] = broken_database
     try:
         for method, path in routes:
             caplog.clear()
             with caplog.at_level(logging.DEBUG):
                 response = strict_client.request(
-                    method, path.format(case_id=uuid4(), person_id=uuid4(), role="WITNESS"),
+                    method, path.format(case_id=uuid4(), person_id=uuid4(), role="WITNESS", officer_id=uuid4()),
                     json={"content": "x", "status": "REVIEWED"},
                 )
             label = f"{method} {path}"
@@ -365,12 +393,15 @@ def test_no_handler_builds_a_response_from_an_exception_object():
     """
     sources = [BACKEND_DIR / "main.py", BACKEND_DIR / "database.py"]
     for folder in ("core", "routes", "services"):
-        sources += sorted((BACKEND_DIR / folder).glob("*.py"))
+        sources += sorted((BACKEND_DIR / folder).rglob("*.py"))
 
     # schema_error_message (database.py) returns the text of a SchemaRevisionError
     # only, built from fixed text, revision IDs and counts; None for anything else.
+    # _intake_http_error (routes/upload.py) answers with an AudioIntakeError's
+    # status, and its message, which is fixed text per class plus sizes or
+    # durations (services/audio.py): never a path, ffprobe output or str(error).
     allowed_wrappers = {"type", "internal_error", "describe_error_location", "_safe_error_response", "_restore",
-                        "schema_error_message"}
+                        "schema_error_message", "_intake_http_error"}
     handlers_seen = 0
     violations = []
 
@@ -394,9 +425,10 @@ def test_no_handler_builds_a_response_from_an_exception_object():
                     violations.append(f"{path.name}:{node.lineno} exception used via {consumer}")
 
     assert handlers_seen >= 8  # the scan really covered the handlers
-    # The only tolerated uses are in the speech service, which re-raises
-    # internal exceptions (never responses) that the upload route then hides.
-    tolerated = [v for v in violations if v.startswith("whisper_service.py")]
+    # The only tolerated uses are in the Deepgram adapter (formerly
+    # whisper_service.py), which re-raises internal exceptions (never
+    # responses) that the pipeline then reduces to a code.
+    tolerated = [v for v in violations if v.startswith("deepgram.py")]
     assert violations == tolerated, violations
 
 
@@ -440,13 +472,18 @@ def test_expected_client_errors_keep_their_status_codes_and_messages(client, mak
     assert response.status_code == 404
     assert response.json() == {"detail": "Entities not found. Please run entity extraction first."}
 
-    response = client.post("/api/upload/audio", files={"file": ("notes.txt", b"x", "text/plain")})
+    response = client.post("/api/upload/audio", data=INTAKE_FORM, files={"file": ("notes.txt", b"x", "text/plain")})
     assert response.status_code == 400
     assert response.json()["detail"].startswith("Unsupported file format. Allowed:")
 
+    # Speech-to-text not configured: refused (503) before anything is read
+    response = client.post("/api/upload/audio", data=INTAKE_FORM, files={"file": ("a.wav", b"12345", "audio/wav")})
+    assert response.status_code == 503
+    from asr_fakes import install_fake_asr
+    install_fake_asr(monkeypatch)
     monkeypatch.setattr(settings, "MAX_UPLOAD_SIZE", 4)
-    response = client.post("/api/upload/audio", files={"file": ("a.wav", b"12345", "audio/wav")})
-    assert response.status_code == 400 and response.json()["detail"].startswith("File too large")
+    response = client.post("/api/upload/audio", data=INTAKE_FORM, files={"file": ("a.wav", b"12345", "audio/wav")})
+    assert response.status_code == 413 and response.json()["detail"].startswith("File too large")
 
     assert client.put(f"/api/review/status/{case.id}", json={"status": "NOT_A_STATUS"}).status_code == 422
     assert client.post("/api/upload/audio").status_code == 422

@@ -8,7 +8,7 @@ import os
 # Add path
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
-from services.ner_service import ner_service
+from services.extraction import extraction_service
 
 async def test_full_incident_extraction():
     """Test the improved incident extraction with a sample complaint"""
@@ -27,7 +27,7 @@ async def test_full_incident_extraction():
     print()
     
     # Extract entities including the incident
-    result = await ner_service.extract_entities(sample_text, "hi") 
+    result = await extraction_service.extract_entities(sample_text, "hi") 
     
     print("🎯 Extracted Incident Description:")
     print("-" * 35)

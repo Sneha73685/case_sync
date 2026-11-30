@@ -197,7 +197,7 @@ describe("update payload", () => {
   const stored = {
     id: "c1",
     language: "en",
-    registered_at: "2026-11-17T10:00:00",
+    registered_at: "2026-11-17T10:00:00Z",
     complainant_name: "Asha Verma",
     police_station: "Civil Lines",
     district: "Prayagraj",
@@ -250,7 +250,7 @@ describe("FIR generation overrides", () => {
   it("passes the three supported values of a registered case", () => {
     expect(
       firGenerationOverrides({
-        registered_at: "2026-11-17T10:00:00",
+        registered_at: "2026-11-17T10:00:00Z",
         complainant_name: "Asha Verma",
         complainant_address: "12 Park Road",
         police_station: "Civil Lines",
@@ -267,7 +267,7 @@ describe("FIR generation overrides", () => {
   it("leaves out values that were not recorded", () => {
     expect(
       firGenerationOverrides({
-        registered_at: "2026-11-17T10:00:00",
+        registered_at: "2026-11-17T10:00:00Z",
         complainant_name: "Asha Verma",
         complainant_address: null,
         police_station: "Civil Lines",

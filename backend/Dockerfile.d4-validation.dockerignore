@@ -1,0 +1,23 @@
+# Build context of Dockerfile.d4-validation (BuildKit uses this file instead
+# of .dockerignore for that Dockerfile). Like .dockerignore, but tests/ is
+# included. Secrets, databases, uploads and generated PDFs never enter it.
+**/__pycache__/
+**/*.pyc
+*.pyo
+*.pyd
+.Python
+venv/
+.venv/
+env/
+.env
+*.env
+.hf_cache/
+uploads/
+pdfs/
+*.db
+**/*.db.backup-*
+*.sqlite3
+.git/
+.gitignore
+.pytest_cache/
+tests/*.save

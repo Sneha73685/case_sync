@@ -47,7 +47,8 @@ def _extract(client, case_id, **kwargs):
 
 def _correct(client, case_id, text, base_version):
     return client.put(f"/api/upload/transcript/{case_id}",
-                      data={"text": text, "base_version": base_version})
+                      data={"text": text, "base_version": base_version,
+                            "reason": "Synthetic correction reason"})
 
 
 def _version_id(db, case_id, number):
@@ -88,16 +89,16 @@ def case(make_case):
 @pytest.fixture()
 def counting_extractor(monkeypatch):
     """Wraps the NER service and counts how often it is run."""
-    from services.ner_service import ner_service
+    from services.extraction import extraction_service
 
-    real = ner_service.extract_entities
+    real = extraction_service.extract_entities
     calls = []
 
     async def counted(*args, **kwargs):
         calls.append(kwargs.get("text"))
         return await real(*args, **kwargs)
 
-    monkeypatch.setattr(ner_service, "extract_entities", counted)
+    monkeypatch.setattr(extraction_service, "extract_entities", counted)
     return calls
 
 
@@ -152,13 +153,14 @@ def test_client_supplied_text_leaves_existing_entities_unchanged(client, db, cas
     assert _entity_rows(db, case.id) == before
 
 
-@pytest.mark.parametrize("case_id", ["not-a-uuid", "00000000-0000-4000-8000-000000000000"],
+@pytest.mark.parametrize("case_id, status", [("not-a-uuid", 400),
+                                             ("00000000-0000-4000-8000-000000000000", 404)],
                          ids=["malformed case ID", "unknown case"])
-def test_client_supplied_text_is_refused_whatever_the_case_id(client, counting_extractor, case_id):
+def test_client_supplied_text_is_refused_whatever_the_case_id(client, counting_extractor, case_id, status):
+    """The case-officer check (services/case_access.py) answers first; nothing runs."""
     response = _extract(client, case_id, json={"text": "Other text."})
 
-    assert response.status_code == 422
-    assert "current stored transcript" in response.json()["detail"]
+    assert response.status_code == status
     assert counting_extractor == []
 
 
@@ -212,7 +214,10 @@ def test_extracted_at_is_set_by_the_server_in_utc(client, db, case):
     assert response.status_code == 200
     stored = _entity_rows(db, case.id)[0][7]
     assert stored is not None and before <= stored <= after
-    assert datetime.fromisoformat(response.json()["entities"]["extracted_at"]) == stored
+    # Stored naive UTC; returned as the same instant in ISO 8601 UTC with "Z"
+    returned = response.json()["entities"]["extracted_at"]
+    assert returned.endswith("Z")
+    assert datetime.fromisoformat(returned.replace("Z", "+00:00")) == stored.replace(tzinfo=timezone.utc)
 
 
 def test_re_extraction_updates_the_provenance_of_the_single_row(client, db, case):
@@ -296,16 +301,16 @@ def test_staleness_is_not_inferred_from_entity_values(client, db, case):
 
 def _extractor_that_is_overtaken(monkeypatch, case_id, during):
     """An extraction during which ``during()`` happens (another request's work)."""
-    from services.ner_service import ner_service
+    from services.extraction import extraction_service
 
-    real = ner_service.extract_entities
+    real = extraction_service.extract_entities
 
     async def overtaken(*args, **kwargs):
         result = await real(*args, **kwargs)
         during()
         return result
 
-    monkeypatch.setattr(ner_service, "extract_entities", overtaken)
+    monkeypatch.setattr(extraction_service, "extract_entities", overtaken)
 
 
 def test_correction_during_a_first_extraction_discards_the_result(client, db, case, monkeypatch):
@@ -490,7 +495,7 @@ def test_correction_cannot_commit_while_the_extraction_holds_the_write_lock(
     """
     import sqlite3
 
-    import routes.ner as ner_route
+    import services.entity_store as entity_store
     from database import SessionLocal, engine
     from services.transcript_versions import create_correction
 
@@ -530,17 +535,19 @@ def test_correction_cannot_commit_while_the_extraction_holds_the_write_lock(
         worker.start()
         observed["correction reached its flush"] = correction_flushing.wait(timeout=10)
 
-    # The store step's version check (after its flush) first waits for the
-    # correction. Bounded, well inside SQLite's 5 s busy timeout. The first
-    # lookup (choosing the source, before any flush) is not delayed.
-    real_lookup = ner_route.get_current_transcript
+    # The store step's version check (after its flush; in
+    # services/entity_store, shared with the processing pipeline) first waits
+    # for the correction. Bounded, well inside SQLite's 5 s busy timeout. The
+    # first lookup (choosing the source, in the route, before any flush) is
+    # not delayed.
+    real_lookup = entity_store.get_current_transcript
 
     def lookup_after_giving_the_correction_a_chance(session, case_uuid):
         if observed and "correction committed before the check" not in observed:
             observed["correction committed before the check"] = correction_done.wait(timeout=1.0)
         return real_lookup(session, case_uuid)
 
-    monkeypatch.setattr(ner_route, "get_current_transcript", lookup_after_giving_the_correction_a_chance)
+    monkeypatch.setattr(entity_store, "get_current_transcript", lookup_after_giving_the_correction_a_chance)
     event.listen(SessionLocal, "after_flush", inside_the_extraction_transaction)
     try:
         response = _extract(client, case_id)
@@ -619,7 +626,7 @@ def test_failed_store_leaves_existing_entities_unchanged(client, db, case, once_
 
 
 def test_failed_extraction_leaves_existing_entities_unchanged(client, db, case, monkeypatch):
-    from services.ner_service import ner_service
+    from services.extraction import extraction_service
 
     assert _extract(client, case.id).status_code == 200
     before = _entity_rows(db, case.id)
@@ -627,7 +634,7 @@ def test_failed_extraction_leaves_existing_entities_unchanged(client, db, case, 
     async def failing(*args, **kwargs):
         raise RuntimeError("synthetic")
 
-    monkeypatch.setattr(ner_service, "extract_entities", failing)
+    monkeypatch.setattr(extraction_service, "extract_entities", failing)
 
     assert _extract(client, case.id).status_code == 500
     assert _entity_rows(db, case.id) == before

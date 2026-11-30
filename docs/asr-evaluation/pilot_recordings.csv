@@ -1,0 +1,3 @@
+recording_id,speaker_id,dataset_role,original_filename,original_sha256,standardized_filename,standardized_sha256,note
+CS-HI-001,PILOT-SPK-001,pilot,CS-HI-001.m4a,16bdd8e7493f499edf0e36ba80303a5ba680ed7f9cfa66a38c7477704a566bbb,CS-HI-001.wav,341651af1539f398cc78f5c1ee1b5f9f74e8f489ced6c0cdad0d96ece3502f03,Pilot recording; hand-made standardized WAV from 2026-11-14
+CS-HI-002,PILOT-SPK-001,pilot,CS-HI-002.m4a,339062b820a04830c53ce1a40099e178c9861f97836a86c4941fd175822d9b56,CS-HI-002.wav,d46c1ff1405eed3130e0a436925edef806ea461274b01a6df53a97bd78b043f4,Pilot recording; original restored on 2026-11-21 after being overwritten. No hash was taken before; duration (71.262 s) agrees with the 2026-11-14 standardized WAV

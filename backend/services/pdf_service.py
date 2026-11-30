@@ -13,6 +13,11 @@ Hindi and English text:
 - If a font file or the shaping library is missing, no PDF is produced:
   generation raises PDFRenderingUnavailableError. There is no fallback to a
   font that would print boxes or misordered text.
+- Long words, page continuations and the text stored for copying/extraction
+  are handled by the D4 layout hooks (services/pdf_layout_compat.py), which
+  require ReportLab 4.5.0 and uharfbuzz 0.57.0 exactly. If they cannot be
+  installed or verified, generation is refused the same way (HTTP 503); text
+  they cannot lay out safely raises LayoutContentError (HTTP 422).
 """
 
 import functools
@@ -20,8 +25,9 @@ import logging
 import os
 import tempfile
 import uuid
-from typing import Optional
 from datetime import datetime
+from typing import Optional
+from core.timeutils import format_utc_display, utc_filename_stamp, utc_now
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -36,11 +42,14 @@ from reportlab.platypus import (
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfbase import ttfonts as _rl_ttfonts
-from reportlab.platypus import paragraph as _rl_paragraph
 
 from core.config import settings
 from services.case_files import (
     PDF_TEMP_PREFIX, PDF_TEMP_SUFFIX, find_case_pdfs, pdf_filename_for_case,
+)
+from services import pdf_layout_compat
+from services.pdf_layout_compat import (
+    HookAssumptionError, HookIntegrityError, LayoutContentError,
 )
 
 logger = logging.getLogger(__name__)
@@ -62,6 +71,19 @@ SECTION_HEADINGS = frozenset({
     "केवल पुलिस उपयोग हेतु",
 })
 
+# The draft notice line of the FIR templates (services/fir_service.py),
+# exactly as printed there. A test keeps the two in step. On an approved
+# draft's PDF only, a line of the draft text equal to one of these, character
+# for character, is not printed (the approval block replaces it). Any other
+# line, including an edited notice, is printed. The stored text is unchanged.
+DRAFT_NOTICE_LINES = frozenset({
+    "DRAFT - SYSTEM-GENERATED FROM AUDIO TRANSCRIPT. REQUIRES OFFICER VERIFICATION.",
+    "प्रारूप - ऑडियो प्रतिलेख से प्रणाली द्वारा निर्मित। अधिकारी द्वारा सत्यापन आवश्यक।",
+})
+
+APPROVED_STATUS = "APPROVED"
+NOT_RECORDED = "Not recorded"
+
 
 # OpenType features used when text is shaped. Kerning and standard ligatures
 # stay on. Discretionary ligatures are switched off: ReportLab enables them
@@ -71,11 +93,35 @@ SECTION_HEADINGS = frozenset({
 SHAPING_FEATURES = {"kern": True, "liga": True, "dlig": False}
 
 # ReportLab's Paragraph has no setting for the features, so the shaping
-# function it calls is bound to them here (a test checks the binding and
-# its effect, so a ReportLab upgrade that changes this is noticed).
-_rl_paragraph.shapeFragWord = functools.partial(
+# function it calls is bound to them here. The binding is installed together
+# with the D4 layout hooks (services/pdf_layout_compat.py: cluster-safe
+# long-word splitting, correct ToUnicode text, no re-shaping of
+# continuations), in one atomic step: either paragraph.shapeFragWord becomes
+# the hooked wrapper around exactly this partial, or nothing is patched and
+# PDF generation refuses (readiness_problem, HTTP 503). There is no fallback
+# to unhooked ReportLab. Installation never raises here, so the application
+# still starts.
+CASESYNC_SHAPE_FRAG_WORD = functools.partial(
     _rl_ttfonts.shapeFragWord, features=SHAPING_FEATURES
 )
+try:
+    pdf_layout_compat.install(CASESYNC_SHAPE_FRAG_WORD)
+    _LAYOUT_INSTALL_FAILURE: Optional[str] = None
+except HookAssumptionError as _install_error:
+    _LAYOUT_INSTALL_FAILURE = type(_install_error).reason
+
+# Fixed installation advice (no case data) for a layout-support failure
+LAYOUT_SUPPORT_PROBLEM = (
+    "The installed PDF layout libraries are not the validated configuration "
+    "(reason: {reason}; installed: {installed}; required: reportlab "
+    f"{pdf_layout_compat.SUPPORTED_REPORTLAB_VERSION}, uharfbuzz "
+    f"{pdf_layout_compat.SUPPORTED_UHARFBUZZ_VERSION}), so Hindi text cannot be "
+    "laid out safely. Install the backend requirements (pip install -r requirements.txt)."
+)
+
+# Styles that carry document text. Their effective settings are checked
+# before generation (no unvalidated hyphenation or URI splitting).
+TEXT_STYLE_NAMES = ("FIRTitle", "SectionHeader", "FIRBody", "Footer")
 
 # Bundled fonts: registered name -> file in services/fonts/
 FONT_DIR = os.path.join(os.path.dirname(__file__), "fonts")
@@ -151,6 +197,19 @@ class PDFService:
                     "cannot be rendered correctly. Install the backend requirements "
                     "(pip install -r requirements.txt)."
                 )
+        reason = _LAYOUT_INSTALL_FAILURE
+        if reason is None:
+            try:
+                pdf_layout_compat.verify_installed()
+                pdf_layout_compat.check_paragraph_styles(
+                    [self.styles[name] for name in TEXT_STYLE_NAMES]
+                )
+            except (HookAssumptionError, HookIntegrityError) as error:
+                reason = type(error).reason
+        if reason is not None:
+            return LAYOUT_SUPPORT_PROBLEM.format(
+                reason=reason, installed=pdf_layout_compat.library_versions()
+            )
         return None
 
     def ensure_ready(self) -> None:
@@ -220,7 +279,11 @@ class PDFService:
         fir_content: str,
         case_id: str,
         language: str,
-        complainant_name: Optional[str] = None
+        complainant_name: Optional[str] = None,
+        *,
+        status: Optional[str] = None,
+        approved_by: Optional[str] = None,
+        approved_at: Optional[datetime] = None,
     ) -> str:
         """
         Generate PDF from FIR content.
@@ -230,12 +293,29 @@ class PDFService:
             case_id: Case identifier
             language: Language code ('hi' or 'en')
             complainant_name: Optional complainant name for filename
+            status: The FIR draft's own status. Only "APPROVED" changes the
+                document (approval block, template draft notice omitted);
+                any other value, or None, gives the draft document.
+            approved_by: The draft's stored approver text, printed as stored
+            approved_at: The draft's stored approval time (naive UTC)
+
+        The service only reads these values; it never touches the database.
 
         Returns:
             str: Path to generated PDF file
+
+        Raises:
+            PDFRenderingUnavailableError: the installation cannot render
+                correctly (font, shaping library or D4 layout support).
+            LayoutContentError: the text cannot be laid out safely (for
+                example one syllable wider than a line); no file is left.
+            HookIntegrityError: an internal layout check failed; no file is left.
         """
         # Refuse before creating any file if the text cannot be rendered correctly
         self.ensure_ready()
+        pdf_layout_compat.validate_source_text(fir_content)
+        if self._is_approved(status):
+            pdf_layout_compat.validate_source_text(approved_by)
 
         # Ensure output directory exists
         os.makedirs(self.output_dir, exist_ok=True)
@@ -262,10 +342,21 @@ class PDFService:
             )
 
             # Build content elements
-            elements = self._build_pdf_elements(fir_content, case_id, language)
+            elements = self._build_pdf_elements(
+                fir_content, case_id, language,
+                status=status, approved_by=approved_by, approved_at=approved_at,
+            )
 
-            # Generate PDF
-            doc.build(elements, onFirstPage=self._add_header_footer, onLaterPages=self._add_header_footer)
+            # Generate PDF. Everything that shapes text or writes fonts runs
+            # inside one D4 document context: its private glyph codes exist
+            # only for this document and are discarded when it ends.
+            try:
+                with pdf_layout_compat.document_context():
+                    doc.build(elements, onFirstPage=self._add_header_footer, onLaterPages=self._add_header_footer)
+            except HookAssumptionError:
+                raise PDFRenderingUnavailableError(
+                    self.readiness_problem() or "PDF layout support is unavailable."
+                ) from None
 
             filepath = self._finalize_pdf(temp_path, case_id)
         except BaseException:
@@ -300,7 +391,7 @@ class PDFService:
         overwritten, whatever another process does. If the name is taken,
         another token is tried. The temporary name is removed afterwards.
         """
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        timestamp = utc_filename_stamp(utc_now())
         for _ in range(10):
             filename = pdf_filename_for_case(case_id, timestamp, uuid.uuid4().hex)
             filepath = os.path.join(self.output_dir, filename)
@@ -327,11 +418,49 @@ class PDFService:
             return filepath
         raise RuntimeError("Could not allocate a unique PDF filename")
 
-    def _build_pdf_elements(self, fir_content: str, case_id: str, language: str) -> list:
+    @staticmethod
+    def _is_approved(status) -> bool:
+        """True only for the APPROVED status (a CaseStatusEnum or its value)."""
+        return getattr(status, "value", status) == APPROVED_STATUS
+
+    def _approval_block(self, approved_by: Optional[str], approved_at: Optional[datetime]) -> str:
+        """
+        Markup of the approval block of an approved draft's PDF.
+
+        The approver is printed exactly as stored, escaped so that it is
+        never interpreted as markup. A missing value is "Not recorded":
+        nothing is taken from any other field, and a missing time is never
+        replaced by the current time.
+        """
+        approver = approved_by if approved_by and approved_by.strip() else None
+        approver_text = self._escape_html(approver) if approver is not None else NOT_RECORDED
+        time_text = format_utc_display(approved_at) if approved_at is not None else NOT_RECORDED
+        return (
+            f"<b>Status:</b> {APPROVED_STATUS}<br/>"
+            f"<b>Approved by:</b> {approver_text}<br/>"
+            f"<b>Approved at:</b> {time_text}"
+        )
+
+    def _build_pdf_elements(
+        self,
+        fir_content: str,
+        case_id: str,
+        language: str,
+        *,
+        status: Optional[str] = None,
+        approved_by: Optional[str] = None,
+        approved_at: Optional[datetime] = None,
+    ) -> list:
         """
         Build PDF elements from FIR content.
         Parses the text-based FIR into structured PDF elements.
+
+        For an approved draft only (``status`` APPROVED), an approval block
+        follows the Case ID line and a line equal to a template draft notice
+        (DRAFT_NOTICE_LINES) is not printed. Any other status gives exactly
+        the draft document.
         """
+        approved = self._is_approved(status)
         elements = []
 
         # One body style for both languages (see _setup_styles)
@@ -345,6 +474,14 @@ class PDFService:
         # Add case ID box
         case_info = f"<b>Case ID:</b> {str(case_id)[:8].upper()}"
         elements.append(Paragraph(case_info, self.styles['FIRBody']))
+
+        # Approval block (approved drafts only), in the shaped body font so
+        # that a Devanagari approver name renders correctly
+        if approved:
+            elements.append(Paragraph(
+                self._approval_block(approved_by, approved_at), self.styles['FIRBody']
+            ))
+
         elements.append(Spacer(1, 0.2*inch))
 
         # Add horizontal line
@@ -352,7 +489,11 @@ class PDFService:
         elements.append(Spacer(1, 0.2*inch))
 
         # Parse and add FIR content sections
-        lines = [line.strip() for line in fir_content.split('\n')]
+        raw_lines = fir_content.split('\n')
+        if approved:
+            # Exact, whole-line comparison only (see DRAFT_NOTICE_LINES)
+            raw_lines = [line for line in raw_lines if line not in DRAFT_NOTICE_LINES]
+        lines = [line.strip() for line in raw_lines]
         lines = [line for line in lines if line]
         current_section = []
 
@@ -390,7 +531,7 @@ class PDFService:
         elements.append(Spacer(1, 0.5*inch))
 
         # Add generation notice
-        footer_text = f"Generated by CaseSync AI FIR System | {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+        footer_text = f"Generated by CaseSync AI FIR System | {format_utc_display(utc_now())}"
         elements.append(HRFlowable(width="100%", thickness=0.5, color=colors.grey))
         elements.append(Spacer(1, 0.1*inch))
         elements.append(Paragraph(footer_text, self.styles['Footer']))

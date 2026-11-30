@@ -1,0 +1,854 @@
+{
+ "environment": {
+  "date": "2026-11-23",
+  "machine": {
+   "chip": "Apple M5",
+   "memory_bytes": 25769803776,
+   "performance_cores": "4",
+   "efficiency_cores": "6",
+   "macos": "27.2.1",
+   "arch": "arm64"
+  },
+  "python": "3.12.13",
+  "packages": {
+   "faster-whisper": "1.2.1",
+   "ctranslate2": "4.9.1",
+   "mlx": "0.32.4",
+   "mlx-metal": "0.32.4",
+   "mlx-whisper": "0.4.3",
+   "huggingface-hub": "2.4.0",
+   "tokenizers": "0.23.3",
+   "av": "19.0.2",
+   "onnxruntime": "1.32.0",
+   "numpy": "2.5.5",
+   "jiwer": "4.0.0",
+   "psutil": "7.2.2"
+  },
+  "ffmpeg": "ffmpeg version 8.1.2 Copyright (c) 2000-2026 the FFmpeg developers",
+  "git": {
+   "commit": "6bd999e675c71ff004b6b221b79a0d8dec7ce4a4",
+   "branch": "phase-3",
+   "working_tree_dirty": true
+  },
+  "hf_hub_offline_during_measurement": true
+ },
+ "time_limit_seconds": 180.0,
+ "configs": {
+  "fw-large-v3-int8": {
+   "label": "Faster-Whisper large-v3, int8, CPU",
+   "engine": "faster-whisper",
+   "device": "cpu",
+   "compute_type": "int8",
+   "cpu_threads": 4,
+   "transcribe_settings": {
+    "task": "transcribe",
+    "beam_size": 5,
+    "vad_filter": true,
+    "word_timestamps": true,
+    "condition_on_previous_text": false
+   },
+   "model": {
+    "repo": "Systran/faster-whisper-large-v3",
+    "revision": "edaa852ec7e145841d8ffdb056a99866b5f0a478",
+    "files_bytes": {
+     "model.bin": 3087284237,
+     "vocabulary.json": 1068114,
+     "config.json": 2394,
+     "tokenizer.json": 2480617,
+     "README.md": 2052,
+     ".gitattributes": 1519,
+     "preprocessor_config.json": 340
+    },
+    "weights_bytes": 3087284237
+   },
+   "import_seconds": 0.09,
+   "load_seconds": 2.33,
+   "worker_wall_seconds": 618.7,
+   "memory": {
+    "footprint_after_load_bytes": 2517438304,
+    "footprint_lifetime_max_bytes": 3753710128,
+    "max_rss_bytes": 3783933952,
+    "mlx_peak_bytes_max": null
+   },
+   "word_timestamps_available": true,
+   "three_minute_check": {
+    "clip_seconds": 180.0,
+    "transcribe_seconds": 225.75,
+    "load_plus_transcribe_seconds": 228.08,
+    "meets_limit_transcribe_only": false,
+    "meets_limit_including_load": false
+   },
+   "clips": [
+    {
+     "clip": "TIMING-180S",
+     "kind": "derived",
+     "condition": "Hindi + Hinglish timing clip (CS-HI-005 + first 68.637 s of CS-HI-003)",
+     "language_forced": "hi",
+     "duration_seconds": 180.0,
+     "transcribe_seconds": 225.75,
+     "rtf": 1.254,
+     "engine_language": "hi",
+     "timestamps": {
+      "segments": 33,
+      "empty_segments": 0,
+      "segment_start_le_end": true,
+      "segment_starts_monotonic": true,
+      "segment_overlaps": 0,
+      "max_segment_end_seconds": 179.98,
+      "within_duration": true,
+      "words": 413,
+      "words_with_timestamps": 413,
+      "word_starts_monotonic": true
+     },
+     "script": {
+      "devanagari": 0.8266,
+      "latin": 0.1734,
+      "arabic": 0.0,
+      "other": 0.0
+     },
+     "characters": 1949,
+     "max_3gram_repeat": 2,
+     "max_segment_compression_ratio": 2.087,
+     "segments_no_speech_gt_0_6_and_logprob_lt_minus_1": 0,
+     "text_sha256": "3a30b327fdc670940eb003822f1bd4ee31775f096265da2c623ec2c97b286738",
+     "footprint_lifetime_max_after_bytes": 3753710128,
+     "duration_after_vad_seconds": 180.0
+    },
+    {
+     "clip": "SYN-HI-LEKHA",
+     "kind": "synthetic",
+     "condition": "Hindi, synthetic (macOS Lekha)",
+     "language_forced": "hi",
+     "duration_seconds": 123.307,
+     "transcribe_seconds": 137.42,
+     "rtf": 1.114,
+     "engine_language": "hi",
+     "timestamps": {
+      "segments": 10,
+      "empty_segments": 0,
+      "segment_start_le_end": true,
+      "segment_starts_monotonic": true,
+      "segment_overlaps": 0,
+      "max_segment_end_seconds": 123.02,
+      "within_duration": true,
+      "words": 247,
+      "words_with_timestamps": 247,
+      "word_starts_monotonic": true
+     },
+     "script": {
+      "devanagari": 1.0,
+      "latin": 0.0,
+      "arabic": 0.0,
+      "other": 0.0
+     },
+     "characters": 1121,
+     "max_3gram_repeat": 1,
+     "max_segment_compression_ratio": 2.376,
+     "segments_no_speech_gt_0_6_and_logprob_lt_minus_1": 0,
+     "text_sha256": "b00e41c3afde2e972dc79a552e11aba7c644badae7755f613ae442d183c78866",
+     "footprint_lifetime_max_after_bytes": 3753710128,
+     "duration_after_vad_seconds": 123.307,
+     "accuracy_vs_reference": {
+      "wer": 0.4681,
+      "cer": 0.3819,
+      "wer_nukta_folded": 0.4415,
+      "cer_nukta_folded": 0.3727,
+      "normalisation": "NFC, lower-case, Unicode P*/S* removed, whitespace collapsed"
+     }
+    },
+    {
+     "clip": "CS-HI-005",
+     "kind": "real",
+     "condition": "Hindi (declared hi; planned CS-HI-009)",
+     "language_forced": "hi",
+     "duration_seconds": 111.363,
+     "transcribe_seconds": 133.07,
+     "rtf": 1.195,
+     "engine_language": "hi",
+     "timestamps": {
+      "segments": 17,
+      "empty_segments": 0,
+      "segment_start_le_end": true,
+      "segment_starts_monotonic": true,
+      "segment_overlaps": 0,
+      "max_segment_end_seconds": 110.47,
+      "within_duration": true,
+      "words": 218,
+      "words_with_timestamps": 218,
+      "word_starts_monotonic": true
+     },
+     "script": {
+      "devanagari": 0.9614,
+      "latin": 0.0386,
+      "arabic": 0.0,
+      "other": 0.0
+     },
+     "characters": 986,
+     "max_3gram_repeat": 2,
+     "max_segment_compression_ratio": 2.087,
+     "segments_no_speech_gt_0_6_and_logprob_lt_minus_1": 0,
+     "text_sha256": "892d3944106ac0fbecf0e905a533ba4a7066e64ce09a0940338dedb42043f8ab",
+     "footprint_lifetime_max_after_bytes": 3753710128,
+     "duration_after_vad_seconds": 111.363
+    },
+    {
+     "clip": "CS-HI-003",
+     "kind": "real",
+     "condition": "Hinglish (declared mixed; planned CS-HG-009)",
+     "language_forced": "hi",
+     "duration_seconds": 78.275,
+     "transcribe_seconds": 82.42,
+     "rtf": 1.053,
+     "engine_language": "hi",
+     "timestamps": {
+      "segments": 20,
+      "empty_segments": 0,
+      "segment_start_le_end": true,
+      "segment_starts_monotonic": true,
+      "segment_overlaps": 0,
+      "max_segment_end_seconds": 76.75,
+      "within_duration": true,
+      "words": 219,
+      "words_with_timestamps": 219,
+      "word_starts_monotonic": true
+     },
+     "script": {
+      "devanagari": 0.4989,
+      "latin": 0.5011,
+      "arabic": 0.0,
+      "other": 0.0
+     },
+     "characters": 1125,
+     "max_3gram_repeat": 2,
+     "max_segment_compression_ratio": 1.87,
+     "segments_no_speech_gt_0_6_and_logprob_lt_minus_1": 0,
+     "text_sha256": "b49afb0669e4ef30f5990fe54938c8c2be6291043d442ea68629a90da6a77e25",
+     "footprint_lifetime_max_after_bytes": 3753710128,
+     "duration_after_vad_seconds": 77.843
+    },
+    {
+     "clip": "CS-HI-004",
+     "kind": "real",
+     "condition": "English (declared en; planned CS-EN-009)",
+     "language_forced": "en",
+     "duration_seconds": 68.522,
+     "transcribe_seconds": 37.42,
+     "rtf": 0.546,
+     "engine_language": "en",
+     "timestamps": {
+      "segments": 15,
+      "empty_segments": 0,
+      "segment_start_le_end": true,
+      "segment_starts_monotonic": true,
+      "segment_overlaps": 0,
+      "max_segment_end_seconds": 68.14,
+      "within_duration": true,
+      "words": 234,
+      "words_with_timestamps": 234,
+      "word_starts_monotonic": true
+     },
+     "script": {
+      "devanagari": 0.0,
+      "latin": 1.0,
+      "arabic": 0.0,
+      "other": 0.0
+     },
+     "characters": 1279,
+     "max_3gram_repeat": 1,
+     "max_segment_compression_ratio": 1.225,
+     "segments_no_speech_gt_0_6_and_logprob_lt_minus_1": 0,
+     "text_sha256": "48f94dd48635ae695c19526fe3065a19d65dc0fca7a0e3ba835c9fc7d745b2b1",
+     "footprint_lifetime_max_after_bytes": 3753710128,
+     "duration_after_vad_seconds": 68.522
+    }
+   ]
+  },
+  "fw-large-v3-turbo-int8": {
+   "label": "Faster-Whisper large-v3-turbo, int8, CPU",
+   "engine": "faster-whisper",
+   "device": "cpu",
+   "compute_type": "int8",
+   "cpu_threads": 4,
+   "transcribe_settings": {
+    "task": "transcribe",
+    "beam_size": 5,
+    "vad_filter": true,
+    "word_timestamps": true,
+    "condition_on_previous_text": false
+   },
+   "model": {
+    "repo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    "revision": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
+    "files_bytes": {
+     "model.bin": 1617884929,
+     "vocabulary.json": 1068114,
+     "config.json": 2263,
+     "tokenizer.json": 2710337,
+     "README.md": 1445,
+     ".gitattributes": 1519,
+     "preprocessor_config.json": 340
+    },
+    "weights_bytes": 1617884929
+   },
+   "import_seconds": 0.15,
+   "load_seconds": 1.02,
+   "worker_wall_seconds": 230.9,
+   "memory": {
+    "footprint_after_load_bytes": 2023590576,
+    "footprint_lifetime_max_bytes": 2332527568,
+    "max_rss_bytes": 2326134784,
+    "mlx_peak_bytes_max": null
+   },
+   "word_timestamps_available": true,
+   "three_minute_check": {
+    "clip_seconds": 180.0,
+    "transcribe_seconds": 72.81,
+    "load_plus_transcribe_seconds": 73.83,
+    "meets_limit_transcribe_only": true,
+    "meets_limit_including_load": true
+   },
+   "clips": [
+    {
+     "clip": "TIMING-180S",
+     "kind": "derived",
+     "condition": "Hindi + Hinglish timing clip (CS-HI-005 + first 68.637 s of CS-HI-003)",
+     "language_forced": "hi",
+     "duration_seconds": 180.0,
+     "transcribe_seconds": 72.81,
+     "rtf": 0.404,
+     "engine_language": "hi",
+     "timestamps": {
+      "segments": 31,
+      "empty_segments": 0,
+      "segment_start_le_end": true,
+      "segment_starts_monotonic": true,
+      "segment_overlaps": 0,
+      "max_segment_end_seconds": 179.98,
+      "within_duration": true,
+      "words": 414,
+      "words_with_timestamps": 414,
+      "word_starts_monotonic": true
+     },
+     "script": {
+      "devanagari": 0.8642,
+      "latin": 0.1358,
+      "arabic": 0.0,
+      "other": 0.0
+     },
+     "characters": 1947,
+     "max_3gram_repeat": 2,
+     "max_segment_compression_ratio": 1.917,
+     "segments_no_speech_gt_0_6_and_logprob_lt_minus_1": 0,
+     "text_sha256": "15394409565be772442d58ceac34b8e44a553904e2eb738327903b07df57769c",
+     "footprint_lifetime_max_after_bytes": 2332527568,
+     "duration_after_vad_seconds": 180.0
+    },
+    {
+     "clip": "SYN-HI-LEKHA",
+     "kind": "synthetic",
+     "condition": "Hindi, synthetic (macOS Lekha)",
+     "language_forced": "hi",
+     "duration_seconds": 123.307,
+     "transcribe_seconds": 66.48,
+     "rtf": 0.539,
+     "engine_language": "hi",
+     "timestamps": {
+      "segments": 17,
+      "empty_segments": 0,
+      "segment_start_le_end": true,
+      "segment_starts_monotonic": true,
+      "segment_overlaps": 0,
+      "max_segment_end_seconds": 123.2,
+      "within_duration": true,
+      "words": 381,
+      "words_with_timestamps": 381,
+      "word_starts_monotonic": true
+     },
+     "script": {
+      "devanagari": 1.0,
+      "latin": 0.0,
+      "arabic": 0.0,
+      "other": 0.0
+     },
+     "characters": 1731,
+     "max_3gram_repeat": 2,
+     "max_segment_compression_ratio": 2.402,
+     "segments_no_speech_gt_0_6_and_logprob_lt_minus_1": 0,
+     "text_sha256": "98c33ac9403a3fe9e2196ff729698370d353a9526e0afaa3da232f432aa03cce",
+     "footprint_lifetime_max_after_bytes": 2332527568,
+     "duration_after_vad_seconds": 123.307,
+     "accuracy_vs_reference": {
+      "wer": 0.1755,
+      "cer": 0.0635,
+      "wer_nukta_folded": 0.1277,
+      "cer_nukta_folded": 0.0506,
+      "normalisation": "NFC, lower-case, Unicode P*/S* removed, whitespace collapsed"
+     }
+    },
+    {
+     "clip": "CS-HI-005",
+     "kind": "real",
+     "condition": "Hindi (declared hi; planned CS-HI-009)",
+     "language_forced": "hi",
+     "duration_seconds": 111.363,
+     "transcribe_seconds": 39.94,
+     "rtf": 0.359,
+     "engine_language": "hi",
+     "timestamps": {
+      "segments": 18,
+      "empty_segments": 0,
+      "segment_start_le_end": true,
+      "segment_starts_monotonic": true,
+      "segment_overlaps": 0,
+      "max_segment_end_seconds": 110.52,
+      "within_duration": true,
+      "words": 218,
+      "words_with_timestamps": 218,
+      "word_starts_monotonic": true
+     },
+     "script": {
+      "devanagari": 0.9625,
+      "latin": 0.0375,
+      "arabic": 0.0,
+      "other": 0.0
+     },
+     "characters": 984,
+     "max_3gram_repeat": 1,
+     "max_segment_compression_ratio": 1.917,
+     "segments_no_speech_gt_0_6_and_logprob_lt_minus_1": 0,
+     "text_sha256": "1f77daff9bb673b0514b006750298a1b4007592d0a497fa72c5aa813a882afe6",
+     "footprint_lifetime_max_after_bytes": 2332527568,
+     "duration_after_vad_seconds": 111.363
+    },
+    {
+     "clip": "CS-HI-003",
+     "kind": "real",
+     "condition": "Hinglish (declared mixed; planned CS-HG-009)",
+     "language_forced": "hi",
+     "duration_seconds": 78.275,
+     "transcribe_seconds": 33.8,
+     "rtf": 0.432,
+     "engine_language": "hi",
+     "timestamps": {
+      "segments": 18,
+      "empty_segments": 0,
+      "segment_start_le_end": true,
+      "segment_starts_monotonic": true,
+      "segment_overlaps": 0,
+      "max_segment_end_seconds": 76.77,
+      "within_duration": true,
+      "words": 181,
+      "words_with_timestamps": 181,
+      "word_starts_monotonic": true
+     },
+     "script": {
+      "devanagari": 0.7089,
+      "latin": 0.2911,
+      "arabic": 0.0,
+      "other": 0.0
+     },
+     "characters": 899,
+     "max_3gram_repeat": 1,
+     "max_segment_compression_ratio": 2.219,
+     "segments_no_speech_gt_0_6_and_logprob_lt_minus_1": 0,
+     "text_sha256": "074c7b2a8f48c0f399d07cc3e65a0b8ded0aabd6d2a4682da0c5ec35b94832de",
+     "footprint_lifetime_max_after_bytes": 2332527568,
+     "duration_after_vad_seconds": 77.843
+    },
+    {
+     "clip": "CS-HI-004",
+     "kind": "real",
+     "condition": "English (declared en; planned CS-EN-009)",
+     "language_forced": "en",
+     "duration_seconds": 68.522,
+     "transcribe_seconds": 16.5,
+     "rtf": 0.241,
+     "engine_language": "en",
+     "timestamps": {
+      "segments": 14,
+      "empty_segments": 0,
+      "segment_start_le_end": true,
+      "segment_starts_monotonic": true,
+      "segment_overlaps": 0,
+      "max_segment_end_seconds": 68.34,
+      "within_duration": true,
+      "words": 234,
+      "words_with_timestamps": 234,
+      "word_starts_monotonic": true
+     },
+     "script": {
+      "devanagari": 0.0,
+      "latin": 1.0,
+      "arabic": 0.0,
+      "other": 0.0
+     },
+     "characters": 1275,
+     "max_3gram_repeat": 1,
+     "max_segment_compression_ratio": 1.218,
+     "segments_no_speech_gt_0_6_and_logprob_lt_minus_1": 0,
+     "text_sha256": "928d4a1baca9a7f0de7853f1e5ac58ce96459a768d68ffd45a58d06fe35bc6b0",
+     "footprint_lifetime_max_after_bytes": 2332527568,
+     "duration_after_vad_seconds": 68.522
+    }
+   ]
+  },
+  "mlx-large-v3-turbo": {
+   "label": "mlx-whisper large-v3-turbo, float16, Metal",
+   "engine": "mlx-whisper",
+   "device": "metal",
+   "compute_type": "float16",
+   "cpu_threads": null,
+   "transcribe_settings": {
+    "task": "transcribe",
+    "word_timestamps": true,
+    "condition_on_previous_text": false
+   },
+   "model": {
+    "repo": "mlx-community/whisper-large-v3-turbo",
+    "revision": "a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb",
+    "files_bytes": {
+     "weights.safetensors": 1613977612,
+     "config.json": 268,
+     "README.md": 359,
+     ".gitattributes": 1519
+    },
+    "weights_bytes": 1613977612
+   },
+   "import_seconds": 0.7,
+   "load_seconds": 0.27,
+   "worker_wall_seconds": 52.4,
+   "memory": {
+    "footprint_after_load_bytes": 1742456800,
+    "footprint_lifetime_max_bytes": 6498143376,
+    "max_rss_bytes": 2104213504,
+    "mlx_peak_bytes_max": 2216316818
+   },
+   "word_timestamps_available": true,
+   "three_minute_check": {
+    "clip_seconds": 180.0,
+    "transcribe_seconds": 14.92,
+    "load_plus_transcribe_seconds": 15.19,
+    "meets_limit_transcribe_only": true,
+    "meets_limit_including_load": true
+   },
+   "clips": [
+    {
+     "clip": "TIMING-180S",
+     "kind": "derived",
+     "condition": "Hindi + Hinglish timing clip (CS-HI-005 + first 68.637 s of CS-HI-003)",
+     "language_forced": "hi",
+     "duration_seconds": 180.0,
+     "transcribe_seconds": 14.92,
+     "rtf": 0.083,
+     "engine_language": "hi",
+     "timestamps": {
+      "segments": 33,
+      "empty_segments": 0,
+      "segment_start_le_end": true,
+      "segment_starts_monotonic": true,
+      "segment_overlaps": 0,
+      "max_segment_end_seconds": 179.98,
+      "within_duration": true,
+      "words": 412,
+      "words_with_timestamps": 412,
+      "word_starts_monotonic": true
+     },
+     "script": {
+      "devanagari": 0.839,
+      "latin": 0.161,
+      "arabic": 0.0,
+      "other": 0.0
+     },
+     "characters": 1934,
+     "max_3gram_repeat": 2,
+     "max_segment_compression_ratio": 1.934,
+     "segments_no_speech_gt_0_6_and_logprob_lt_minus_1": 0,
+     "text_sha256": "962e02285041c7fd4b1bbb2c812af7df7aedd5b411b8cfefa5d4bf26e6dabb96",
+     "footprint_lifetime_max_after_bytes": 4565338776,
+     "mlx_peak_bytes": 2216316818
+    },
+    {
+     "clip": "SYN-HI-LEKHA",
+     "kind": "synthetic",
+     "condition": "Hindi, synthetic (macOS Lekha)",
+     "language_forced": "hi",
+     "duration_seconds": 123.307,
+     "transcribe_seconds": 12.66,
+     "rtf": 0.103,
+     "engine_language": "hi",
+     "timestamps": {
+      "segments": 9,
+      "empty_segments": 0,
+      "segment_start_le_end": true,
+      "segment_starts_monotonic": true,
+      "segment_overlaps": 0,
+      "max_segment_end_seconds": 123.04,
+      "within_duration": true,
+      "words": 304,
+      "words_with_timestamps": 304,
+      "word_starts_monotonic": true
+     },
+     "script": {
+      "devanagari": 1.0,
+      "latin": 0.0,
+      "arabic": 0.0,
+      "other": 0.0
+     },
+     "characters": 1377,
+     "max_3gram_repeat": 1,
+     "max_segment_compression_ratio": 2.376,
+     "segments_no_speech_gt_0_6_and_logprob_lt_minus_1": 0,
+     "text_sha256": "675167542cad40aead38ceeec45647641912517e884d0db7680f2917d0b7e330",
+     "footprint_lifetime_max_after_bytes": 5331929896,
+     "mlx_peak_bytes": 2199203122,
+     "accuracy_vs_reference": {
+      "wer": 0.3484,
+      "cer": 0.2513,
+      "wer_nukta_folded": 0.3085,
+      "cer_nukta_folded": 0.241,
+      "normalisation": "NFC, lower-case, Unicode P*/S* removed, whitespace collapsed"
+     }
+    },
+    {
+     "clip": "CS-HI-005",
+     "kind": "real",
+     "condition": "Hindi (declared hi; planned CS-HI-009)",
+     "language_forced": "hi",
+     "duration_seconds": 111.363,
+     "transcribe_seconds": 8.14,
+     "rtf": 0.073,
+     "engine_language": "hi",
+     "timestamps": {
+      "segments": 17,
+      "empty_segments": 0,
+      "segment_start_le_end": true,
+      "segment_starts_monotonic": true,
+      "segment_overlaps": 0,
+      "max_segment_end_seconds": 110.52,
+      "within_duration": true,
+      "words": 217,
+      "words_with_timestamps": 217,
+      "word_starts_monotonic": true
+     },
+     "script": {
+      "devanagari": 0.9624,
+      "latin": 0.0376,
+      "arabic": 0.0,
+      "other": 0.0
+     },
+     "characters": 981,
+     "max_3gram_repeat": 1,
+     "max_segment_compression_ratio": 1.934,
+     "segments_no_speech_gt_0_6_and_logprob_lt_minus_1": 0,
+     "text_sha256": "1fabf22d5fd6a4ed91e6637d83fa0fa88afda8a9b016080c2011abae46b95546",
+     "footprint_lifetime_max_after_bytes": 5508320136,
+     "mlx_peak_bytes": 2194729878
+    },
+    {
+     "clip": "CS-HI-003",
+     "kind": "real",
+     "condition": "Hinglish (declared mixed; planned CS-HG-009)",
+     "language_forced": "hi",
+     "duration_seconds": 78.275,
+     "transcribe_seconds": 12.53,
+     "rtf": 0.16,
+     "engine_language": "hi",
+     "timestamps": {
+      "segments": 16,
+      "empty_segments": 0,
+      "segment_start_le_end": true,
+      "segment_starts_monotonic": true,
+      "segment_overlaps": 0,
+      "max_segment_end_seconds": 76.78,
+      "within_duration": true,
+      "words": 206,
+      "words_with_timestamps": 206,
+      "word_starts_monotonic": true
+     },
+     "script": {
+      "devanagari": 0.6891,
+      "latin": 0.3109,
+      "arabic": 0.0,
+      "other": 0.0
+     },
+     "characters": 1041,
+     "max_3gram_repeat": 2,
+     "max_segment_compression_ratio": 1.748,
+     "segments_no_speech_gt_0_6_and_logprob_lt_minus_1": 0,
+     "text_sha256": "adec49ab7b0e7db4eecad470c9d88814652c584f135ced3f8659032ee52b3aa8",
+     "footprint_lifetime_max_after_bytes": 6171659288,
+     "mlx_peak_bytes": 2196893074
+    },
+    {
+     "clip": "CS-HI-004",
+     "kind": "real",
+     "condition": "English (declared en; planned CS-EN-009)",
+     "language_forced": "en",
+     "duration_seconds": 68.522,
+     "transcribe_seconds": 2.89,
+     "rtf": 0.042,
+     "engine_language": "en",
+     "timestamps": {
+      "segments": 14,
+      "empty_segments": 0,
+      "segment_start_le_end": true,
+      "segment_starts_monotonic": true,
+      "segment_overlaps": 0,
+      "max_segment_end_seconds": 68.3,
+      "within_duration": true,
+      "words": 233,
+      "words_with_timestamps": 233,
+      "word_starts_monotonic": true
+     },
+     "script": {
+      "devanagari": 0.0,
+      "latin": 1.0,
+      "arabic": 0.0,
+      "other": 0.0
+     },
+     "characters": 1280,
+     "max_3gram_repeat": 1,
+     "max_segment_compression_ratio": 1.238,
+     "segments_no_speech_gt_0_6_and_logprob_lt_minus_1": 0,
+     "text_sha256": "58ac93d23d339db83e6e8db59a3fc582f2a225decd758330b9f6b579108e7bee",
+     "footprint_lifetime_max_after_bytes": 6498143376,
+     "mlx_peak_bytes": 2192534518
+    }
+   ]
+  }
+ },
+ "failures": {},
+ "clips": [
+  {
+   "id": "TIMING-180S",
+   "kind": "derived",
+   "language": "hi",
+   "condition": "Hindi + Hinglish timing clip (CS-HI-005 + first 68.637 s of CS-HI-003)",
+   "duration_seconds": 180.0
+  },
+  {
+   "id": "SYN-HI-LEKHA",
+   "kind": "synthetic",
+   "language": "hi",
+   "condition": "Hindi, synthetic (macOS Lekha)",
+   "duration_seconds": 123.307,
+   "sha256": "1d55c43ee7ad4207106a57d77b2a7df34f12c03a4d0f9ca31517a4b13442a815"
+  },
+  {
+   "id": "CS-HI-005",
+   "kind": "real",
+   "language": "hi",
+   "condition": "Hindi (declared hi; planned CS-HI-009)",
+   "duration_seconds": 111.363,
+   "original_sha256": "fc41c1604e09b604346d66c3c358cd7d08b6c025d6d896f105c8bfe9bc78c4e0"
+  },
+  {
+   "id": "CS-HI-003",
+   "kind": "real",
+   "language": "hi",
+   "condition": "Hinglish (declared mixed; planned CS-HG-009)",
+   "duration_seconds": 78.275,
+   "original_sha256": "2467eba51b314690ae1368a118a26d428ee6dc4ec700c66d6def961e91f09d5d"
+  },
+  {
+   "id": "CS-HI-004",
+   "kind": "real",
+   "language": "en",
+   "condition": "English (declared en; planned CS-EN-009)",
+   "duration_seconds": 68.522,
+   "original_sha256": "641fdeaa312ced39c512f9f37681f57d3b63c0cc4eb290009c96b647f5d7dd9b"
+  }
+ ],
+ "engine_agreement_cer": [
+  {
+   "clip": "TIMING-180S",
+   "a": "fw-large-v3-int8",
+   "b": "fw-large-v3-turbo-int8",
+   "cer_a_vs_b": 0.1306
+  },
+  {
+   "clip": "SYN-HI-LEKHA",
+   "a": "fw-large-v3-int8",
+   "b": "fw-large-v3-turbo-int8",
+   "cer_a_vs_b": 0.5518
+  },
+  {
+   "clip": "CS-HI-005",
+   "a": "fw-large-v3-int8",
+   "b": "fw-large-v3-turbo-int8",
+   "cer_a_vs_b": 0.0701
+  },
+  {
+   "clip": "CS-HI-003",
+   "a": "fw-large-v3-int8",
+   "b": "fw-large-v3-turbo-int8",
+   "cer_a_vs_b": 0.3286
+  },
+  {
+   "clip": "CS-HI-004",
+   "a": "fw-large-v3-int8",
+   "b": "fw-large-v3-turbo-int8",
+   "cer_a_vs_b": 0.0071
+  },
+  {
+   "clip": "TIMING-180S",
+   "a": "fw-large-v3-int8",
+   "b": "mlx-large-v3-turbo",
+   "cer_a_vs_b": 0.1069
+  },
+  {
+   "clip": "SYN-HI-LEKHA",
+   "a": "fw-large-v3-int8",
+   "b": "mlx-large-v3-turbo",
+   "cer_a_vs_b": 0.4644
+  },
+  {
+   "clip": "CS-HI-005",
+   "a": "fw-large-v3-int8",
+   "b": "mlx-large-v3-turbo",
+   "cer_a_vs_b": 0.068
+  },
+  {
+   "clip": "CS-HI-003",
+   "a": "fw-large-v3-int8",
+   "b": "mlx-large-v3-turbo",
+   "cer_a_vs_b": 0.2041
+  },
+  {
+   "clip": "CS-HI-004",
+   "a": "fw-large-v3-int8",
+   "b": "mlx-large-v3-turbo",
+   "cer_a_vs_b": 0.0118
+  },
+  {
+   "clip": "TIMING-180S",
+   "a": "fw-large-v3-turbo-int8",
+   "b": "mlx-large-v3-turbo",
+   "cer_a_vs_b": 0.1207
+  },
+  {
+   "clip": "SYN-HI-LEKHA",
+   "a": "fw-large-v3-turbo-int8",
+   "b": "mlx-large-v3-turbo",
+   "cer_a_vs_b": 0.2148
+  },
+  {
+   "clip": "CS-HI-005",
+   "a": "fw-large-v3-turbo-int8",
+   "b": "mlx-large-v3-turbo",
+   "cer_a_vs_b": 0.0102
+  },
+  {
+   "clip": "CS-HI-003",
+   "a": "fw-large-v3-turbo-int8",
+   "b": "mlx-large-v3-turbo",
+   "cer_a_vs_b": 0.5095
+  },
+  {
+   "clip": "CS-HI-004",
+   "a": "fw-large-v3-turbo-int8",
+   "b": "mlx-large-v3-turbo",
+   "cer_a_vs_b": 0.0047
+  }
+ ]
+}

@@ -1,5 +1,10 @@
-# CaseSync Backend Dependencies
-# Python 3.10+
+# CaseSync Backend Dependencies (direct runtime dependencies only)
+# Python 3.11 (Docker and CI: 3.11.18)
+#
+# Install with the committed version lock:
+#   pip install -r requirements.txt -c constraints.txt
+# constraints.txt fixes the exact version of every package, including
+# dependencies of these; change versions there (see its header).
 
 # Web Framework
 fastapi>=0.104.0
@@ -19,18 +24,22 @@ python-multipart>=0.0.6
 
 # PDF Generation
 # Hindi text needs shaping: ReportLab does it through uharfbuzz (HarfBuzz).
-# Verified with reportlab 4.5.0 and uharfbuzz 0.57.0. Fonts are bundled in
-# services/fonts/.
-reportlab>=4.5.0
-uharfbuzz>=0.50,<1.0
+# Fonts are bundled in services/fonts/.
+# EXACT pins: services/pdf_layout_compat.py patches private ReportLab
+# internals (cluster-safe line breaking, ToUnicode) and refuses to run with
+# any other version. Re-validate the hooks before changing either pin
+# (docs/architecture/pdf_layout_compat.md).
+reportlab==4.5.0
+uharfbuzz==0.57.0
 
-# Speech-to-Text API
-deepgram-sdk>=3.2.0
+# Speech-to-Text API (Deepgram): services/asr/deepgram.py calls the REST
+# API directly with aiohttp; the Deepgram SDK is not used.
 aiohttp>=3.9.0
 
 # NER (Named Entity Recognition)
 transformers>=4.35.0
 torch>=2.0.0
+rapidfuzz>=3.0  # C11 evidence verification: fuzzy re-anchoring of spans
 
 # Development
 python-dotenv>=1.0.0

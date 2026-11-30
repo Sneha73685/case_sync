@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import TranscriptPanel, { AUTHOR_LABEL_MAX_LENGTH, CORRECTION_REASON_MAX_LENGTH } from "./TranscriptPanel";
 import { getTranscriptVersions, updateTranscript } from "../api/api";
+import { localDisplay } from "../test/timezone";
 
 vi.mock("../api/api", () => ({
   getTranscriptVersions: vi.fn(),
@@ -11,7 +12,7 @@ vi.mock("../api/api", () => ({
 }));
 
 const CASE_ID = "11111111-2222-3333-4444-555555555555";
-const STAMP = "2026-11-17T10:00:00";
+const STAMP = "2026-11-17T10:00:00Z"; // API contract: ISO 8601 UTC with "Z"
 
 const version = (number, overrides = {}) => ({
   id: `t${number}`,
@@ -156,6 +157,20 @@ describe("version history", () => {
 
     expect(getTranscriptVersions).toHaveBeenCalledTimes(1);
     expect(getTranscriptVersions).toHaveBeenCalledWith(CASE_ID);
+  });
+
+  it("shows when each version was saved, in the viewer's timezone", async () => {
+    vi.mocked(getTranscriptVersions).mockResolvedValue(
+      // version 2 carries a legacy value without an offset: it is UTC too
+      history(version(1), version(2, { created_at: "2026-11-17T12:30:00" })),
+    );
+    const { user } = renderPanel({ initial: version(2) });
+    await user.click(screen.getByRole("button", { name: "Show version history" }));
+
+    const items = within(await screen.findByRole("list", { name: "Transcript versions" })).getAllByRole("listitem");
+    expect(items[0].textContent).toContain(`Saved: ${localDisplay(2026, 11, 17, 10, 0)}`);
+    expect(items[1].textContent).toContain(`Saved: ${localDisplay(2026, 11, 17, 12, 30)}`);
+    expect(items.map((item) => item.textContent).join(" ")).not.toContain("2026-11-17T");
   });
 
   it("shows every version oldest first, marking only the current one", async () => {

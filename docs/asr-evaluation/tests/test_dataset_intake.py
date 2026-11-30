@@ -115,6 +115,8 @@ class Dataset:
         (by default, every recording ID present in incoming/)."""
         options.setdefault("consent_status", "granted_local")
         options.setdefault("only", self.recording_ids())
+        # Formal acceptance requires a real device (dataset spec 1.1)
+        options.setdefault("recording_device", "synthetic generator")
         return self.run(**options)
 
     def stage(self, **options):
@@ -212,6 +214,7 @@ def test_valid_m4a_is_converted_and_registered(ds, tone):
         "entity_annotation_filename": "CS-HI-001.entities.json",
         "annotation_status": "pending",
         "consent_status": "granted_local",
+        "cohort": "core",
     }]
     assert ds.audio_files() == ["normalized/CS-HI-001.wav", "original/CS-HI-001.m4a"]
     assert not (ds.root / intake.DIR_WORK).exists()
@@ -231,15 +234,23 @@ def test_valid_wav_is_accepted_with_original_metadata(ds, tone):
     assert _sha(ds.original("CS-EN-002.wav")) != _sha(ds.normalized("CS-EN-002"))
 
 
-def test_missing_device_is_registered_as_a_placeholder_with_a_warning(ds, tone):
+@pytest.mark.parametrize("device", [None, "", "unknown", "Pending", "TBD", "<device>"])
+def test_formal_acceptance_refuses_a_missing_or_placeholder_device(ds, tone, device):
+    """Dataset spec 1.1: an unconfirmed device is never registered."""
     ds.add("CS-HG-003.flac", tone(".flac", 46, 500))
-    report = ds.accept(consent_status="granted_local_and_external")
-    result = result_for(report, "CS-HG-003.flac")
-    assert result.status == intake.ACCEPTED
-    assert len(result.warnings) == 1 and "recording_device" in result.warnings[0]
-    row = ds.rows()[0]
-    assert row["recording_device"] == "unknown"
-    assert row["consent_status"] == "granted_local_and_external"
+    before = _snapshot(ds.root)
+    with pytest.raises(intake.IntakeSetupError, match="--recording-device"):
+        ds.accept(consent_status="granted_local_and_external", recording_device=device)
+    assert _snapshot(ds.root) == before
+    assert not (ds.root / "manifest.csv").exists()
+
+
+def test_staging_without_a_device_reports_it_as_unknown_with_a_warning(ds, tone):
+    ds.add("CS-HG-003.flac", tone(".flac", 46, 500))
+    result = result_for(ds.stage(), "CS-HG-003.flac")
+    assert result.status == intake.STAGED
+    assert result.details["recording_device"] == "unknown"
+    assert any("recording_device" in w for w in result.warnings)
 
 
 def test_registered_rows_satisfy_the_dataset_validator(ds, tone):
@@ -274,9 +285,11 @@ def test_invalid_filename_is_rejected(ds, tone, name):
 
 
 def test_unknown_recording_id_is_rejected(ds, tone):
-    ds.add("CS-HI-009.m4a", tone())  # well-formed, but not in the coverage matrix
-    assert_rejected(ds, ds.accept(), "CS-HI-009.m4a", "UNKNOWN_RECORDING_ID")
-    assert_rejected(ds, ds.stage(), "CS-HI-009.m4a", "UNKNOWN_RECORDING_ID")
+    # Well-formed, but not in the coverage matrix (CS-HI-009 is now planned as a
+    # supplemental recording, so an unplanned supplemental number is used).
+    ds.add("CS-HI-099.m4a", tone())
+    assert_rejected(ds, ds.accept(), "CS-HI-099.m4a", "UNKNOWN_RECORDING_ID")
+    assert_rejected(ds, ds.stage(), "CS-HI-099.m4a", "UNKNOWN_RECORDING_ID")
 
 
 @pytest.mark.parametrize("name", ["CS-HI-001.txt", "CS-HI-001.pdf", "CS-HI-001", "notes.docx"])
@@ -540,7 +553,8 @@ def test_manifest_update_appends_and_preserves_existing_bytes(ds, tone):
     assert b'"Android phone, built-in recorder"' in first
 
     # The owner completes a field by hand; the edit must survive later runs.
-    edited = first.replace(b",pending,granted_local\n", b",transcribed,granted_local\n")
+    edited = first.replace(b",pending,granted_local,core\n",
+                           b",transcribed,granted_local,core\n")
     assert edited != first
     (ds.root / "manifest.csv").write_bytes(edited)
 
@@ -746,7 +760,8 @@ def test_unusable_manifest_stops_the_run_before_anything_is_written(ds, tone, ca
     (ds.root / "manifest.csv").write_text("recording_id,language\nCS-HI-001,hi\n",
                                           encoding="utf-8")
     before = _snapshot(ds.root)
-    for extra in (["--dry-run"], ["--consent-status", "granted_local", "--only", "CS-HI-001"],
+    for extra in (["--dry-run"], ["--consent-status", "granted_local", "--only", "CS-HI-001",
+                                  "--recording-device", "synthetic generator"],
                   ["--pending-staging-dir", str(ds.staging)]):
         assert intake.main([str(ds.root), *extra]) == 2
         assert "manifest.csv" in capsys.readouterr().err
@@ -781,7 +796,12 @@ def test_cli_exit_codes_and_reports(ds, tone, tmp_path, monkeypatch, capsys):
     assert saved["summary"] == {
         "accepted": 1, "staged": 0, "would_accept": 0, "would_stage": 0,
         "checks_passed": 0, "already_registered": 0, "already_staged": 0,
-        "rejected": 0, "recordings_in_manifest": 1}
+        "rejected": 0, "recordings_in_manifest": 1,
+        "by_cohort": {
+            "core": {"accepted": 1, "staged": 0, "would_accept": 0, "would_stage": 0,
+                     "checked": 0},
+            "supplemental": {"accepted": 0, "staged": 0, "would_accept": 0,
+                             "would_stage": 0, "checked": 0}}}
     assert ds.rows()[0]["recording_device"] == "Laptop, voice memo app"
 
     # Dry run through the environment variable: nothing new, still exit 0.
@@ -823,7 +843,8 @@ def test_real_process_killed_during_conversion_can_be_recovered(ds, tone, tmp_pa
     env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     process = subprocess.Popen(
         [sys.executable, str(TOOL_DIR / "dataset_intake.py"), str(ds.root),
-         "--consent-status", "granted_local", "--only", "CS-HI-001"],
+         "--consent-status", "granted_local", "--only", "CS-HI-001",
+         "--recording-device", "synthetic generator"],
         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for _ in range(200):
@@ -864,6 +885,11 @@ def _manifest_ids(ds) -> list:
 
 
 def _cli(ds, *args) -> list:
+    """Command line for the dataset. Like Dataset.accept, formal acceptance gets
+    a synthetic device unless the test passes its own (dataset spec 1.1)."""
+    args = list(args)
+    if any(a in intake.spec.CONSENT_ACCEPTED for a in args) and "--recording-device" not in args:
+        args += ["--recording-device", "synthetic generator"]
     return [str(ds.root), *args]
 
 
@@ -964,6 +990,7 @@ def test_h1_overlapping_first_time_processes_keep_every_row(ds, tone):
     for rid, frequency in sources.items():
         ds.add(f"{rid}.m4a", tone(".m4a", 46, frequency))
     command = [sys.executable, "-B", str(TOOL_DIR / "dataset_intake.py"), str(ds.root),
+               "--recording-device", "synthetic generator",
                "--consent-status", "granted_local", "--only"]
     pending = set(sources)
     for _attempt in range(40):
@@ -1212,7 +1239,10 @@ def test_m3_cli_reports_staged_files_separately_from_accepted(ds, tone, capsys):
 @pytest.mark.parametrize("consent, device_arg, device", [
     ("granted_local", ["--recording-device", "Android phone, built-in recorder"],
      "Android phone, built-in recorder"),
-    ("granted_local_and_external", [], "unknown"),
+    # A missing device is refused for formal acceptance (see
+    # test_formal_acceptance_refuses_a_missing_or_placeholder_device)
+    ("granted_local_and_external", ["--recording-device", "Laptop, voice memo app"],
+     "Laptop, voice memo app"),
 ])
 def test_m2_accepted_recordings_report_consent_and_device(ds, tone, capsys, consent,
                                                           device_arg, device):
@@ -1841,3 +1871,279 @@ def test_f2_missing_and_registered_ids_are_distinguished_in_other_modes(ds, tone
         assert report.exit_code == 1
     assert ds.staged_files() == []
     assert _manifest_ids(ds) == ["CS-HI-001"]
+
+
+# ---------------------------------------------------------------------------
+# Cohorts, pending metadata and pilot protection (dataset spec 1.1)
+# ---------------------------------------------------------------------------
+
+# The eight core rows exactly as they were before the supplemental cohort was
+# introduced (speaker, noise condition and scenario of all 24 recordings).
+ORIGINAL_CORE_ROWS = """\
+SCN-01,theft_missing_property,CS-HI-001,SPK001,quiet,CS-EN-001,SPK004,moderate_noise,CS-HG-001,SPK006,quiet
+SCN-02,lost_mobile_phone,CS-HI-002,SPK002,moderate_noise,CS-EN-002,SPK005,quiet,CS-HG-002,SPK007,moderate_noise
+SCN-03,vehicle_incident,CS-HI-003,SPK003,quiet,CS-EN-003,SPK006,moderate_noise,CS-HG-003,SPK008,quiet
+SCN-04,financial_fraud,CS-HI-004,SPK004,moderate_noise,CS-EN-004,SPK007,quiet,CS-HG-004,SPK001,moderate_noise
+SCN-05,harassment_altercation,CS-HI-005,SPK005,quiet,CS-EN-005,SPK008,moderate_noise,CS-HG-005,SPK002,quiet
+SCN-06,missing_documents,CS-HI-006,SPK006,moderate_noise,CS-EN-006,SPK001,quiet,CS-HG-006,SPK003,moderate_noise
+SCN-07,property_damage,CS-HI-007,SPK007,quiet,CS-EN-007,SPK002,moderate_noise,CS-HG-007,SPK004,quiet
+SCN-08,witness_description,CS-HI-008,SPK008,moderate_noise,CS-EN-008,SPK003,quiet,CS-HG-008,SPK005,moderate_noise
+"""
+
+MATRIX_HEADER = ("scenario_id,scenario,hindi_recording_id,hindi_speaker_id,hindi_noise_condition,"
+                 "english_recording_id,english_speaker_id,english_noise_condition,"
+                 "hinglish_recording_id,hinglish_speaker_id,hinglish_noise_condition,"
+                 "entity_categories,cohort,max_duration_seconds")
+CONFIRMED_SUPPLEMENTAL = [
+    "SCN-09,online_payment_fraud,,,,,,,CS-HG-009,PILOT-SPK-001,quiet,pending,supplemental,",
+    "SCN-10,physical_assault,,,,CS-EN-009,PILOT-SPK-001,quiet,,,,pending,supplemental,",
+    "SCN-11,mobile_snatching,CS-HI-009,PILOT-SPK-001,quiet,,,,,,,pending,supplemental,120",
+]
+
+
+def write_matrix(path: Path, supplemental=CONFIRMED_SUPPLEMENTAL, core_edit=None) -> Path:
+    core = [line + ",PERSON;INCIDENT,core," for line in ORIGINAL_CORE_ROWS.splitlines()]
+    if core_edit:
+        core = [core_edit(line) for line in core]
+    path.write_text("\n".join([MATRIX_HEADER, *core, *supplemental]) + "\n", encoding="utf-8")
+    return path
+
+
+def run_with(ds, matrix, **options):
+    return intake.run_intake(ds.root, intake.Options(**options), matrix_path=matrix)
+
+
+def accept_with(ds, matrix, only, **options):
+    options.setdefault("consent_status", "granted_local")
+    options.setdefault("recording_device", "synthetic generator")
+    return run_with(ds, matrix, only=set(only), **options)
+
+
+def test_published_matrix_preserves_every_core_assignment():
+    coverage = intake.manifests.load_coverage_matrix(intake.DEFAULT_MATRIX)
+    expected = {}
+    for line in ORIGINAL_CORE_ROWS.splitlines():
+        cells = line.split(",")
+        for offset, language in ((2, "hi"), (5, "en"), (8, "hg")):
+            expected[cells[offset]] = (language, cells[offset + 1], cells[1],
+                                       cells[offset + 2], "core", None)
+    core = {rid: (e.language, e.speaker_id, e.scenario, e.noise_condition, e.cohort,
+                  e.max_duration_seconds)
+            for rid, e in coverage.items() if e.cohort == "core"}
+    assert core == expected
+
+
+def test_published_matrix_plans_the_three_supplemental_recordings_with_pending_metadata():
+    coverage = intake.manifests.load_coverage_matrix(intake.DEFAULT_MATRIX)
+    supplemental = {rid: e for rid, e in coverage.items() if e.cohort == "supplemental"}
+    assert {rid: (e.language, e.scenario) for rid, e in supplemental.items()} == {
+        "CS-HG-009": ("hg", "online_payment_fraud"),
+        "CS-EN-009": ("en", "physical_assault"),
+        "CS-HI-009": ("hi", "mobile_snatching"),
+    }
+    for entry in supplemental.values():
+        assert entry.speaker_id == "PILOT-SPK-001"     # one identity for one person
+        assert entry.noise_condition == "pending"      # never guessed
+        assert entry.pending_fields == ["noise_condition"]
+    assert supplemental["CS-HI-009"].max_duration_seconds == 120.0
+    assert supplemental["CS-HG-009"].max_duration_seconds is None
+
+
+def test_pending_metadata_cannot_pass_formal_intake(ds, tone):
+    ds.add("CS-HG-009.m4a", tone(".m4a", 46, 610))
+    report = ds.accept(only={"CS-HG-009"})          # the published matrix: noise pending
+    assert_rejected(ds, report, "CS-HG-009.m4a", "METADATA_PENDING")
+    assert not (ds.root / "manifest.csv").exists()
+    assert ds.audio_files() == []
+    # A dry run and pilot staging still work, and say why acceptance would fail.
+    checked = result_for(ds.check(), "CS-HG-009.m4a")
+    assert checked.status == intake.CHECKED
+    assert any("pending" in w for w in checked.warnings)
+    staged = result_for(ds.stage(), "CS-HG-009.m4a")
+    assert staged.status == intake.STAGED and staged.details["cohort"] == "supplemental"
+
+
+def test_build_row_refuses_pending_metadata():
+    entry = intake.manifests.CoverageEntry("CS-HI-009", "hi", "PILOT-SPK-001",
+                                           "mobile_snatching", "pending", "supplemental")
+    with pytest.raises(intake.manifests.ManifestError, match="unconfirmed"):
+        intake.manifests.build_row(
+            validator.MANIFEST_FIELDS, entry, original_filename="CS-HI-009.m4a",
+            original_sha256="a" * 64, normalized_sha256="b" * 64, duration_seconds=60,
+            sample_rate=44100, channels=1, recording_device="synthetic generator",
+            consent_status="granted_local")
+
+
+@pytest.mark.parametrize("bad_row, message", [
+    ("SCN-09,online_payment_fraud,,,,,,,CS-HG-009,TBD,quiet,pending,supplemental,", "speaker"),
+    ("SCN-09,online_payment_fraud,,,,,,,CS-HG-009,<CONFIRM>,quiet,pending,supplemental,",
+     "speaker"),
+    ("SCN-09,online_payment_fraud,,,,,,,CS-HG-009,PILOT-SPK-001,unknown,pending,supplemental,",
+     "noise"),
+    ("SCN-09,online_payment_fraud,,,,,,,CS-HG-009,PILOT-SPK-001,quiet,pending,extra,", "cohort"),
+    ("SCN-09,online_payment_fraud,,,,,,,CS-HG-005,PILOT-SPK-001,quiet,pending,supplemental,",
+     "supplemental recording IDs start at 009"),
+    ("SCN-09,online_payment_fraud,,,,,,,CS-EN-009,PILOT-SPK-001,quiet,pending,supplemental,",
+     "not a valid ID for that language"),
+    ("SCN-09,financial_fraud,,,,,,,CS-HG-009,PILOT-SPK-001,quiet,pending,supplemental,",
+     "scenario"),
+    ("SCN-09,online_payment_fraud,,,,,,,CS-HG-009,PILOT-SPK-001,quiet,pending,supplemental,150",
+     "max_duration_seconds"),
+    ("SCN-09,online_payment_fraud,,,,CS-EN-010,PILOT-SPK-001,quiet,CS-HG-009,PILOT-SPK-001,"
+     "quiet,pending,supplemental,100", "exactly one recording"),
+])
+def test_matrix_with_invalid_or_placeholder_supplemental_metadata_is_refused(
+        ds, tone, tmp_path, bad_row, message):
+    matrix = write_matrix(tmp_path / "matrix.csv", [bad_row])
+    ds.add("CS-HI-001.m4a", tone())
+    with pytest.raises(intake.IntakeSetupError, match=message):
+        run_with(ds, matrix, dry_run=True)
+
+
+@pytest.mark.parametrize("edit, message", [
+    (lambda line: line.replace(",core,", ",supplemental,"), "scenario"),
+    (lambda line: line.replace("CS-HI-001", "CS-HI-009"), "core recording IDs"),
+    (lambda line: line.replace(",core,", ",core,100") if line.startswith("SCN-01")
+     else line, "exactly one recording"),
+    (lambda line: line.replace("SPK001", "PILOT-SPK-001", 1), "speaker"),
+])
+def test_matrix_core_rows_are_validated(ds, tone, tmp_path, edit, message):
+    matrix = write_matrix(tmp_path / "matrix.csv", core_edit=edit)
+    ds.add("CS-HI-001.m4a", tone())
+    with pytest.raises(intake.IntakeSetupError, match=message):
+        run_with(ds, matrix, dry_run=True)
+
+
+def test_matrix_duplicate_scenario_and_id_are_refused(ds, tone, tmp_path):
+    ds.add("CS-HI-001.m4a", tone())
+    twice = CONFIRMED_SUPPLEMENTAL + [
+        "SCN-12,online_payment_fraud,,,,,,,CS-HG-010,PILOT-SPK-001,quiet,pending,supplemental,"]
+    with pytest.raises(intake.IntakeSetupError, match="already has a row"):
+        run_with(ds, write_matrix(tmp_path / "a.csv", twice), dry_run=True)
+    same_id = [CONFIRMED_SUPPLEMENTAL[0],
+               "SCN-10,physical_assault,,,,,,,CS-HG-009,PILOT-SPK-001,quiet,pending,supplemental,"]
+    with pytest.raises(intake.IntakeSetupError, match="more than once"):
+        run_with(ds, write_matrix(tmp_path / "b.csv", same_id), dry_run=True)
+
+
+def test_confirmed_supplemental_recording_is_registered_with_its_cohort(ds, tone, tmp_path):
+    matrix = write_matrix(tmp_path / "matrix.csv")
+    ds.add("CS-HG-009.m4a", tone(".m4a", 60, 620))
+    report = accept_with(ds, matrix, {"CS-HG-009"})
+    result = result_for(report, "CS-HG-009.m4a")
+    assert (result.status, result.details["cohort"]) == (intake.ACCEPTED, "supplemental")
+    (row,) = ds.rows()
+    assert (row["cohort"], row["speaker_id"], row["scenario"], row["noise_condition"]) == (
+        "supplemental", "PILOT-SPK-001", "online_payment_fraud", "quiet")
+
+
+def test_documented_111_second_exception_is_accepted(ds, tone, tmp_path):
+    matrix = write_matrix(tmp_path / "matrix.csv")
+    ds.add("CS-HI-009.m4a", tone(".m4a", 111.363, 630))
+    report = accept_with(ds, matrix, {"CS-HI-009"})
+    assert result_for(report, "CS-HI-009.m4a").status == intake.ACCEPTED
+    assert abs(float(ds.rows()[0]["duration_seconds"]) - 111.363) < 0.1
+
+
+def test_supplemental_above_target_without_an_exception_is_rejected(ds, tone, tmp_path):
+    matrix = write_matrix(tmp_path / "matrix.csv")
+    ds.add("CS-EN-009.m4a", tone(".m4a", 100, 640))
+    report = accept_with(ds, matrix, {"CS-EN-009"})
+    assert_rejected(ds, report, "CS-EN-009.m4a", "DURATION_TOO_LONG")
+
+
+@pytest.mark.parametrize("max_duration", [None, 150.0])
+def test_supplemental_above_120_seconds_is_always_rejected(ds, tone, tmp_path, max_duration):
+    matrix = write_matrix(tmp_path / "matrix.csv")
+    ds.add("CS-HI-009.m4a", tone(".m4a", 121, 650))
+    options = {} if max_duration is None else {"max_duration": max_duration}
+    report = accept_with(ds, matrix, {"CS-HI-009"}, **options)
+    assert_rejected(ds, report, "CS-HI-009.m4a", "DURATION_TOO_LONG")
+
+
+def test_core_duration_limits_are_unchanged_by_the_supplemental_maximum(ds, tone, tmp_path):
+    matrix = write_matrix(tmp_path / "matrix.csv")
+    ds.add("CS-HI-001.m4a", tone(".m4a", 100, 660))
+    assert_rejected(ds, accept_with(ds, matrix, {"CS-HI-001"}), "CS-HI-001.m4a",
+                    "DURATION_TOO_LONG")
+    report = accept_with(ds, matrix, {"CS-HI-001"}, max_duration=150)
+    assert result_for(report, "CS-HI-001.m4a").status == intake.ACCEPTED
+
+
+def _registry_for(tmp_path, sources) -> Path:
+    path = tmp_path / "pilots.csv"
+    lines = [",".join(validator.PILOT_REGISTRY_FIELDS)]
+    for rid, source in sources.items():
+        lines.append(f"{rid},PILOT-SPK-001,pilot,{rid}.m4a,{_sha(source)},,,synthetic pilot")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_pilot_audio_cannot_be_accepted_as_a_core_recording(ds, tone, tmp_path):
+    pilot_audio = ds.add("CS-HI-001.m4a", tone(".m4a", 56, 700))
+    registry = _registry_for(tmp_path, {"CS-HI-001": pilot_audio})
+    before = _snapshot(ds.root)
+    report = ds.accept(only={"CS-HI-001"}, pilot_registry=registry)
+    assert_rejected(ds, report, "CS-HI-001.m4a", "PILOT_RECORDING")
+    assert _snapshot(ds.root) == before                    # nothing written at all
+    assert_rejected(ds, ds.check(pilot_registry=registry), "CS-HI-001.m4a", "PILOT_RECORDING")
+
+
+def test_pilot_audio_under_another_id_is_still_refused(ds, tone, tmp_path):
+    pilot_audio = tone(".m4a", 56, 700)
+    ds.add("CS-EN-003.m4a", pilot_audio)
+    registry = _registry_for(tmp_path, {"CS-HI-001": pilot_audio})
+    report = ds.accept(only={"CS-EN-003"}, pilot_registry=registry)
+    assert_rejected(ds, report, "CS-EN-003.m4a", "PILOT_RECORDING")
+
+
+def test_pilot_audio_may_still_be_staged_for_pilot_work(ds, tone, tmp_path):
+    pilot_audio = ds.add("CS-HI-001.m4a", tone(".m4a", 56, 700))
+    registry = _registry_for(tmp_path, {"CS-HI-001": pilot_audio})
+    result = result_for(ds.stage(pilot_registry=registry), "CS-HI-001.m4a")
+    assert result.status == intake.STAGED
+    assert any("pilot recording" in w for w in result.warnings)
+    assert not (ds.root / "manifest.csv").exists()
+
+
+def test_a_genuine_core_recording_with_a_pilot_id_is_accepted(ds, tone, tmp_path):
+    registry = _registry_for(tmp_path, {"CS-HI-001": tone(".m4a", 56, 700)})
+    ds.add("CS-HI-001.m4a", tone(".m4a", 46, 710))       # different audio
+    report = ds.accept(only={"CS-HI-001"}, pilot_registry=registry)
+    assert result_for(report, "CS-HI-001.m4a").status == intake.ACCEPTED
+
+
+def test_missing_pilot_registry_stops_every_run(ds, tone, tmp_path):
+    ds.add("CS-HI-001.m4a", tone())
+    for run in (ds.accept, ds.check, ds.stage):
+        with pytest.raises(intake.IntakeSetupError, match="pilot"):
+            run(pilot_registry=tmp_path / "missing.csv")
+    assert not (ds.root / "manifest.csv").exists() and ds.staged_files() == []
+
+
+def test_intake_report_counts_each_cohort_separately(ds, tone, tmp_path):
+    matrix = write_matrix(tmp_path / "matrix.csv")
+    ds.add("CS-HI-001.m4a", tone(".m4a", 46, 720))
+    ds.add("CS-HG-009.m4a", tone(".m4a", 60, 730))
+    report = accept_with(ds, matrix, {"CS-HI-001", "CS-HG-009"})
+    summary = report.to_dict()["summary"]
+    assert summary["accepted"] == 2
+    assert summary["by_cohort"]["core"]["accepted"] == 1
+    assert summary["by_cohort"]["supplemental"]["accepted"] == 1
+    assert {row["recording_id"]: row["cohort"] for row in ds.rows()} == {
+        "CS-HI-001": "core", "CS-HG-009": "supplemental"}
+    assert "cohort: supplemental" in report.to_text()
+
+
+def test_registered_core_and_supplemental_rows_satisfy_the_validator(ds, tone, tmp_path):
+    matrix = write_matrix(tmp_path / "matrix.csv")
+    ds.add("CS-HI-001.m4a", tone(".m4a", 46, 740))
+    ds.add("CS-HI-009.m4a", tone(".m4a", 111.363, 750))
+    assert accept_with(ds, matrix, {"CS-HI-001", "CS-HI-009"}).exit_code == 0
+    shutil.rmtree(ds.incoming)
+    report = validator.validate_dataset(ds.root, allow_in_progress=True)
+    # Only in-progress findings (no references yet); nothing about cohorts.
+    assert not {"INVALID_COHORT", "INVALID_SCENARIO", "INVALID_SPEAKER_ID",
+                "DURATION_EXCEEDS_MAXIMUM", "PILOT_RECORDING",
+                "SUPPLEMENTAL_SCENARIO_REPEAT"} & report.codes()
+    assert report.cohorts == {"core": ["CS-HI-001"], "supplemental": ["CS-HI-009"]}

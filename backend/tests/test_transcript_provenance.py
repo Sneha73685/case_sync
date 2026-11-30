@@ -26,8 +26,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from migration_support import (
-    APP_TABLES, BACKEND_DIR, BASELINE, PEOPLE_TRIGGERS, PROVENANCE, TRANSCRIPT_VERSIONS,
-    config, connect, objects, revision, schema, without_version_table,
+    APP_TABLES, BACKEND_DIR, BASELINE, INTAKE_TRIGGERS, SEGMENT_TRIGGERS, OFFICER_TRIGGERS, PEOPLE_TRIGGERS, PROVENANCE, TRANSCRIPT_VERSIONS,
+    REVIEW_TRIGGERS,
+    config, connect, grant_deletion_permit, objects, revision, schema, without_version_table,
 )
 
 NOW = "2026-01-01 00:00:00"
@@ -56,16 +57,29 @@ def _unquoted(ddl):
     return re.sub(r'^CREATE TABLE "(\w+)"', r"CREATE TABLE \1", ddl)
 
 
-# Added to fir_drafts by 0006_rejection_attribution and 0007_rejection_reason
-# with ALTER TABLE ... ADD COLUMN, which SQLite writes into the table's DDL
-# without create_all's line breaks.
-ADDED_COLUMN_DDL = ", rejected_by VARCHAR(255), rejection_reason TEXT, \n\tPRIMARY KEY (id)"
+# Added to fir_drafts by 0006_rejection_attribution, 0007_rejection_reason
+# and 0008_approval_time (and 0009_officer_auth) with ALTER TABLE ... ADD
+# COLUMN, which SQLite writes into the table's DDL without create_all's line
+# breaks.
+ADDED_COLUMN_DDL = (", rejected_by VARCHAR(255), rejection_reason TEXT, approved_at DATETIME, "
+                    "reviewed_by_officer_id UUID, approved_by_officer_id UUID, "
+                    "rejected_by_officer_id UUID, \n\tPRIMARY KEY (id)")
+
+
+# The entities column 0013_extractor_version adds, as SQLite and as create_all() write it
+ENTITY_ADDED_COLUMN_DDL = (" DATETIME, extractor_version VARCHAR(32), \n\tPRIMARY KEY (id)",
+                           " DATETIME, \n\textractor_version VARCHAR(32), \n\tPRIMARY KEY (id)")
 
 
 def _as_created(ddl):
-    """DDL with the columns 0006 and 0007 added spaced as create_all() writes them; nothing else changes."""
+    """DDL with the columns 0006-0009 and 0013 added spaced as create_all() writes them; nothing else changes."""
+    ddl = ddl.replace(*ENTITY_ADDED_COLUMN_DDL)
     return ddl.replace(ADDED_COLUMN_DDL, ", \n\trejected_by VARCHAR(255), "
-                                         "\n\trejection_reason TEXT, \n\tPRIMARY KEY (id)")
+                                         "\n\trejection_reason TEXT, "
+                                         "\n\tapproved_at DATETIME, "
+                                         "\n\treviewed_by_officer_id UUID, "
+                                         "\n\tapproved_by_officer_id UUID, "
+                                         "\n\trejected_by_officer_id UUID, \n\tPRIMARY KEY (id)")
 
 
 def _rows(path, table):
@@ -250,6 +264,7 @@ def test_entities_table_has_the_approved_columns_and_constraints(head):
         ("updated_at", "DATETIME", False),
         ("source_transcript_id", "NUMERIC", True),
         ("extracted_at", "DATETIME", True),
+        ("extractor_version", "VARCHAR(32)", True),  # 0013_extractor_version
     ]
     assert table["foreign_keys"] == [
         (("case_id",), "cases", ("id",), "CASCADE"),
@@ -267,7 +282,8 @@ def test_entities_table_has_the_approved_columns_and_constraints(head):
 def test_fir_drafts_table_has_the_approved_columns_and_constraints(at_0003):
     # Revision 0003's table. Later revisions add columns (0006: rejected_by,
     # tested in test_rejection_attribution_migration.py; 0007: rejection_reason,
-    # tested in test_rejection_reason_migration.py).
+    # tested in test_rejection_reason_migration.py; 0008: approved_at, tested in
+    # test_approval_time_migration.py).
     table = schema(at_0003)["tables"]["fir_drafts"]
 
     assert [(c[0], c[1], c[2]) for c in table["columns"]] == [
@@ -539,7 +555,8 @@ def test_a_referenced_transcript_version_cannot_be_deleted(conn, table):
     """
     Version 2 of case A has no later correction, so only the provenance
     reference can be what stops its deletion; once the reference is gone the
-    same delete succeeds.
+    same delete succeeds. Both deletes run under case A's deletion permit
+    (0012_transcript_segments), so the version guard is not what is tested.
     """
     info = conn.info
     if table == "entities":
@@ -551,6 +568,7 @@ def test_a_referenced_transcript_version_cannot_be_deleted(conn, table):
                      {"source": info["a2"], "id": info["draft_a"]})
     conn.commit()
 
+    grant_deletion_permit(conn, info["a"])
     message = _rejected(conn, "DELETE FROM transcripts WHERE id = :id", {"id": info["a2"]})
 
     assert "FOREIGN KEY constraint failed" in message
@@ -560,6 +578,7 @@ def test_a_referenced_transcript_version_cannot_be_deleted(conn, table):
     assert _provenance(conn, table, row_id)[0] == info["a2"]
 
     conn.execute(text(f"DELETE FROM {table} WHERE id = :id"), {"id": row_id})
+    grant_deletion_permit(conn, info["a"])
     conn.execute(text("DELETE FROM transcripts WHERE id = :id"), {"id": info["a2"]})
     conn.commit()
     assert conn.execute(text("SELECT COUNT(*) FROM transcripts WHERE id = :id"),
@@ -724,7 +743,7 @@ def test_model_schema_matches_the_migrated_schema(head, tmp_path):
     assert set(migrated["objects"]) == set(modelled["objects"])
     for key in (("table", "entities"), ("table", "fir_drafts"), ("index", "uq_transcripts_case_id_id")):
         # exact DDL, apart from the quotes SQLite puts round a renamed table
-        # and the spacing ALTER TABLE ... ADD COLUMN writes (0006, 0007)
+        # and the spacing ALTER TABLE ... ADD COLUMN writes (0006-0008)
         assert _as_created(_unquoted(migrated["objects"][key])) == modelled["objects"][key], key
 
 
@@ -789,7 +808,8 @@ def test_provenance_relationships_are_one_directional_many_to_one():
     # no reverse collection: Transcript does not point at entities or drafts
     targets = {relation.mapper.class_ for relation in Transcript.__mapper__.relationships}
     assert Entity not in targets and FIRDraft not in targets
-    assert {relation.key for relation in Transcript.__mapper__.relationships} == {"case", "parent"}
+    # (segments, 0012_transcript_segments: the version's own timed segments)
+    assert {relation.key for relation in Transcript.__mapper__.relationships} == {"case", "parent", "segments"}
 
 
 class _Statements:
@@ -949,7 +969,7 @@ def test_deleting_a_case_with_provenance_removes_it_and_nothing_else(orm):
     assert _case_rows(orm, kept) == kept_before
     assert orm.execute(text("PRAGMA foreign_key_check")).fetchall() == []
     assert {row[0] for row in orm.execute(text(
-        "SELECT name FROM sqlite_master WHERE type = 'trigger'"))} == TRIGGERS | PEOPLE_TRIGGERS
+        "SELECT name FROM sqlite_master WHERE type = 'trigger'"))} == TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS | SEGMENT_TRIGGERS | REVIEW_TRIGGERS
 
     # Provenance was never set to NULL on the way: the session issued no
     # UPDATE at all, and deleted the referring rows before the versions.
@@ -984,7 +1004,8 @@ def test_deleting_one_referenced_version_through_the_model_is_refused(orm, carri
     """
     Version 2 is the newest, so no later correction protects it: only the
     provenance reference does. The refusal must come from that foreign key,
-    not from the session first setting the reference to NULL.
+    not from the session first setting the reference to NULL. The case's
+    deletion permit is granted, so the version guard (0012) is not what refuses.
     """
     from models.models import Transcript
 
@@ -993,6 +1014,7 @@ def test_deleting_one_referenced_version_through_the_model_is_refused(orm, carri
                         draft_source=2 if carrier == "draft" else None)
     before = _case_rows(orm, case_id)
     orm.expire_all()
+    grant_deletion_permit(orm, case_id)
 
     statements = orm.info["statements"]
     statements.log.clear()

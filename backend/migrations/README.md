@@ -15,6 +15,10 @@ local `alembic/` folder would shadow the installed Alembic package.
 | `versions/0005_case_people.py` | Adds `case_people` and `case_person_roles`: extracted and officer-added people, officer-assigned roles and confirmation against a transcript version (Phase 2.3). SQLite only |
 | `versions/0006_rejection_attribution.py` | Adds nullable `fir_drafts.rejected_by`: the officer named in the most recent rejection, recorded separately from the reviewer. SQLite only |
 | `versions/0007_rejection_reason.py` | Adds nullable `fir_drafts.rejection_reason`: the reason given with the most recent rejection, stored separately from `officer_notes`. SQLite only |
+| `versions/0008_approval_time.py` | Adds nullable `fir_drafts.approved_at`: the server time (UTC) at which a draft was approved. SQLite only |
+| `versions/0009_officer_auth.py` | Adds `officers` and `officer_sessions` (officer sign-in, C5) and the nullable authenticated-officer columns of `fir_drafts`. SQLite only |
+| `versions/0010_processing_status.py` | Adds four nullable processing columns to `cases` (C6, background processing): status, error code, time of the latest change, attempts. SQLite only |
+| `versions/0011_upload_intake.py` | Adds five nullable upload intake columns to `cases` (C7, hardened upload intake): declared language, recording consent time and officer, SHA-256 and duration of the original upload; two officer-reference triggers. SQLite only |
 
 Run every command from `backend/`. The database URL and the `.env` file are
 both resolved relative to the working directory, so a command run from
@@ -24,14 +28,28 @@ anywhere else would act on a different (new, empty) database.
 
 - Revisions `0001_baseline`, `0002_transcript_versions`,
   `0003_transcript_provenance`, `0004_case_registration`, `0005_case_people`,
-  `0006_rejection_attribution` and `0007_rejection_reason` exist and are tested
+  `0006_rejection_attribution`, `0007_rejection_reason`,
+  `0008_approval_time`, `0009_officer_auth`, `0010_processing_status` and
+  `0011_upload_intake` exist and are tested
   (`tests/test_migrations.py`, `tests/test_transcript_versions.py`,
   `tests/test_transcript_provenance.py`,
   `tests/test_case_registration_migration.py`,
   `tests/test_case_people_migration.py`,
   `tests/test_rejection_attribution_migration.py`,
-  `tests/test_rejection_reason_migration.py`), on disposable databases only.
-- **`backend/casesync.db` is at `0007_rejection_reason` (head).** It was
+  `tests/test_rejection_reason_migration.py`,
+  `tests/test_approval_time_migration.py`,
+  `tests/test_officer_auth_migration.py`,
+  `tests/test_processing_status_migration.py`,
+  `tests/test_upload_intake_migration.py`), on disposable databases only.
+- **`backend/casesync.db` was last recorded at `0008_approval_time`; the
+  head is now `0011_upload_intake`.** The application refuses to start
+  on it until it is upgraded with `adopt_database.py upgrade`, after a fresh
+  verified backup and a rehearsal on a copy, as for the earlier revisions.
+  C5 (`0009_officer_auth`), C6 (`0010_processing_status`) and C7
+  (`0011_upload_intake`) were developed and tested on disposable databases only; `casesync.db` was not opened or
+  upgraded. After the upgrade, create
+  the first officer with `python manage_officers.py create` (no officer
+  exists after the migration). Its history: it was
   adopted (verified against the baseline, backed up and stamped at
   `0001_baseline`) and upgraded to `0002_transcript_versions` on 2026-11-15
   (`docs/architecture/m1_2_1_database_adoption_execution_report.md`), later
@@ -41,16 +59,15 @@ anywhere else would act on a different (new, empty) database.
   on a copy. On 2026-11-19 it was upgraded from `0005_case_people` to
   `0006_rejection_attribution` with `adopt_database.py upgrade`, after a
   fresh backup made with SQLite's backup API and verified (integrity,
-  foreign keys, revision, schema and row counts identical to the source):
-  `/Users/sneha/CaseSync-Backups/casesync-pre-0006-20261119-194931.db`.
+  foreign keys, revision, schema and row counts identical to the source),
+  stored outside the repository.
   The migration and its post-migration verification succeeded: integrity
   and foreign keys sound, the four triggers present, row counts and every
   existing row unchanged, and `rejected_by` NULL for every existing draft.
   On 2026-11-20 it was upgraded from `0006_rejection_attribution` to
   `0007_rejection_reason` with `adopt_database.py upgrade`, after a fresh
-  backup made through a read-only SQLite connection and independently
-  verified against the source:
-  `/Users/sneha/CaseSync-Backups/casesync-pre-0007-20261119-222351.db`,
+  backup made through a read-only SQLite connection, independently
+  verified against the source and stored outside the repository,
   and after the upgrade rehearsal and the downgrade-refusal check had passed
   on disposable copies. The migration and its post-migration verification
   succeeded: `integrity_check` ok, `foreign_key_check` with no violations,
@@ -58,10 +75,24 @@ anywhere else would act on a different (new, empty) database.
   (fingerprints) unchanged, and `rejection_reason` a nullable `TEXT` column,
   NULL for all three existing drafts. No earlier rejection reason was
   recovered or inferred.
+  On 2026-11-20 it was upgraded from `0007_rejection_reason` to
+  `0008_approval_time` with `adopt_database.py upgrade`, after a fresh
+  backup made with SQLite's backup API through a read-only connection,
+  verified (integrity, foreign keys, revision, schema, row counts and row
+  data identical to the source) and stored outside the repository, where
+  it remains, and after the upgrade rehearsal and the downgrade checks
+  (downgrade with only NULL times; refusal while a time is held) had passed
+  on disposable copies. The migration and its post-migration verification
+  succeeded: `integrity_check` ok, `foreign_key_check` with no violations,
+  the four triggers and every index unchanged, `fir_drafts` the only
+  changed table, application row counts and existing row data
+  (fingerprints) unchanged, and `approved_at` a nullable `DATETIME`
+  column, NULL for all three existing drafts. No approval time was
+  inferred.
   Each time its existing rows were preserved.
   No other installation (Docker volume, PostgreSQL) has been touched; each
   still needs its own adoption.
-- **The models describe the `0007` schema, and startup enforces it.** The
+- **The models describe the `0011` schema, and startup enforces it.** The
   application starts only on a database at the head revision (see "Startup
   schema check" below). A database at an earlier revision, or without
   `alembic_version`, is refused with a message naming what to do.
@@ -224,6 +255,118 @@ anywhere else would act on a different (new, empty) database.
 - Downgrade to `0006` drops the column with `ALTER TABLE ... DROP COLUMN`
   (SQLite 3.35 or later). It is refused, changing nothing, while any draft
   holds a rejection reason, and on an older SQLite.
+
+## Approval time (`0008_approval_time`)
+
+- `fir_drafts` gains one nullable column, `approved_at` (`DATETIME`, naive
+  UTC like every other time column), added with a plain `ALTER TABLE ... ADD
+  COLUMN` (no table rebuild). The application writes it only on the
+  transition of a draft to APPROVED (`routes/review.py`), with
+  `core.timeutils.utc_now()`; APPROVED is final, so it is never replaced.
+- Existing rows keep every value and get NULL, including drafts that are
+  already APPROVED: no approval time was ever stored, and `updated_at`,
+  `created_at` and `officer_notes` do not record one, so nothing is copied.
+  Such approvals show "Not recorded".
+- Foreign keys, row counts and the four triggers are checked before and
+  after.
+- Downgrade to `0007` drops the column with `ALTER TABLE ... DROP COLUMN`
+  (SQLite 3.35 or later). It is refused, changing nothing, while any draft
+  holds an approval time, and on an older SQLite.
+
+
+## Officer authentication (`0009_officer_auth`)
+
+- New table `officers`: badge ID (unique, stored trimmed and upper case,
+  CHECK), name, police station, scrypt password hash (CHECK on its
+  `scrypt$` prefix; never a password), active flag, failed sign-in count,
+  lockout time and created/updated/last-sign-in times. Officers are created
+  only with `manage_officers.py` and are never deleted (trigger
+  `officers_reject_delete`); they are deactivated instead.
+- New table `officer_sessions`: one row per signed-in session, holding only
+  the SHA-256 hash of the session token (unique, CHECK: 64 lower-case hex
+  characters), the officer (foreign key, `ON DELETE RESTRICT`), and the
+  creation, last-request and absolute expiry times.
+- `fir_drafts` gains three nullable columns, `reviewed_by_officer_id`,
+  `approved_by_officer_id` and `rejected_by_officer_id`, added with plain
+  `ALTER TABLE ... ADD COLUMN` (no table rebuild). Because SQLite cannot add
+  a foreign key to an existing table without rebuilding it, the triggers
+  `fir_drafts_officer_reference_insert` and
+  `fir_drafts_officer_reference_update` refuse any value that does not name
+  an existing officer.
+- Existing rows keep every value. The new draft columns are NULL: the
+  free-text `reviewed_by`, `approved_by` and `rejected_by` labels recorded
+  before sign-in existed are kept as unverified history, and no officer is
+  inferred from them. No officer is created.
+- The immutable `transcripts` table and its triggers are not touched;
+  foreign keys, row counts of the six existing tables and the four existing
+  triggers are checked before and after.
+- Downgrade to `0008` drops the three triggers, the three columns
+  (`ALTER TABLE ... DROP COLUMN`, SQLite 3.35 or later) and the two tables.
+  It is refused, changing nothing, while any officer or session exists or
+  any draft holds an officer reference, and on an older SQLite.
+## Processing status (`0010_processing_status`)
+
+- `cases` gains four nullable columns, added with plain `ALTER TABLE ...
+  ADD COLUMN` (no table rebuild):
+  - `processing_status` (`VARCHAR(16)`): `queued`, `transcribing`,
+    `extracting`, `ready` or `failed`. A column CHECK,
+    `ck_cases_processing_status_valid`, refuses any other non-NULL value.
+    It is added with an explicit statement because Alembic's `add_column`
+    does not render column constraints; the text is identical to what
+    `create_all()` writes for the model.
+  - `processing_error_code` (`VARCHAR(64)`): code of the latest failure.
+  - `processing_updated_at` (`DATETIME`, naive UTC): time of the latest
+    status change.
+  - `processing_attempts` (`INTEGER`): how many times processing started.
+- This is the state of background processing (C6), separate from
+  `cases.status`, the review workflow, which is not touched. The columns are
+  written by `services/pipeline.py` (and its callers: the upload routes, the
+  retry endpoint and the startup recovery).
+- Existing rows keep every value and get NULL in all four columns ("not
+  recorded"), including cases that already have a transcript or entities:
+  nothing is inferred.
+- Foreign keys, row counts of the eight application tables and the seven
+  triggers are checked before and after.
+- Downgrade to `0009` drops the four columns with `ALTER TABLE ... DROP
+  COLUMN` (SQLite 3.35 or later). It is refused, changing nothing, while any
+  case holds a value in any of them (a stored `processing_attempts` of 0
+  counts), and on an older SQLite.
+
+## Upload intake (`0011_upload_intake`)
+
+- `cases` gains five nullable columns, added with plain `ALTER TABLE ...
+  ADD COLUMN` (no table rebuild). The four constrained ones are added with
+  explicit statements whose text is identical to what `create_all()` writes
+  for the model:
+  - `declared_language` (`VARCHAR(8)`): `hi`, `en` or `mixed`, as declared
+    by the officer at upload (CHECK `ck_cases_declared_language_valid`).
+    Separate from `cases.language`, the detected language that selects the
+    FIR template, which is not touched.
+  - `recording_consent_at` (`DATETIME`, naive UTC): when the officer
+    confirmed the complainant's consent to the recording.
+  - `recording_consent_by` (`UUID`): the signed-in officer who confirmed
+    it, set from the session, never from the request. CHECK
+    `ck_cases_recording_consent_paired`: it and `recording_consent_at` are
+    both NULL or both set.
+  - `audio_sha256` (`VARCHAR(64)`): SHA-256 of the original upload as
+    accepted; 64 lower-case hex characters (CHECK
+    `ck_cases_audio_sha256_valid`).
+  - `audio_duration_seconds` (`FLOAT`): duration of the original upload
+    measured by ffprobe; positive (CHECK
+    `ck_cases_audio_duration_positive`). The 10-minute limit is
+    application policy and is not in the schema.
+- Triggers `cases_consent_officer_reference_insert` and
+  `cases_consent_officer_reference_update`: a non-NULL
+  `recording_consent_by` must name an existing officer (a foreign key would
+  need a rebuild of `cases`).
+- Existing rows keep every value and get NULL in all five columns: no
+  consent, declared language, hash or duration is invented.
+- Foreign keys, row counts of the eight application tables and the
+  triggers are checked before and after.
+- Downgrade to `0010` drops the two triggers and then the five columns in
+  reverse order (`ALTER TABLE ... DROP COLUMN`, SQLite 3.35 or later). It is
+  refused, changing nothing, while any case holds a value in any of them,
+  and on an older SQLite.
 
 ## Fresh installations
 

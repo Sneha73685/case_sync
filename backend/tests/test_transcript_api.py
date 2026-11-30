@@ -13,6 +13,8 @@ import unicodedata
 from uuid import UUID, uuid4
 
 import pytest
+from conftest import INTAKE_FORM
+from conftest import legacy_approve
 from sqlalchemy.exc import IntegrityError
 
 from core.config import settings
@@ -31,8 +33,16 @@ def _url(case_id):
     return f"/api/upload/transcript/{case_id}"
 
 
+DEFAULT_REASON = "Synthetic correction reason"
+
+
 def _correct(client, case_id, text, base_version, **fields):
-    return client.put(_url(case_id), data={"text": text, "base_version": base_version, **fields})
+    """PUT a correction. A reason is required (C9): one is sent unless ``reason`` is
+    given; ``reason=None`` leaves the field out of the request."""
+    fields = {"reason": DEFAULT_REASON, **fields}
+    data = {"text": text, "base_version": base_version,
+            **{name: value for name, value in fields.items() if value is not None}}
+    return client.put(_url(case_id), data=data)
 
 
 def _history(client, case_id):
@@ -79,7 +89,7 @@ def legacy_case(db):
 @pytest.fixture()
 def upload(client, monkeypatch):
     """Upload synthetic audio through the real route with a fake speech service."""
-    from services.whisper_service import whisper_service
+    from asr_fakes import install_fake_asr
 
     created = []
 
@@ -93,14 +103,12 @@ def upload(client, monkeypatch):
                                     "diarize": "false", "utterances": "true", "mip_opt_out": "true",
                                     "detect_language": "true"},
             }
-
-        monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
-        monkeypatch.setattr(whisper_service, "transcribe", fake_transcribe)
+        install_fake_asr(monkeypatch, fake_transcribe)
         response = client.post(
             "/api/upload/audio",
-            files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
+            data=INTAKE_FORM, files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
         )
-        if response.status_code == 200:
+        if response.status_code == 202:
             created.append(response.json()["case_id"])
         return response
 
@@ -112,24 +120,29 @@ def upload(client, monkeypatch):
 # --- A. Original ASR transcript creation -------------------------------------------
 
 def test_upload_creates_the_original_as_version_one(upload, client, db):
+    """Created by the background processing, which the test client waits for."""
     response = upload()
 
-    assert response.status_code == 200
+    assert response.status_code == 202
     body = response.json()
-    assert body["transcript"] == ORIGINAL and body["transcript_version"] == 1
 
     (row,) = _stored(db, body["case_id"])
     version_id, number, origin, parent = row[:4]
-    assert version_id == body["transcript_id"]
+    assert version_id == client.get(_url(body["case_id"])).json()["id"]
     assert (number, origin, parent) == (1, "ASR_ORIGINAL", None)
     assert row[4] == ORIGINAL
 
 
-def test_upload_response_keeps_its_existing_fields(upload):
+def test_upload_answers_202_with_the_case_and_its_processing_status(upload, client, db):
+    """The transcript is no longer in the answer: it is made in the background."""
     body = upload().json()
 
-    assert {"success", "message", "case_id", "transcript", "detected_language", "audio_filename"} <= set(body)
-    assert body["detected_language"] == "en" and body["audio_filename"] == "synthetic.wav"
+    assert set(body) == {"success", "message", "case_id", "processing_status"}
+    assert (body["success"], body["processing_status"]) == (True, "queued")
+    # What the answer used to carry is stored with the case and its transcript
+    row = _stored(db, body["case_id"])[0]
+    assert row[5] == f"{body['case_id']}.wav"  # the server's name; never the client's
+    assert client.get(f"/api/review/case/{body['case_id']}").json()["case"]["language"] == "en"
 
 
 def test_original_has_no_author_and_no_identity_assurance(upload, db):
@@ -141,27 +154,35 @@ def test_original_has_no_author_and_no_identity_assurance(upload, db):
 
 
 def test_upload_stores_the_allowlisted_asr_metadata(upload, db):
+    from asr_fakes import FAKE_DECODING
+
     metadata = _stored(db, upload().json()["case_id"])[0][7]
 
+    guards = metadata.pop("guards")
     assert metadata == {
-        "engine": "deepgram", "model": "nova-2", "requested_language": None,
-        "reported_language": "en-IN", "confidence": 0.93, "duration_seconds": 4.2, "word_count": 11,
-        "request_options": {"smart_format": "true", "punctuate": "true", "diarize": "false",
-                            "utterances": "true", "mip_opt_out": "true", "detect_language": "true"},
+        "engine": "fake", "model": "fake-asr", "model_revision": "fake-revision-1",
+        "requested_language": "en", "duration_seconds": 4.2, "word_count": 11, "segment_count": 2,
+        "decoding": FAKE_DECODING,
+        # recorded by the processing pipeline for every upload
+        "detected_language": "en", "declared_language": "en", "language_source": "declared",
     }
+    assert set(guards) >= {"repetition_min_run", "segments_from_engine", "segments_flagged"}
+    assert ORIGINAL not in str(metadata) and ORIGINAL not in str(guards)
 
 
-def test_upload_with_a_minimal_service_result_still_works(upload, db):
+def test_a_minimal_service_result_keeps_only_what_it_has():
     """Keys the service does not return are simply absent."""
-    response = upload({"text": ORIGINAL, "language": "en", "duration": 1.0})
+    from services.transcript_versions import build_asr_metadata
 
-    assert response.status_code == 200
-    assert _stored(db, response.json()["case_id"])[0][7] == {"duration_seconds": 1.0}
+    assert build_asr_metadata({"text": ORIGINAL, "language": "en", "duration": 1.0}) == {
+        "duration_seconds": 1.0}
 
 
-def test_asr_metadata_never_stores_anything_off_the_allowlist(upload, db):
+def test_asr_metadata_never_stores_anything_off_the_allowlist():
+    from services.transcript_versions import build_asr_metadata
+
     secret = "dg-synthetic-secret-value"
-    response = upload({
+    metadata = build_asr_metadata({
         "text": ORIGINAL, "language": "en", "duration": 2.0, "service": "deepgram",
         # everything below must be dropped
         "api_key": secret, "Authorization": f"Token {secret}", "headers": {"Authorization": secret},
@@ -172,10 +193,18 @@ def test_asr_metadata_never_stores_anything_off_the_allowlist(upload, db):
         "model": "m" * 101,                        # too long
         "request_options": {"punctuate": "true", "callback": f"https://example.invalid/{secret}",
                             "keywords": ORIGINAL, "language": "x" * 21, "diarize": 5},
+        "segments": [{"text": ORIGINAL}],          # segments are rows, never metadata
+        "duration": float("nan"),                  # not JSON
+        "decoding": {"beam_size": 5, "initial_prompt": ORIGINAL, "hotwords": secret,
+                     "temperature": [0.0, float("inf")], "vad_filter": True},
+        "engine_versions": {"faster-whisper": "1.2.1", "secret-package": secret},
+        "guards": {"segments_flagged": 1, "note": secret, "timestamps_adjusted": float("inf")},
     })
 
-    metadata = _stored(db, response.json()["case_id"])[0][7]
-    assert metadata == {"engine": "deepgram", "duration_seconds": 2.0, "request_options": {"punctuate": "true"}}
+    assert metadata == {"engine": "deepgram", "request_options": {"punctuate": "true"},
+                        "decoding": {"beam_size": 5, "vad_filter": True},
+                        "engine_versions": {"faster-whisper": "1.2.1"},
+                        "guards": {"segments_flagged": 1}}
     assert secret not in str(metadata) and "Asha" not in str(metadata)
 
 
@@ -190,7 +219,7 @@ def test_speech_service_reports_execution_metadata_without_credentials(monkeypat
     """The additive keys of the real service result, with a fake HTTP session."""
     import asyncio
     import aiohttp
-    from services.whisper_service import whisper_service
+    from services.asr.deepgram import deepgram_service
 
     payload = {
         "metadata": {"duration": 4.2, "detected_language": "hi"},
@@ -205,6 +234,7 @@ def test_speech_service_reports_execution_metadata_without_credentials(monkeypat
         async def __aexit__(self, *exc): return False
 
     class FakeSession:
+        def __init__(self, *args, **kwargs): pass  # accepts timeout=...
         async def __aenter__(self): return self
         async def __aexit__(self, *exc): return False
         def post(self, url, headers=None, params=None, data=None): return FakeResponse()
@@ -215,7 +245,7 @@ def test_speech_service_reports_execution_metadata_without_credentials(monkeypat
     audio = tmp_path / "synthetic.wav"
     audio.write_bytes(b"synthetic audio bytes")
 
-    result = asyncio.run(whisper_service.transcribe(str(audio), language="hi"))
+    result = asyncio.run(deepgram_service.transcribe(str(audio), language="hi"))
 
     assert result["model"] == "nova-2"
     assert result["requested_language"] == "hi" and result["reported_language"] == "hi"
@@ -268,12 +298,86 @@ def test_correction_is_recorded_as_unauthenticated(client, db, case):
     assert _stored(db, case.id)[1][8:11] == ("typed label", "UNAUTHENTICATED", "typed reason")
 
 
-def test_author_label_and_reason_are_optional_and_never_invented(client, db, case):
-    body = _correct(client, case.id, "Corrected text.", 1, author_label="   ", reason="").json()
+def test_author_label_is_optional_and_never_invented(client, db, case):
+    body = _correct(client, case.id, "Corrected text.", 1, author_label="   ").json()
 
-    assert body["author_label"] is None and body["correction_reason"] is None
+    assert body["author_label"] is None and body["correction_reason"] == DEFAULT_REASON
     assert body["identity_assurance"] == "UNAUTHENTICATED"
-    assert _stored(db, case.id)[1][8:11] == (None, "UNAUTHENTICATED", None)
+    assert _stored(db, case.id)[1][8:11] == (None, "UNAUTHENTICATED", DEFAULT_REASON)
+
+
+@pytest.mark.parametrize("reason", [None, "", " ", "   \t\n  "],
+                         ids=["missing", "empty", "space", "whitespace-only"])
+def test_reason_is_required_and_nothing_is_stored_without_one(client, db, case, reason):
+    before = _stored(db, case.id)
+
+    response = _correct(client, case.id, "Corrected text.", 1, reason=reason)
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": "A reason for the correction is required. Nothing was stored."}
+    assert _stored(db, case.id) == before
+    assert len(before) == 1
+
+
+def test_reason_is_stored_exactly_as_submitted(client, db, case):
+    reason = "  Misheard: 'Delhi' -> 'Dilli'  "
+    body = _correct(client, case.id, "Corrected text.", 1, reason=reason).json()
+
+    assert body["correction_reason"] == reason
+    assert _stored(db, case.id)[1][10] == reason
+
+
+def test_missing_reason_is_refused_before_the_version_check(client, db, case):
+    """Even a correction based on a stale version cannot be stored without a reason."""
+    assert _correct(client, case.id, "Second.", 1).status_code == 200
+    before = _stored(db, case.id)
+    assert _correct(client, case.id, "Third.", 2, reason="").status_code == 422
+    assert _correct(client, case.id, "Third.", 1, reason=None).status_code == 422
+    assert _stored(db, case.id) == before
+
+
+def test_legacy_put_cannot_bypass_immutability_or_the_audit_fields(client, db, case):
+    """
+    The legacy PUT only ever adds a version through create_correction: revision 1
+    stays byte-identical, the new version names its parent and its reason, and the
+    identity assurance is set by the server.
+    """
+    from sqlalchemy import text as sql
+
+    def raw_rows():
+        db.expire_all()
+        return [tuple(r) for r in db.execute(sql(
+            "SELECT * FROM transcripts WHERE case_id = :c ORDER BY version_number"),
+            {"c": UUID(str(case.id)).hex}).fetchall()]
+
+    first = raw_rows()[0]
+    body = _correct(client, case.id, "Corrected text.", 1, reason="Audit reason",
+                    identity_assurance="VERIFIED", origin="ASR_ORIGINAL", version_number=1,
+                    parent_version_id=str(uuid4())).json()
+
+    rows = raw_rows()
+    assert rows[0] == first and len(rows) == 2
+    assert body["version_number"] == 2 and body["origin"] == "HUMAN_CORRECTION"
+    assert body["parent_version_id"] == str(_stored(db, case.id)[0][0])
+    assert (body["correction_reason"], body["identity_assurance"]) == (
+        "Audit reason", "UNAUTHENTICATED")
+    assert client.get(f"{_url(case.id)}?version=1").json()["text"] == ORIGINAL
+
+
+def test_legacy_put_and_workspace_post_build_one_version_chain(client, db, case):
+    """Both endpoints store versions the same way; the POST keeps working."""
+    assert _correct(client, case.id, "Second.", 1, reason="via PUT").status_code == 200
+    posted = client.post(f"{_url(case.id)}/revisions",
+                         json={"base_version": 2, "reason": "via POST", "text": "Third."})
+    assert posted.status_code == 201
+    assert posted.json()["parent_version_id"] == str(_stored(db, case.id)[1][0])
+    refused = client.post(f"{_url(case.id)}/revisions",
+                          json={"base_version": 3, "reason": "  ", "text": "Fourth."})
+    assert refused.status_code == 422
+    stored = _stored(db, case.id)
+    assert [(v[1], v[4], v[10]) for v in stored] == [
+        (1, ORIGINAL, None), (2, "Second.", "via PUT"), (3, "Third.", "via POST")]
 
 
 def test_client_cannot_supply_identity_origin_or_version_claims(client, db, case):
@@ -344,10 +448,8 @@ def test_correction_can_be_made_until_the_case_is_approved(client, db, case, sta
 
 
 def test_correction_of_an_approved_case_is_refused_and_stores_nothing(client, db, case):
-    from models.models import CaseStatusEnum
-
-    case.status = CaseStatusEnum.APPROVED
-    db.commit()
+    legacy_approve(case.id, draft=False)  # SQL: the models refuse it without a snapshot
+    db.expire_all()
 
     response = _correct(client, case.id, "Corrected text.", 1)
 
@@ -696,15 +798,14 @@ def test_history_of_an_uncorrected_case_has_one_entry(client, case):
     assert history["versions"][0]["is_current"] is True
 
 
-def test_history_exposes_only_allowlisted_asr_metadata(upload, client):
-    secret = "dg-synthetic-secret-value"
-    case_id = upload({"text": ORIGINAL, "language": "en", "duration": 2.0, "service": "deepgram",
-                      "api_key": secret, "raw_response": {"anything": secret}}).json()["case_id"]
+def test_history_exposes_only_the_stored_allowlisted_asr_metadata(upload, client, db):
+    case_id = upload().json()["case_id"]
 
     history = client.get(f"{_url(case_id)}/versions")
 
-    assert secret not in history.text and "raw_response" not in history.text
-    assert history.json()["versions"][0]["asr_metadata"] == {"engine": "deepgram", "duration_seconds": 2.0}
+    stored = _stored(db, case_id)[0][7]
+    assert history.json()["versions"][0]["asr_metadata"] == stored
+    assert "words_json" not in history.text and "raw_response" not in history.text
 
 
 def test_history_is_not_changed_by_reading_it(client, db, case):
@@ -799,7 +900,9 @@ def test_invalid_version_relationships_are_rejected_by_the_database(db, case, fi
 def test_unknown_case_returns_404_everywhere(client):
     unknown = uuid4()
 
-    assert client.get(_url(unknown)).json() == {"detail": "Transcript not found"}
+    # Every case route answers an unknown case as it answers a case of another
+    # officer, before the route runs (services/case_access.py)
+    assert client.get(_url(unknown)).json() == {"detail": "Case not found"}
     assert client.get(_url(unknown)).status_code == 404
     assert client.get(f"{_url(unknown)}/versions").status_code == 404
     assert _correct(client, unknown, "Corrected.", 1).status_code == 404
@@ -872,7 +975,7 @@ def test_deleting_a_corrected_case_removes_all_versions(client, db, case):
 
 
 def test_api_documentation_describes_the_new_operations(client):
-    paths = client.get("/openapi.json").json()["paths"]
+    paths = client.app.openapi()["paths"]
 
     assert set(paths["/api/upload/transcript/{case_id}"]) == {"get", "put"}
     assert set(paths["/api/upload/transcript/{case_id}/versions"]) == {"get"}

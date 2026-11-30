@@ -6,6 +6,8 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from conftest import INTAKE_FORM
+from conftest import legacy_approve
 from fastapi import HTTPException
 
 from core.config import settings
@@ -103,8 +105,8 @@ def test_missing_audio_file_is_handled_safely(client, db, make_case, endpoint):
 
 def test_non_draft_case_and_its_audio_are_preserved(client, db, make_case):
     case = make_case()
-    case.status = CaseStatusEnum.APPROVED
-    db.commit()
+    legacy_approve(case.id, draft=False)  # SQL: the models refuse it without a snapshot
+    db.expire_all()
     audio = audio_file(case.id)
 
     for endpoint in ENDPOINTS:
@@ -163,50 +165,65 @@ def test_file_failure_leaves_database_and_files_unchanged(db, make_case, monkeyp
 
 
 def test_uploaded_audio_is_stored_under_its_case_id_and_deleted_with_it(client, db, monkeypatch):
-    from services.whisper_service import whisper_service
+    from asr_fakes import install_fake_asr
 
     async def fake_transcribe(path, language=None):
         return {"text": "Synthetic transcript.", "language": "en", "duration": 1.0}
-
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
-    monkeypatch.setattr(whisper_service, "transcribe", fake_transcribe)
+    install_fake_asr(monkeypatch, fake_transcribe)
 
     response = client.post(
         "/api/upload/audio",
-        files={"file": ("complaint recording.WAV", b"synthetic audio bytes", "audio/wav")},
+        data=INTAKE_FORM, files={"file": ("complaint recording.WAV", b"synthetic audio bytes", "audio/wav")},
     )
-    assert response.status_code == 200
+    assert response.status_code == 202
     case_id = response.json()["case_id"]
 
     stored = Path(settings.UPLOAD_DIR) / f"{case_id}.wav"
-    assert stored.exists()
-    assert find_case_files(case_id) == [str(stored)]
-    # The original filename is still what the database records
+    converted = Path(settings.UPLOAD_DIR) / f"{case_id}.16k.wav"  # made by the pipeline
+    assert stored.exists() and converted.exists()
+    assert find_case_files(case_id) == [str(stored), str(converted)]
+    # The client's file name is never stored: the transcript records the server's name
     from uuid import UUID
     transcript = db.query(Transcript).filter(Transcript.case_id == UUID(case_id)).one()
-    assert transcript.audio_filename == "complaint recording.WAV"
+    assert transcript.audio_filename == f"{case_id}.wav"
 
     assert client.delete(f"/api/review/case/{case_id}").status_code == 200
-    assert not stored.exists()
+    assert not stored.exists() and not converted.exists()
 
 
-def test_failed_transcription_leaves_no_audio_or_case_behind(client, db, monkeypatch):
-    from services.whisper_service import whisper_service
+def test_a_failed_case_keeps_its_audio_until_it_is_deleted(client, db, monkeypatch):
+    """
+    A transcription failure in the background leaves the case (failed) and its
+    recording, so that it can be retried. Deleting the failed case removes
+    both, as for any DRAFT case.
+    """
+    from uuid import UUID
+
+    from asr_fakes import install_fake_asr
 
     async def failing_transcribe(path, language=None):
         raise Exception("synthetic transcription failure")
-
-    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
-    monkeypatch.setattr(whisper_service, "transcribe", failing_transcribe)
+    install_fake_asr(monkeypatch, failing_transcribe)
     files_before = set(os.listdir(settings.UPLOAD_DIR))
     cases_before = db.query(Case).count()
 
     response = client.post(
         "/api/upload/audio",
-        files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
+        data=INTAKE_FORM, files={"file": ("synthetic.wav", b"synthetic audio bytes", "audio/wav")},
     )
 
-    assert response.status_code == 500
+    assert response.status_code == 202
+    case_id = response.json()["case_id"]
+    stored = Path(settings.UPLOAD_DIR) / f"{case_id}.wav"
+    # The original and its converted copy, made before transcription failed
+    assert set(os.listdir(settings.UPLOAD_DIR)) == files_before | {stored.name, f"{case_id}.16k.wav"}
+    db.expire_all()
+    assert db.query(Case).count() == cases_before + 1
+    case = db.query(Case).filter(Case.id == UUID(case_id)).one()
+    assert (case.processing_status, case.processing_error_code) == ("failed", "internal")
+    assert db.query(Transcript).filter(Transcript.case_id == case.id).count() == 0
+
+    assert client.delete(f"/api/review/case/{case_id}").status_code == 200
     assert set(os.listdir(settings.UPLOAD_DIR)) == files_before
     db.expire_all()
     assert db.query(Case).count() == cases_before
@@ -450,11 +467,15 @@ def test_pdf_of_an_approved_fir_is_not_replaced_or_deleted(client, db, make_case
 
     case = with_fir(client, make_case(entities={"incident": "Synthetic incident."}))
     case_id = case.id
+    # SQL, as such rows exist in an older database (models.APPROVAL_INVARIANT)
+    from sqlalchemy import text
     if approved_on in ("case", "both"):
-        case.status = CaseStatusEnum.APPROVED
+        db.execute(text("UPDATE cases SET status = 'APPROVED' WHERE id = :id"), {"id": case_id.hex})
     if approved_on in ("draft", "both"):
-        db.query(FIRDraft).filter(FIRDraft.case_id == case_id).one().status = CaseStatusEnum.APPROVED
+        db.execute(text("UPDATE fir_drafts SET status = 'APPROVED' WHERE case_id = :id"),
+                   {"id": case_id.hex})
     db.commit()
+    db.expire_all()
     existing = pdf_file(case_id)
 
     for response in (client.post(f"/api/pdf/regenerate/{case_id}"), client.delete(f"/api/pdf/{case_id}")):
@@ -463,8 +484,9 @@ def test_pdf_of_an_approved_fir_is_not_replaced_or_deleted(client, db, make_case
 
     assert find_case_pdfs(case_id) == [str(existing)]
     assert existing.read_bytes() == b"%PDF synthetic"
-    # Downloading the approved FIR as a PDF still works
-    assert client.get(f"/api/pdf/generate/{case_id}").status_code == 200
+    # No approved snapshot: no approved PDF (M5; routes/pdf.py), and no new file
+    assert client.get(f"/api/pdf/generate/{case_id}").status_code == 409
+    assert find_case_pdfs(case_id) == [str(existing)]
     for path in find_case_pdfs(case_id):
         os.remove(path)
 
@@ -600,26 +622,22 @@ def temp_files() -> list:
 def assert_isolation_active():
     """The autouse network and model-download blocks from conftest are in force."""
     import aiohttp
-    from services.ner_service import ner_service
+    from services.extraction.ner import pretrained_ner
 
     with pytest.raises(AssertionError, match="Network access attempted"):
         aiohttp.ClientSession()
-    assert ner_service.ner_pipeline is None
-    assert ner_service._model_load_attempted is True
+    assert pretrained_ner.ner_pipeline is None
+    assert pretrained_ner._model_load_attempted is True
 
 
 @pytest.fixture()
 def frozen_clock(monkeypatch):
-    """Every PDF generated in the test gets the same timestamp."""
+    """Every PDF generated in the test gets the same (UTC) timestamp."""
     import datetime as datetime_module
     pdf_module = sys.modules["services.pdf_service"]   # the module, not the service instance
 
-    class FrozenDatetime(datetime_module.datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls(2026, 1, 1, 12, 0, 0)
-
-    monkeypatch.setattr(pdf_module, "datetime", FrozenDatetime)
+    # The PDF service takes the time only from its UTC clock (naive UTC).
+    monkeypatch.setattr(pdf_module, "utc_now", lambda: datetime_module.datetime(2026, 1, 1, 12, 0, 0))
 
 
 def test_generations_with_the_same_timestamp_get_different_filenames(frozen_clock):
