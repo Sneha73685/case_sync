@@ -40,7 +40,9 @@ class AuditError(ValueError):
 ACTIONS = frozenset(
     {f"field.{action}" for action in FIELD_DECISION_ACTIONS}
     | {"person.role_assigned", "person.role_removed",
-       "extraction.rerun", "approval.refused", "approval.approved"}
+       "extraction.rerun", "approval.refused", "approval.approved",
+       # Who may work on a case (services/case_access.py, 0015_case_officers)
+       "case.officer_assigned", "case.officer_unassigned", "case.owner_transferred"}
 )
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -90,6 +92,10 @@ DETAIL_RULES: Dict[str, Callable[[Any], bool]] = {
     'extractor_version': lambda v: isinstance(v, str) and _VERSION.fullmatch(v) is not None,
     'transcript_version': _int,
     'refusal_kind': lambda v: v in ("not_ready", "hash_mismatch", "extraction_unusable"),
+    # case.officer_* / case.owner_transferred: officer ids only, never names
+    'officer_id': _uuid_text,
+    'previous_owner_id': _uuid_text,
+    'via': lambda v: v in ("api", "operator"),
 }
 
 

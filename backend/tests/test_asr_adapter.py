@@ -1196,7 +1196,12 @@ def test_a_correction_leaves_revision_1_and_its_segments_byte_identical(processe
     assert response.status_code == 200 and response.json()["version_number"] == 2
     assert _rows(version_id) == before
     with SessionLocal() as session:
-        assert session.query(TranscriptSegment).count() == len(before[2])  # none for revision 2
+        # none for revision 2: the case's segments are still those of revision 1
+        # (counted for this case only: other tests' cases share the database)
+        case_segments = (session.query(TranscriptSegment)
+                         .join(Transcript, TranscriptSegment.transcript_id == Transcript.id)
+                         .filter(Transcript.case_id == uuid.UUID(str(case_id))))
+        assert case_segments.count() == len(before[2])
 
 
 def test_reprocessing_never_replaces_revision_1_or_its_segments(processed, monkeypatch):

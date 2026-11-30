@@ -26,39 +26,23 @@ Docker), the same one the application reads.
 """
 
 import argparse
-import hashlib
 import os
 import sys
-from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from services.extraction.ner import ENGLISH_MODEL, ENGLISH_MODEL_REVISION, cached_model_dir
+from services.extraction.ner import (ENGLISH_MODEL, ENGLISH_MODEL_MANIFEST, ENGLISH_MODEL_REVISION,
+                                     cached_model_dir, model_file_problems)
 
-# The files of ENGLISH_MODEL_REVISION the application loads (ENGLISH_MODEL_FILES):
-# name -> (size in bytes, SHA-256). Checked against the Hub's listing of that commit (blob
-# ids and the LFS SHA-256 of model.safetensors) when the revision was pinned.
-REQUIRED_FILES: Dict[str, Tuple[int, str]] = {
-    "config.json": (829, "a5dc77a0d60dadf5645103017f3c7b8ece4ef1b450bc1ea68e17da1d3ae7e515"),
-    "model.safetensors": (433292294, "b04492186cfb45a64908487a17a9f8d6ddec3a403ef39db5bca688f0fa702a34"),
-    "tokenizer_config.json": (59, "4c052d60b505817149a29e88c5292d7779ddecfadbfc6208729e61403ec558ba"),
-    "special_tokens_map.json": (112, "303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3"),
-    "added_tokens.json": (2, "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"),
-    "vocab.txt": (213450, "eeaa9875b23b04b4c54ef759d03db9d1ba1554838f8fb26c5d96fa551df93d02"),
-}
+# The files of ENGLISH_MODEL_REVISION the application loads: name -> (size in
+# bytes, SHA-256). One manifest, shared with the runtime's check before loading
+# (services/extraction/ner.py, ENGLISH_MODEL_MANIFEST).
+REQUIRED_FILES: Dict[str, Tuple[int, str]] = ENGLISH_MODEL_MANIFEST
 
 MODEL_LABEL = f"{ENGLISH_MODEL}@{ENGLISH_MODEL_REVISION}"
 
 
 class ProvisioningError(Exception):
     """The pinned model is not (or could not be) correctly provisioned."""
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def verify(required: Optional[Dict[str, Tuple[int, str]]] = None) -> str:
@@ -73,15 +57,7 @@ def verify(required: Optional[Dict[str, Tuple[int, str]]] = None) -> str:
     except Exception as error:
         raise ProvisioningError(f"{MODEL_LABEL} is not in the local cache ({type(error).__name__})") from None
 
-    problems: List[str] = []
-    for name, (size, sha256) in sorted(required.items()):
-        path = Path(snapshot) / name
-        if not path.is_file():
-            problems.append(f"{name}: missing")
-        elif path.stat().st_size != size:
-            problems.append(f"{name}: size {path.stat().st_size}, expected {size}")
-        elif _sha256(path) != sha256:
-            problems.append(f"{name}: SHA-256 differs from the pinned revision")
+    problems: List[str] = model_file_problems(snapshot, required)
     if problems:
         raise ProvisioningError(f"{MODEL_LABEL} in {snapshot} is incomplete or altered: " + "; ".join(problems))
     return snapshot

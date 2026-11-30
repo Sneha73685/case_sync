@@ -31,6 +31,7 @@ A model label is a label only. Nothing here infers who a PER is or what
 role they have in the case.
 """
 
+import hashlib
 import logging
 import os
 from typing import Any, Dict, List, Optional, Tuple
@@ -52,6 +53,20 @@ ENGLISH_MODEL_REVISION = "d1a3e8f13f8c3566299d95fcfc9a8d2382a9affc"
 ENGLISH_MODEL_FILES = ("config.json", "model.safetensors", "vocab.txt", "tokenizer_config.json",
                        "special_tokens_map.json", "added_tokens.json")
 
+# Each of those files at that revision: name -> (size in bytes, SHA-256).
+# Checked against the Hub's listing of the commit (blob ids and the LFS
+# SHA-256 of model.safetensors) when the revision was pinned. Verified by
+# provision_models.py and before the model is loaded: altered weights are
+# never used.
+ENGLISH_MODEL_MANIFEST: Dict[str, Tuple[int, str]] = {
+    "config.json": (829, "a5dc77a0d60dadf5645103017f3c7b8ece4ef1b450bc1ea68e17da1d3ae7e515"),
+    "model.safetensors": (433292294, "b04492186cfb45a64908487a17a9f8d6ddec3a403ef39db5bca688f0fa702a34"),
+    "tokenizer_config.json": (59, "4c052d60b505817149a29e88c5292d7779ddecfadbfc6208729e61403ec558ba"),
+    "special_tokens_map.json": (112, "303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3"),
+    "added_tokens.json": (2, "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"),
+    "vocab.txt": (213450, "eeaa9875b23b04b4c54ef759d03db9d1ba1554838f8fb26c5d96fa551df93d02"),
+}
+
 # Model entities scoring below this are recorded but not promoted.
 NER_MIN_CONFIDENCE = 0.6
 
@@ -69,6 +84,34 @@ def model_for(language: str) -> str:
     return ENGLISH_MODEL
 
 
+class ModelIntegrityError(Exception):
+    """A file of the pinned snapshot is missing or differs from ENGLISH_MODEL_MANIFEST."""
+
+
+def _sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def model_file_problems(snapshot: str, manifest: Dict[str, Tuple[int, str]]) -> List[str]:
+    """What differs between ``snapshot`` and ``manifest``: one entry per
+    missing file, wrong size or different SHA-256 (file names only; empty
+    when every file matches)."""
+    problems: List[str] = []
+    for name, (size, sha256) in sorted(manifest.items()):
+        path = os.path.join(snapshot, name)
+        if not os.path.isfile(path):
+            problems.append(f"{name}: missing")
+        elif os.path.getsize(path) != size:
+            problems.append(f"{name}: size {os.path.getsize(path)}, expected {size}")
+        elif _sha256(path) != sha256:
+            problems.append(f"{name}: SHA-256 differs from the pinned revision")
+    return problems
+
+
 def cached_model_dir(model: str, revision: str, files) -> str:
     """
     The local Hugging Face cache snapshot of ``model`` at the commit
@@ -83,6 +126,36 @@ def cached_model_dir(model: str, revision: str, files) -> str:
     if os.path.basename(os.path.normpath(path)) != revision:
         raise LookupError("cached snapshot is not the pinned revision")
     return path
+
+
+# Fixed diagnostic codes of the model status (PretrainedNER.status): never an
+# exception message or a path.
+MODEL_NOT_PROVISIONED = "model_not_provisioned"
+MODEL_LOAD_FAILED = "model_load_failed"
+TRANSFORMERS_UNAVAILABLE = "transformers_unavailable"
+MODEL_INTEGRITY_FAILED = "model_integrity_failed"
+
+# Load failures that mean the pinned snapshot (with ENGLISH_MODEL_FILES) is
+# not in the local cache, by exception type name (huggingface_hub's
+# LocalEntryNotFoundError and IncompleteSnapshotError; LookupError from
+# cached_model_dir).
+_NOT_PROVISIONED_ERRORS = frozenset({"LocalEntryNotFoundError", "IncompleteSnapshotError", "LookupError"})
+
+
+def model_provisioned() -> bool:
+    """
+    Whether the pinned snapshot of ENGLISH_MODEL with every file in
+    ENGLISH_MODEL_FILES is in the local cache. A file-system lookup only: it
+    never loads the model, never contacts the Hub and does not hash the files
+    (``python provision_models.py --check`` does).
+    """
+    try:
+        snapshot = cached_model_dir(ENGLISH_MODEL, ENGLISH_MODEL_REVISION, ENGLISH_MODEL_FILES)
+    except Exception:
+        return False
+    # A cache written without a file listing returns the snapshot folder even
+    # when files are missing: check each one
+    return all(os.path.isfile(os.path.join(snapshot, name)) for name in ENGLISH_MODEL_FILES)
 
 
 def convert_numpy_types(obj):
@@ -125,6 +198,8 @@ class PretrainedNER:
     def __init__(self):
         self.ner_pipeline = None
         self._model_load_attempted = False
+        # The fixed diagnostic code of a failed load (None otherwise)
+        self._load_failure: Optional[str] = None
 
     def _load_model(self) -> None:
         self._model_load_attempted = True
@@ -134,6 +209,10 @@ class PretrainedNER:
             # Model and tokenizer both load from the one pinned snapshot
             # directory, so no Hub lookup (and no retry delay) can occur.
             model = cached_model_dir(model_for('en'), ENGLISH_MODEL_REVISION, ENGLISH_MODEL_FILES)
+            # The files are those of the pinned revision, byte for byte (once
+            # per process, before loading): altered weights would load silently
+            if model_file_problems(model, ENGLISH_MODEL_MANIFEST):
+                raise ModelIntegrityError("the cached model files differ from the pinned revision")
             logger.info("Loading NER model")
             self.ner_pipeline = pipeline("ner", model=model, tokenizer=model,
                                          aggregation_strategy="simple")
@@ -141,10 +220,53 @@ class PretrainedNER:
         except ImportError:
             logger.warning("Transformers not installed. Using rule-based extraction only.")
             self.ner_pipeline = None
+            self._load_failure = TRANSFORMERS_UNAVAILABLE
+        except ModelIntegrityError:
+            logger.warning("NER model could not be loaded (%s). Using rule-based extraction only.",
+                           ModelIntegrityError.__name__)
+            self.ner_pipeline = None
+            self._load_failure = MODEL_INTEGRITY_FAILED
         except Exception as e:
             logger.warning("NER model could not be loaded (%s). Using rule-based extraction only.",
                            type(e).__name__)
             self.ner_pipeline = None
+            self._load_failure = (MODEL_NOT_PROVISIONED if type(e).__name__ in _NOT_PROVISIONED_ERRORS
+                                  else MODEL_LOAD_FAILED)
+
+    def status(self) -> Dict[str, Any]:
+        """
+        The model's status, read-only: it never loads the model, never
+        contacts the Hub and never changes what the next extraction does.
+
+        ``status`` is ``loaded``; ``available`` (provisioned, not loaded yet:
+        the next extraction loads it); ``unavailable`` (not provisioned, not
+        attempted: the next extraction falls back to the rules); or
+        ``failed`` (a load was attempted and failed: every extraction uses
+        the rules until the backend is restarted). ``fallback_active`` is
+        True when extraction uses, or will use, the rules alone.
+        """
+        loaded = self.ner_pipeline is not None
+        provisioned = loaded or model_provisioned()
+        if loaded:
+            status, code = "loaded", None
+        elif self._model_load_attempted:
+            status = "failed"
+            code = self._load_failure or (MODEL_LOAD_FAILED if provisioned else MODEL_NOT_PROVISIONED)
+        elif provisioned:
+            status, code = "available", None
+        else:
+            status, code = "unavailable", MODEL_NOT_PROVISIONED
+        return {
+            "capability": "entity_model",
+            "model_id": ENGLISH_MODEL,
+            "pinned_revision": ENGLISH_MODEL_REVISION,
+            "status": status,
+            "provisioned": provisioned,
+            "load_attempted": self._model_load_attempted,
+            "loaded": loaded,
+            "fallback_active": not loaded and (self._model_load_attempted or not provisioned),
+            "diagnostic_code": code,
+        }
 
     def get_pipeline(self):
         """The model pipeline, loaded on first use (None when unavailable)."""

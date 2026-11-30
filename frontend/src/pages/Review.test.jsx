@@ -14,6 +14,7 @@ import {
   getPeople,
   regenerateFIR,
   updateCaseStatus,
+  getFieldReview,
   updateEntities,
   updateRegistration,
   updateTranscript,
@@ -49,6 +50,13 @@ vi.mock("../api/api", () => ({
   getExtractionStaleness: vi.fn(),
   caseAudioUrl: (caseId) => `/api/cases/${caseId}/audio`,
   getPeople: vi.fn(),
+  // Field review (C12): tested in components/FieldReviewPanel.test.jsx;
+  // here the fields are not yet extracted unless a test says otherwise
+  getFieldReview: vi.fn(),
+  recordFieldDecision: vi.fn(),
+  reextractFields: vi.fn(),
+  getApprovalPreview: vi.fn(),
+  approveFields: vi.fn(),
 }));
 
 const CASE_ID = "11111111-2222-3333-4444-555555555555";
@@ -121,6 +129,13 @@ const peopleAsShown = () => ({
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(getPeople).mockImplementation(async () => peopleAsShown());
+  vi.mocked(getFieldReview).mockResolvedValue({
+    case_id: CASE_ID, state: "no_extraction", message: null, approved: false, locked: false,
+    processing: false, transcript_id: null, transcript_version: null, extractor_version: null,
+    catalogue_version: "iif-i-51-v1", sections: [], required_field_ids: [], unassigned_mentions: [],
+    people: [], approval: { ready: false, blocked_by: ["no_extraction"], undecided: [], needs_review: [],
+      content_sha256: null }, snapshot: null,
+  });
   // Transcript workspace (TranscriptView): the version the page shows is
   // the only one, without timed segments, and nothing is out of date
   vi.mocked(getTranscriptVersions).mockImplementation(async () => {
@@ -968,7 +983,8 @@ describe("review actions for an out-of-date draft", () => {
 
   it.each([
     ["DRAFT", ["Mark as Reviewed"]],
-    ["REVIEWED", ["Return to Draft", "Reject FIR", "Approve FIR"]],
+    // The draft is no longer approved here (M5): field review approves
+    ["REVIEWED", ["Return to Draft", "Reject FIR"]],
   ])("keeps the actions of a current %s draft unchanged", async (status, buttons) => {
     vi.mocked(getCaseDetail).mockResolvedValue(
       detail(registeredCase({ status }), {
@@ -977,6 +993,8 @@ describe("review actions for an out-of-date draft", () => {
     );
     openReview();
     for (const name of buttons) expect(await screen.findByRole("button", { name })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Approve FIR" })).toBeNull();
+    if (status === "REVIEWED") expect(screen.getByTestId("approval-moved").textContent).toMatch(/field review/);
     expect(screen.queryByText(/before it can be reviewed or approved/)).toBeNull();
     // Step 6: a current draft can be regenerated (after confirmation), never as a stale-draft step
     expect(screen.getByRole("button", { name: "Regenerate FIR draft" }).disabled).toBe(false);
@@ -1419,18 +1437,18 @@ describe("status changes while anything is unsaved", () => {
     expect(screen.getByLabelText(/Phone number/).value).toBe("+91 98765 43210");
   });
 
-  it("block approval too, naming every panel with unsaved changes", async () => {
+  it("block rejection too, naming every panel with unsaved changes", async () => {
     vi.mocked(getCaseDetail).mockResolvedValue(withDraft("REVIEWED"));
     const { user } = openReview();
     await MAKE_DIRTY["people and roles"](user);
     await MAKE_DIRTY["transcript correction"](user);
 
-    const approve = screen.getByRole("button", { name: "Approve FIR" });
-    expect(isDisabled(approve)).toBe(true);
+    const reject = screen.getByRole("button", { name: "Reject FIR" });
+    expect(isDisabled(reject)).toBe(true);
     expect(
-      screen.getByText(/unsaved changes first \(transcript correction, people and roles\)/),
-    ).toBeTruthy();
-    await act(async () => reactOnClick(approve)());
+      screen.getAllByText(/unsaved changes first \(transcript correction, people and roles\)/).length,
+    ).toBeGreaterThan(0);
+    await act(async () => reactOnClick(reject)());
     expect(updateCaseStatus).not.toHaveBeenCalled();
   });
 
@@ -1454,7 +1472,7 @@ describe("status changes while anything is unsaved", () => {
   it("are available with nothing unsaved", async () => {
     vi.mocked(getCaseDetail).mockResolvedValue(withDraft("REVIEWED"));
     openReview();
-    for (const name of ["Return to Draft", "Reject FIR", "Approve FIR"]) {
+    for (const name of ["Return to Draft", "Reject FIR"]) {
       expect(isDisabled(await screen.findByRole("button", { name }))).toBe(false);
     }
     expect(screen.queryByText(/Save or discard your unsaved changes first/)).toBeNull();
@@ -1806,18 +1824,21 @@ describe("Extraction review warnings on the review page", () => {
     expect(screen.queryByText("Officer verification required")).toBeNull();
   });
 
-  it("keeps the review and approval workflow unchanged", async () => {
+  it("keeps the draft review workflow unchanged (approval is field review)", async () => {
     vi.mocked(getCaseDetail).mockResolvedValue(withWarnings([warning], "REVIEWED"));
     vi.mocked(updateCaseStatus).mockResolvedValue({});
     const { user } = openReview();
     await screen.findByRole("region", { name: "Extraction review warnings" });
-    for (const name of ["Return to Draft", "Reject FIR", "Approve FIR"]) {
+    for (const name of ["Return to Draft", "Reject FIR"]) {
       expect(screen.getByRole("button", { name }).disabled).toBe(false);
     }
-    await user.click(screen.getByRole("button", { name: "Approve FIR" }));
+    expect(screen.queryByRole("button", { name: "Approve FIR" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Reject FIR" }));
     await waitFor(() =>
-      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "APPROVED", ""),
+      expect(updateCaseStatus).toHaveBeenCalledWith(CASE_ID, "REJECTED", ""),
     );
+    // The draft route is never asked to approve
+    expect(updateCaseStatus).not.toHaveBeenCalledWith(CASE_ID, "APPROVED", expect.anything());
     // Nothing else is sent: no entity, transcript or draft update
     expect(updateEntities).not.toHaveBeenCalled();
     expect(updateTranscript).not.toHaveBeenCalled();
@@ -2075,5 +2096,48 @@ describe("processing of the recording on the case page", () => {
     await advance(20000);
     expect(getProcessingStatus).not.toHaveBeenCalled();
     expect(screen.queryByTestId("processing-status")).toBeNull();
+  });
+});
+
+// ============== Field approval on the case page (M5) ==============
+
+describe("field review on the case page", () => {
+  it("shows the field review panel for a case with a transcript", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: { ...transcript, version_number: 1 }, entities }),
+    );
+    openReview();
+    expect(await screen.findByRole("heading", { name: "Field review and approval" })).toBeTruthy();
+    expect(getFieldReview).toHaveBeenCalledWith(CASE_ID);
+  });
+
+  it("shows a field-approved case as approved and offers the approved PDF, even with a draft in DRAFT", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase({ status: "APPROVED" }), {
+        transcript: { ...transcript, version_number: 1 }, entities, fir_draft: draft("DRAFT"),
+      }),
+    );
+    openReview();
+    expect(await screen.findByRole("button", { name: "Download approved FIR (PDF)" })).toBeTruthy();
+    expect(screen.getAllByText(/Approved/).length).toBeGreaterThan(0);
+    // The draft cannot be edited or reviewed once the case is approved
+    expect(screen.queryByRole("button", { name: "Edit FIR" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Mark as Reviewed" })).toBeNull();
+  });
+
+  it("offers the approved PDF of a field-approved case that has no draft", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase({ status: "APPROVED" }), { transcript: { ...transcript, version_number: 1 }, entities }),
+    );
+    openReview();
+    expect(await screen.findByRole("button", { name: "Download approved FIR (PDF)" })).toBeTruthy();
+  });
+
+  it("labels the PDF of a case that is not approved as a draft", async () => {
+    vi.mocked(getCaseDetail).mockResolvedValue(
+      detail(registeredCase(), { transcript: { ...transcript, version_number: 1 }, entities, fir_draft: draft() }),
+    );
+    openReview();
+    expect(await screen.findByRole("button", { name: "Download draft PDF" })).toBeTruthy();
   });
 });

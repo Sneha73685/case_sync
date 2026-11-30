@@ -22,7 +22,7 @@ from sqlalchemy.orm import sessionmaker
 
 from migration_support import (
     APP_TABLES, BACKEND_DIR, BASELINE, BASELINE_DDL, HEAD, INTAKE_TRIGGERS, SEGMENT_TRIGGERS, OFFICER_TABLES, OFFICER_TRIGGERS,
-    PEOPLE_TABLES, PEOPLE_TRIGGERS, REVIEW_TABLES, REVIEW_TRIGGERS, SEGMENT_TABLES, TRANSCRIPT_VERSIONS,
+    CASE_OFFICER_TABLES, PEOPLE_TABLES, PEOPLE_TRIGGERS, REVIEW_TABLES, REVIEW_TRIGGERS, SEGMENT_TABLES, TRANSCRIPT_VERSIONS,
     build_legacy_database, config, connect, grant_deletion_permit, objects, revision, schema,
     without_version_table,
 )
@@ -174,7 +174,7 @@ def test_empty_database_migrates_to_head(head):
 
     assert revision(head) == [HEAD]
     assert set(snapshot["tables"]) == (APP_TABLES | PEOPLE_TABLES | OFFICER_TABLES | SEGMENT_TABLES | REVIEW_TABLES
-                                       | {"alembic_version"})
+                                       | CASE_OFFICER_TABLES | {"alembic_version"})
     # The head schema also has the case_people trigger of 0005_case_people
     assert {name for kind, name in snapshot["objects"] if kind == "trigger"} == \
         TRIGGERS | PEOPLE_TRIGGERS | OFFICER_TRIGGERS | INTAKE_TRIGGERS | SEGMENT_TRIGGERS | REVIEW_TRIGGERS

@@ -24,6 +24,12 @@ Tables:
 - FIRSnapshot: The approved, hashed snapshot of a case's fields; one per
   case, immutable (0014_field_review)
 - AuditEvent: One audited action, append-only (0014_field_review)
+- CaseOfficer: An officer who may work on a case: its one owner, or an
+  officer the owner assigned (0015_case_officers)
+
+The approval invariant (APPROVAL_INVARIANT below): a case becomes APPROVED
+only together with its immutable FIRSnapshot, and an FIR draft never
+becomes APPROVED. It is checked on every flush, whatever code path sets it.
 """
 
 import uuid
@@ -34,8 +40,8 @@ from sqlalchemy import (
     UniqueConstraint, event
 )
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.orm import object_session, relationship
+from sqlalchemy import inspect as sa_inspect, text
+from sqlalchemy.orm import Session, object_session, relationship
 import enum
 
 from database import Base
@@ -288,6 +294,14 @@ class Case(Base):
         "FIRSnapshot",
         back_populates="case",
         uselist=False,
+        cascade="all, delete-orphan"
+    )
+    # The officers who may work on the case (0015_case_officers): its owner
+    # and the officers assigned to it. Deleted with the case.
+    officers = relationship(
+        "CaseOfficer",
+        back_populates="case",
+        order_by="CaseOfficer.assigned_at",
         cascade="all, delete-orphan"
     )
 
@@ -1824,3 +1838,104 @@ for _table, _triggers in ((FieldDecision.__table__, FIELD_DECISION_TRIGGERS),
                           (AuditEvent.__table__, AUDIT_TRIGGERS)):
     for _trigger in _triggers.values():
         event.listen(_table, "after_create", DDL(_trigger).execute_if(dialect="sqlite"))
+
+
+# ============== Case officers (0015_case_officers) ==============
+
+CASE_OFFICER_OWNER = "owner"
+CASE_OFFICER_ASSIGNED = "assigned"
+CASE_OFFICER_ROLES = (CASE_OFFICER_OWNER, CASE_OFFICER_ASSIGNED)
+
+
+class CaseOfficer(Base):
+    """
+    An officer who may work on a case (services/case_access.py).
+
+    Each case has at most one ``owner`` (the officer who created it, until
+    ownership is transferred) and any number of ``assigned`` officers, whom
+    the owner added. Only these officers can read or change the case, review
+    and decide its fields, approve it or download its PDF; to every other
+    officer it does not exist (404). A case created before 0015 has no row:
+    nobody can open it until an operator assigns it (manage_officers.py
+    assign-case). Every change is audited (case.officer_*).
+    """
+    __tablename__ = "case_officers"
+    # Names and expressions identical to 0015_case_officers (a test compares
+    # the model schema with the migrated one).
+    __table_args__ = (
+        ForeignKeyConstraint(["case_id"], ["cases.id"], name="fk_case_officers_case_id",
+                             ondelete="CASCADE"),
+        ForeignKeyConstraint(["officer_id"], ["officers.id"], name="fk_case_officers_officer_id",
+                             ondelete="RESTRICT"),
+        ForeignKeyConstraint(["assigned_by_officer_id"], ["officers.id"],
+                             name="fk_case_officers_assigned_by_officer_id", ondelete="RESTRICT"),
+        UniqueConstraint("case_id", "officer_id", name="uq_case_officers_case_id_officer_id"),
+        CheckConstraint("role IN ('owner', 'assigned')", name="ck_case_officers_role_valid"),
+        Index("uq_case_officers_one_owner", "case_id", unique=True,
+              sqlite_where=text("role = 'owner'")),
+        Index("ix_case_officers_officer_id", "officer_id"),
+    )
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    case_id = Column(UUID(as_uuid=True), nullable=False)
+    officer_id = Column(UUID(as_uuid=True), nullable=False)
+    role = Column(String(8), nullable=False)
+    assigned_by_officer_id = Column(UUID(as_uuid=True), nullable=False)
+    assigned_at = Column(DateTime, nullable=False, default=utc_now)
+
+    case = relationship("Case", back_populates="officers")
+    officer = relationship("Officer", foreign_keys=[officer_id])
+
+    def __repr__(self):
+        return f"<CaseOfficer(case_id={self.case_id}, officer_id={self.officer_id}, role={self.role})>"
+
+
+# ============== The approval invariant ==============
+
+APPROVAL_INVARIANT = (
+    "A case becomes APPROVED only through field approval (C12), together with its "
+    "immutable FIR snapshot; an FIR draft is never approved."
+)
+
+
+class ApprovalInvariantError(RuntimeError):
+    """A flush would approve a case without its snapshot, or approve an FIR draft."""
+
+
+def _is_approved_status(value) -> bool:
+    return getattr(value, "value", value) == CaseStatusEnum.APPROVED.value
+
+
+def _status_becomes_approved(session, obj) -> bool:
+    if not _is_approved_status(obj.status):
+        return False
+    return obj in session.new or bool(sa_inspect(obj).attrs.status.history.added)
+
+
+@event.listens_for(Session, "before_flush")
+def _enforce_approval_invariant(session, _flush_context, _instances):
+    """
+    Refuse (ApprovalInvariantError, nothing written) a flush that sets a
+    case to APPROVED without a snapshot of that case in the same flush or
+    already stored, or that sets an FIR draft to APPROVED. Applies to every
+    session, so no route or service can approve any other way. Rows changed
+    by raw SQL are not seen here: the snapshot lock (case_status.is_approved)
+    and the immutability triggers cover those.
+    """
+    changed = [obj for obj in list(session.new) + list(session.dirty)
+               if isinstance(obj, (Case, FIRDraft))]
+    if not changed:
+        return
+    pending = {obj.case_id for obj in session.new if isinstance(obj, FIRSnapshot)}
+    for obj in changed:
+        if not _status_becomes_approved(session, obj):
+            continue
+        if isinstance(obj, FIRDraft):
+            raise ApprovalInvariantError(APPROVAL_INVARIANT)
+        if obj.id is not None and obj.id in pending:
+            continue
+        with session.no_autoflush:
+            stored = obj.id is not None and session.query(FIRSnapshot.id).filter(
+                FIRSnapshot.case_id == obj.id).first() is not None
+        if not stored:
+            raise ApprovalInvariantError(APPROVAL_INVARIANT)

@@ -114,10 +114,13 @@ def upload_to(client, case_id, filename="statement.wav", content=SYNTHETIC_AUDIO
 def complete_and_approve(client, case_id):
     assert client.post(f"/api/ner/extract/{case_id}").status_code == 200
     assert client.post(f"/api/fir/generate/{case_id}").status_code == 200
-    for status in ("REVIEWED", "APPROVED"):
-        response = client.put(f"/api/review/status/{case_id}",
-                              json={"status": status, "officer_name": "Synthetic Officer"})
-        assert response.status_code == 200
+    response = client.put(f"/api/review/status/{case_id}",
+                          json={"status": "REVIEWED", "officer_name": "Synthetic Officer"})
+    assert response.status_code == 200
+    # Approved as the application approves (M5): field decisions, then field approval
+    from test_field_approval import approve, decide_all
+    decide_all(client, case_id)
+    assert approve(client, case_id).status_code == 201
 
 
 # ============================================================ registration

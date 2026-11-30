@@ -24,11 +24,13 @@ Synthetic, fictional data only, on the isolated test database and folders
 
 import sqlite3
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from sqlalchemy.engine import make_url
 
-from conftest import TEST_OFFICER_LABEL, officer_label
+from conftest import TEST_OFFICER_LABEL, assign_officer, officer_label
+from routes.review import LEGACY_APPROVAL_RETIRED_MESSAGE
 from conftest import INTAKE_FORM
 
 from core.config import settings
@@ -49,6 +51,7 @@ APPROVAL_NOTE = "Approved after the place was completed (synthetic)."
 OFFICER = {key: officer_label(f"RR-{key}", f"Officer {key}") for key in "ABCDEFG"}
 _BADGE = {label: f"RR-{key}" for key, label in OFFICER.items()}
 _officer_client = None
+_ASSIGNED = set()
 
 
 # --- helpers ---------------------------------------------------------------------------------
@@ -109,10 +112,21 @@ def _set_status(client, case_id, status, officer=None, notes=None):
     if officer is not None:
         badge = _BADGE[officer]
         acting = _officer_client(badge, f"Officer {badge[-1]}")
+        # The officer works on the case (services/case_access.py)
+        if (case_id, badge) not in _ASSIGNED:
+            assign_officer(UUID(str(case_id)), badge)
+            _ASSIGNED.add((case_id, badge))
     body = {"status": status, "officer_name": "Spoofed Name (ignored)"}
     if notes is not None:
         body["notes"] = notes
     return acting.put(f"/api/review/status/{case_id}", json=body)
+
+
+def _refused_approval(client, case_id, officer, notes=None):
+    """The draft route no longer approves (M5): refused, nothing written."""
+    response = _set_status(client, case_id, "APPROVED", officer, notes=notes)
+    assert (response.status_code, response.json()) == (400, {"detail": LEGACY_APPROVAL_RETIRED_MESSAGE})
+    return response
 
 
 def _ok(response):
@@ -189,14 +203,14 @@ def test_a_rejection_reason_survives_edit_review_and_approval(client, reviewed_c
     assert (re_reviewed["reviewed_by"], re_reviewed["rejected_by"],
             re_reviewed["rejection_reason"]) == (OFFICER["C"], OFFICER["B"], R1)
 
-    # Approved by Officer D with a different note: the note does not replace the reason
-    _ok(_set_status(client, case_id, "APPROVED", OFFICER["D"], notes=APPROVAL_NOTE))
+    # An approval by Officer D through the draft route is refused (M5): its
+    # note replaces nothing, and the reason stays
+    _refused_approval(client, case_id, OFFICER["D"], notes=APPROVAL_NOTE)
     final = _draft(client, case_id)
     assert _attribution(final) == {
-        "status": "APPROVED", "reviewed_by": OFFICER["C"], "rejected_by": OFFICER["B"],
-        "approved_by": OFFICER["D"], "rejection_reason": R1,
-        # existing behaviour of officer_notes on a status change: replaced by the new notes
-        "officer_notes": APPROVAL_NOTE,
+        "status": "REVIEWED", "reviewed_by": OFFICER["C"], "rejected_by": OFFICER["B"],
+        "approved_by": None, "rejection_reason": R1,
+        "officer_notes": edited["officer_notes"],
     }
     # The same values are reported by the case detail and stored in the database
     assert _attribution(_detail_draft(client, case_id)) == _attribution(final)
@@ -215,7 +229,7 @@ def test_the_original_defect_the_reason_is_still_recorded_after_an_approval_note
     _ok(_set_status(client, case_id, "REJECTED", OFFICER["B"], notes=R1))
     _edit(client, case_id, "\nSynthetic correction.")
     _ok(_set_status(client, case_id, "REVIEWED", OFFICER["C"]))
-    _ok(_set_status(client, case_id, "APPROVED", OFFICER["D"], notes=APPROVAL_NOTE))
+    _refused_approval(client, case_id, OFFICER["D"], notes=APPROVAL_NOTE)
 
     assert R1 in _draft(client, case_id).values()
     assert R1 in _stored(case_id).values()
@@ -304,7 +318,7 @@ def test_d_a_review_or_approval_without_notes_keeps_reason_and_notes(client, rev
     _edit(client, case_id, "\nSynthetic correction.")
 
     _ok(_set_status(client, case_id, "REVIEWED", OFFICER["C"]))
-    _ok(_set_status(client, case_id, "APPROVED", OFFICER["D"]))
+    _refused_approval(client, case_id, OFFICER["D"])
 
     final = _draft(client, case_id)
     assert (final["rejection_reason"], final["officer_notes"]) == (R1, R1)
@@ -347,11 +361,11 @@ def test_d_returning_to_draft_regenerating_and_correcting_keep_the_reason(
 
 def test_d_a_draft_never_rejected_has_no_reason(client, reviewed_case):
     case_id = reviewed_case
-    _ok(_set_status(client, case_id, "APPROVED", OFFICER["D"], notes=APPROVAL_NOTE))
+    _refused_approval(client, case_id, OFFICER["D"], notes=APPROVAL_NOTE)
 
     final = _draft(client, case_id)
     assert (final["rejected_by"], final["rejection_reason"], final["officer_notes"]) == (
-        None, None, APPROVAL_NOTE)
+        None, None, None)
     assert _stored(case_id)["rejection_reason"] is None
 
 

@@ -259,6 +259,88 @@ def sign_in(test_client, badge=TEST_OFFICER_BADGE, password=TEST_OFFICER_PASSWOR
     return response
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _cases_made_by_tests_are_owned_by_the_test_officer(test_officer_id):
+    """
+    Case-level authorisation (services/case_access.py): only a case's owner
+    and assigned officers can reach it. A case a test inserts directly
+    (make_case, db.add(Case(...))) rather than through the API is given the
+    test officer as its owner, as if the test officer had created it; a
+    case created through the API gets its owner from the route. Tests of
+    authorisation itself remove or change these rows explicitly.
+    """
+    import uuid as _uuid
+
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    from core.timeutils import utc_now
+    from models.models import CASE_OFFICER_OWNER, Case, CaseOfficer
+
+    from database import engine as test_engine
+
+    def give_owner(session, _context, _instances):
+        new_cases = [obj for obj in session.new if isinstance(obj, Case)]
+        if not new_cases:
+            return
+        # Only the test database has the test officer (migration tests use their own)
+        bind = session.get_bind()
+        if str(getattr(bind, "url", None)) != str(test_engine.url):
+            return
+        owned = {obj.case_id for obj in session.new if isinstance(obj, CaseOfficer)}
+        for case in new_cases:
+            if case.id is None:
+                case.id = _uuid.uuid4()
+            if case.id not in owned:
+                session.add(CaseOfficer(case_id=case.id, officer_id=test_officer_id,
+                                        role=CASE_OFFICER_OWNER,
+                                        assigned_by_officer_id=test_officer_id,
+                                        assigned_at=utc_now()))
+
+    event.listen(Session, "before_flush", give_owner)
+    yield
+    event.remove(Session, "before_flush", give_owner)
+
+
+def assign_officer(case_id, badge):
+    """Assign the officer with ``badge`` to the case (directly in the test database)."""
+    from core.timeutils import utc_now
+    from database import SessionLocal
+    from models.models import CASE_OFFICER_ASSIGNED, CaseOfficer, Officer
+
+    with SessionLocal() as session:
+        officer = session.query(Officer).filter(Officer.badge_id == badge).one()
+        session.add(CaseOfficer(case_id=case_id, officer_id=officer.id, role=CASE_OFFICER_ASSIGNED,
+                                assigned_by_officer_id=officer.id, assigned_at=utc_now()))
+        session.commit()
+
+
+def legacy_approve(case_id, *, draft=True, approved_by=None, approved_by_officer_id=None,
+                   approved_at=None):
+    """
+    Mark a case APPROVED as an approval made before field approval (M5)
+    left it: the case (and, with ``draft``, its FIR draft) APPROVED, with no
+    snapshot and no audit event. No route can do this any more, and the
+    models refuse it (models.APPROVAL_INVARIANT), so it is written with SQL,
+    as such rows exist in an older database.
+    """
+    from sqlalchemy import text
+
+    from database import SessionLocal
+
+    hex_id = case_id.hex if hasattr(case_id, "hex") else str(case_id).replace("-", "")
+    with SessionLocal() as session:
+        session.execute(text("UPDATE cases SET status = 'APPROVED' WHERE id = :id"), {"id": hex_id})
+        if draft:
+            session.execute(text(
+                "UPDATE fir_drafts SET status = 'APPROVED', approved_by = :by, "
+                "approved_by_officer_id = :by_id, approved_at = :at WHERE case_id = :id"),
+                {"id": hex_id, "by": approved_by,
+                 "by_id": approved_by_officer_id.hex if approved_by_officer_id else None,
+                 "at": approved_at})
+        session.commit()
+
+
 @pytest.fixture(scope="session")
 def client(_schema_at_head, test_officer_id):
     """A test client signed in as the synthetic test officer."""

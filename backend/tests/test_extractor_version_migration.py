@@ -92,7 +92,7 @@ def test_revision_follows_0012_is_head_and_fits_the_version_table():
     assert module.down_revision == TRANSCRIPT_SEGMENTS
     # 0014_field_review follows it (test_field_review_migration.py)
     script = ScriptDirectory.from_config(Config(str(BACKEND_DIR / "alembic.ini")))
-    assert script.get_revision(HEAD).down_revision == EXTRACTOR_VERSION
+    assert script.get_revision("0014_field_review").down_revision == EXTRACTOR_VERSION
     assert len(module.revision) <= 32  # alembic_version.version_num is VARCHAR(32)
 
 

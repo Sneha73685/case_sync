@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from conftest import INTAKE_FORM
+from conftest import legacy_approve
 from sqlalchemy.exc import IntegrityError
 
 from core.config import settings
@@ -447,10 +448,8 @@ def test_correction_can_be_made_until_the_case_is_approved(client, db, case, sta
 
 
 def test_correction_of_an_approved_case_is_refused_and_stores_nothing(client, db, case):
-    from models.models import CaseStatusEnum
-
-    case.status = CaseStatusEnum.APPROVED
-    db.commit()
+    legacy_approve(case.id, draft=False)  # SQL: the models refuse it without a snapshot
+    db.expire_all()
 
     response = _correct(client, case.id, "Corrected text.", 1)
 
@@ -901,7 +900,9 @@ def test_invalid_version_relationships_are_rejected_by_the_database(db, case, fi
 def test_unknown_case_returns_404_everywhere(client):
     unknown = uuid4()
 
-    assert client.get(_url(unknown)).json() == {"detail": "Transcript not found"}
+    # Every case route answers an unknown case as it answers a case of another
+    # officer, before the route runs (services/case_access.py)
+    assert client.get(_url(unknown)).json() == {"detail": "Case not found"}
     assert client.get(_url(unknown)).status_code == 404
     assert client.get(f"{_url(unknown)}/versions").status_code == 404
     assert _correct(client, unknown, "Corrected.", 1).status_code == 404

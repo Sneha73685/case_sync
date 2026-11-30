@@ -112,8 +112,10 @@ export async function toApiError(error) {
     ({ message, fieldErrors } = formatValidationErrors(data.detail));
   } else {
     // Only the backend's own message text is shown ("detail", or "message"
-    // of the generic error). Anything else falls back to a plain message.
-    message = [data?.detail, data?.message].find(
+    // of the generic error, or the "message" of a structured detail such as
+    // a field approval that is not ready). Anything else falls back to a
+    // plain message.
+    message = [data?.detail, data?.detail?.message, data?.message].find(
       (value) => typeof value === "string" && value.trim() !== "",
     );
   }
@@ -123,6 +125,12 @@ export async function toApiError(error) {
   );
   result.status = error.response?.status ?? null;
   result.fieldErrors = fieldErrors;
+  // A structured refusal (an object "detail", e.g. the blocking fields of a
+  // field approval that is not ready), kept for the page to show
+  result.detail =
+    data?.detail && typeof data.detail === "object" && !Array.isArray(data.detail)
+      ? data.detail
+      : null;
   return result;
 }
 
@@ -530,11 +538,14 @@ export const updateFIRDraft = async (caseId, data) => {
 // ============== Review APIs ==============
 
 /**
- * Update case status. The officer recorded for a review, approval or
- * rejection is the signed-in officer, taken by the server from the session;
- * no officer name is sent.
+ * Update the status of the FIR draft (template draft workflow). The officer
+ * recorded for a review or rejection is the signed-in officer, taken by the
+ * server from the session; no officer name is sent.
+ *
+ * APPROVED is refused by the server: a case is approved only through field
+ * review (approveFields below), which stores the immutable snapshot.
  * @param {string} caseId - Case UUID
- * @param {string} status - New status (DRAFT, REVIEWED, APPROVED, REJECTED)
+ * @param {string} status - New status (DRAFT, REVIEWED, REJECTED)
  * @param {string} notes - Optional notes
  * @returns {Promise} Status update response
  */
@@ -611,9 +622,13 @@ export const deleteCase = async (caseId) => {
 // ============== PDF APIs ==============
 
 /**
- * Generate and download PDF
+ * Generate and download the FIR PDF. The server decides which document it
+ * is: the approved FIR rendered from the case's immutable snapshot, or, for a
+ * case not approved, the draft marked as such (header X-CaseSync-Document).
+ * An approved case without a valid snapshot is refused (409), never printed
+ * from its draft.
  * @param {string} caseId - Case UUID
- * @returns {Promise} PDF blob for download
+ * @returns {Promise} { success, filename, document: "approved-snapshot" | "draft" | null }
  */
 export const downloadPDF = async (caseId) => {
   const response = await api.get(`/pdf/generate/${caseId}`, {
@@ -642,7 +657,11 @@ export const downloadPDF = async (caseId) => {
   link.remove();
   window.URL.revokeObjectURL(url);
 
-  return { success: true, filename };
+  return {
+    success: true,
+    filename,
+    document: response.headers["x-casesync-document"] ?? null,
+  };
 };
 
 /**
@@ -652,6 +671,70 @@ export const downloadPDF = async (caseId) => {
  */
 export const getPDFPreview = async (caseId) => {
   const response = await api.get(`/pdf/preview/${caseId}`);
+  return response.data;
+};
+
+// ============== Field review (C12) APIs ==============
+//
+// The IIF-I fields of a case with their AI candidates, evidence and the
+// officer's decisions, and the field approval that stores the immutable FIR
+// snapshot. The server is authoritative for everything here: readiness, the
+// approval hash and every refusal. The client never computes the hash.
+
+const fieldsPath = (caseId) => `/fields/${segment(caseId)}`;
+
+/**
+ * The field review state (GET /api/fields/{case_id}): fields by FIR section,
+ * candidates with evidence, current decisions, unassigned mentions and the
+ * approval readiness (with the server's preview hash).
+ */
+export const getFieldReview = async (caseId) => {
+  const response = await api.get(fieldsPath(caseId));
+  return response.data;
+};
+
+/**
+ * Record one decision on one field. `decision` holds field_id, action,
+ * source_transcript_id and expected_revision (the field's revision as shown,
+ * null when it had none), and the keys the action takes (candidate_id,
+ * source, value, evidence, reason, phone_owner_confirmed). A field decided
+ * meanwhile by someone else is refused with 409: nothing is overwritten.
+ */
+export const recordFieldDecision = async (caseId, decision) => {
+  const response = await api.post(`${fieldsPath(caseId)}/decisions`, decision);
+  return response.data;
+};
+
+/**
+ * Extract again from the current transcript (audited). Decisions are kept;
+ * those resting on an earlier version are reported as needing review.
+ */
+export const reextractFields = async (caseId) => {
+  const response = await api.post(`${fieldsPath(caseId)}/reextract`, {}, {
+    timeout: LONG_OPERATION_TIMEOUT,
+  });
+  return response.data;
+};
+
+/**
+ * Approval readiness and the content_sha256 the server would store
+ * (GET /api/fields/{case_id}/approval). Nothing is written.
+ */
+export const getApprovalPreview = async (caseId) => {
+  const response = await api.get(`${fieldsPath(caseId)}/approval`);
+  return response.data;
+};
+
+/**
+ * Approve the fields as reviewed: `contentSha256` is exactly the hash the
+ * server previewed. Returns { snapshot_id, content_sha256, approved_at,
+ * approved_by }. Refused with 409 when the fields changed since the
+ * preview, 422 when they are not ready.
+ */
+export const approveFields = async (caseId, contentSha256) => {
+  const response = await api.post(`${fieldsPath(caseId)}/approve`, {
+    content_sha256: contentSha256,
+  });
   return response.data;
 };
 

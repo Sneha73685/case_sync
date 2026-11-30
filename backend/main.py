@@ -25,6 +25,8 @@ from database import (
 # Import routers
 from routes import auth, cases, upload, ner, fir, review, pdf, people, fields
 from services import asr
+from services.case_access import require_case_access
+from services.extraction.ner import pretrained_ner
 
 logging.basicConfig(
     level=logging.DEBUG if settings.DEBUG else logging.INFO,
@@ -241,60 +243,64 @@ app.include_router(
 )
 
 REQUIRE_OFFICER = [Depends(current_officer)]
+# Every case router: the signed-in officer, and for each route with a
+# {case_id} only an officer of that case (services/case_access.py; any
+# other officer gets 404 "Case not found", as for an unknown case).
+REQUIRE_CASE_OFFICER = [Depends(current_officer), Depends(require_case_access)]
 
 app.include_router(
     cases.router,
     prefix="/api/cases",
-    dependencies=REQUIRE_OFFICER,
+    dependencies=REQUIRE_CASE_OFFICER,
     tags=["Case Processing"]
 )
 
 app.include_router(
     upload.router,
     prefix="/api/upload",
-    dependencies=REQUIRE_OFFICER,
+    dependencies=REQUIRE_CASE_OFFICER,
     tags=["Audio Upload"]
 )
 
 app.include_router(
     ner.router,
     prefix="/api/ner",
-    dependencies=REQUIRE_OFFICER,
+    dependencies=REQUIRE_CASE_OFFICER,
     tags=["Entity Extraction"]
 )
 
 app.include_router(
     fir.router,
     prefix="/api/fir",
-    dependencies=REQUIRE_OFFICER,
+    dependencies=REQUIRE_CASE_OFFICER,
     tags=["FIR Generation"]
 )
 
 app.include_router(
     review.router,
     prefix="/api/review",
-    dependencies=REQUIRE_OFFICER,
+    dependencies=REQUIRE_CASE_OFFICER,
     tags=["Officer Review"]
 )
 
 app.include_router(
     pdf.router,
     prefix="/api/pdf",
-    dependencies=REQUIRE_OFFICER,
+    dependencies=REQUIRE_CASE_OFFICER,
     tags=["PDF Generation"]
 )
 
 app.include_router(
     people.router,
     prefix="/api/people",
-    dependencies=REQUIRE_OFFICER,
+    dependencies=REQUIRE_CASE_OFFICER,
     tags=["Case People"]
 )
 
 app.include_router(
     fields.router,
     prefix="/api/fields",
-    dependencies=REQUIRE_OFFICER,
+    dependencies=REQUIRE_CASE_OFFICER,
     tags=["Field Review"]
 )
 
@@ -303,16 +309,38 @@ app.include_router(
 @app.get("/health", tags=["System"])
 async def health_check():
     """
-    Health check endpoint for monitoring and load balancers.
-    Returns application status and version.
+    Liveness: the process answers. Returns the application status and
+    version and the status of the optional capabilities: speech-to-text and
+    the entity model (``entity_model``: services/extraction/ner.py,
+    PretrainedNER.status). Neither affects ``status``: without the entity
+    model, extraction uses the rules alone. Reading the entity model status
+    never loads the model and never contacts the Hub.
     """
     return {
         "status": "healthy",
         "app_name": settings.APP_NAME,
         "version": settings.APP_VERSION,
         "speech_service": asr.get_asr_adapter().engine,
-        "speech_service_configured": asr.get_asr_adapter().is_ready()
+        "speech_service_configured": asr.get_asr_adapter().is_ready(),
+        "entity_model": pretrained_ner.status(),
     }
+
+
+@app.get("/health/ready", tags=["System"])
+def readiness_check():
+    """
+    Readiness: the database answers and is at the schema revision this code
+    requires (the check the server makes at startup, read-only). 200 when
+    ready, 503 otherwise. Optional capabilities (speech-to-text, the entity
+    model) do not affect readiness; see /health. No error text is returned:
+    the reason is logged by type only.
+    """
+    try:
+        verify_schema_revision()
+    except Exception as exc:
+        logger.warning("Readiness check failed: %s", type(exc).__name__)
+        return JSONResponse(status_code=503, content={"status": "not_ready", "database": "unavailable"})
+    return {"status": "ready", "database": "ok"}
 
 
 # Root endpoint

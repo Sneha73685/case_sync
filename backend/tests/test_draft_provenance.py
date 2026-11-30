@@ -19,7 +19,10 @@ from uuid import UUID
 
 import pytest
 
-from conftest import TEST_OFFICER_LABEL
+from conftest import TEST_OFFICER_LABEL, legacy_approve
+from routes.review import LEGACY_APPROVAL_RETIRED_MESSAGE
+
+LEGACY_REFUSED = (400, {"detail": LEGACY_APPROVAL_RETIRED_MESSAGE})
 from models.models import Case, CaseStatusEnum, Entity, FIRDraft, Transcript, TranscriptOrigin
 
 ORIGINAL = "My name is Asha Verma. My bag was taken in Delhi."
@@ -395,7 +398,7 @@ def test_case_approved_before_the_correction_is_stored_is_refused(client, db, re
     """
     import routes.upload as upload_route
 
-    assert _set_status(client, reviewed.id, "APPROVED").status_code == 200
+    legacy_approve(reviewed.id)  # an approved case (the draft route no longer approves)
     monkeypatch.setattr(upload_route, "ensure_not_approved", lambda *_: None)
     before = _draft(db, reviewed.id)
 
@@ -409,10 +412,12 @@ def test_case_approved_before_the_correction_is_stored_is_refused(client, db, re
 
 # --- review and approval ---------------------------------------------------------------
 
-def test_draft_from_the_current_version_can_be_reviewed_and_approved(client, db, drafted):
+def test_draft_from_the_current_version_can_be_reviewed_but_the_draft_route_never_approves(
+        client, db, drafted):
     assert _set_status(client, drafted.id, "REVIEWED").status_code == 200
-    assert _set_status(client, drafted.id, "APPROVED").status_code == 200
-    assert _draft(db, drafted.id)[0]["status"] == "APPROVED"
+    response = _set_status(client, drafted.id, "APPROVED")
+    assert (response.status_code, response.json()) == LEGACY_REFUSED
+    assert _draft(db, drafted.id)[0]["status"] == "REVIEWED"
 
 
 def test_draft_with_unknown_provenance_cannot_be_reviewed(client, db, case):
@@ -432,8 +437,8 @@ def test_reviewed_draft_with_unknown_provenance_cannot_be_approved(client, db, c
 
     response = _set_status(client, case.id, "APPROVED")
 
-    assert response.status_code == 409
-    assert STALE_DRAFT in response.json()["detail"]
+    # Refused before provenance is looked at: the draft route never approves (M5)
+    assert (response.status_code, response.json()) == LEGACY_REFUSED
     assert _draft(db, case.id) == before
 
 
@@ -454,8 +459,7 @@ def test_reviewed_draft_from_an_older_version_cannot_be_approved(client, db, rev
 
     response = _set_status(client, reviewed.id, "APPROVED")
 
-    assert response.status_code == 409
-    assert STALE_DRAFT in response.json()["detail"]
+    assert (response.status_code, response.json()) == LEGACY_REFUSED
     assert _draft(db, reviewed.id) == before
 
 
@@ -496,64 +500,37 @@ def test_correction_committed_during_a_review_is_not_overwritten(client, db, dra
     assert [v[0] for v in _versions(db, drafted.id)] == [1, 2]
 
 
-def test_correction_committed_during_an_approval_is_not_overwritten(client, db, reviewed):
+def test_a_draft_approval_is_refused_before_anything_is_written(client, db, reviewed):
     """
-    REVIEWED -> APPROVED. The approval's checks (transition, draft REVIEWED,
-    current provenance) all pass. Then, at the last moment before the
-    approval's write transaction begins (SQLAlchemy's before_flush on the
-    session that is about to write APPROVED), a correction commits version 2
-    and returns the draft to DRAFT in a separate session. The approval's
-    UPDATE then runs and its check inside the write transaction must roll
-    it back.
-
-    Without the in-transaction recheck (routes/review.py), the approval's
-    UPDATE would set the case and the draft to APPROVED: this test fails.
+    Was: a correction committed during a draft approval rolled the approval
+    back. The draft route no longer approves (M5): it refuses before it
+    writes anything, so no flush that approves the draft ever starts (and
+    the models would refuse one: models.APPROVAL_INVARIANT).
     """
     from sqlalchemy import event
     from sqlalchemy.orm import Session
 
-    v1 = _version_id(db, reviewed.id, 1)
-    before, case_status = _draft(db, reviewed.id)
-    assert (before["status"], case_status) == ("REVIEWED", "REVIEWED")
-    assert before["source_transcript_id"] == v1 and _entity(db, reviewed.id)[4] == v1
+    before = _draft(db, reviewed.id)
+    approving_flushes = []
 
-    fired = []
+    def watch(session, _context, _instances):
+        if any(isinstance(obj, FIRDraft) and obj.status == CaseStatusEnum.APPROVED
+               for obj in session.dirty):
+            approving_flushes.append(True)
 
-    def correct_before_the_approval_is_written(session, _context, _instances):
-        writes_approval = any(
-            isinstance(obj, FIRDraft) and obj.status == CaseStatusEnum.APPROVED
-            for obj in session.dirty)
-        if fired or not writes_approval:
-            return
-        fired.append(True)
-        # Not yet committed by anyone: the correction lands mid-approval
-        assert [v[0] for v in _versions(db, reviewed.id)] == [1]
-        _correct_in_another_session(reviewed.id, CORRECTED, 1)
-
-    event.listen(Session, "before_flush", correct_before_the_approval_is_written)
+    event.listen(Session, "before_flush", watch)
     try:
         response = _set_status(client, reviewed.id, "APPROVED")
     finally:
-        event.remove(Session, "before_flush", correct_before_the_approval_is_written)
+        event.remove(Session, "before_flush", watch)
 
-    assert fired == [True], "the correction was not made during the approval"
-    assert response.status_code == 409
-    assert STALE_DRAFT in response.json()["detail"]
-
-    # Persisted state, read freshly after both operations finished: the
-    # correction's invalidation stands and nothing of the approval remains
-    after, case_status = _draft(db, reviewed.id)
-    assert (after["status"], after["reviewed_by"], after["approved_by"], case_status) == (
-        "DRAFT", None, None, "DRAFT")
-    assert {k: after[k] for k in ("content", "officer_notes", "source_transcript_id")} == \
-        {k: before[k] for k in ("content", "officer_notes", "source_transcript_id")}
-    assert after["source_transcript_id"] == v1
-    assert [v[0] for v in _versions(db, reviewed.id)] == [1, 2]
-    assert client.get(f"/api/fir/draft/{reviewed.id}").json()["is_stale"] is True
+    assert (response.status_code, response.json()) == LEGACY_REFUSED
+    assert approving_flushes == []
+    assert _draft(db, reviewed.id) == before
 
 
 def test_approved_case_restrictions_are_unchanged(client, db, reviewed):
-    assert _set_status(client, reviewed.id, "APPROVED").status_code == 200
+    legacy_approve(reviewed.id)
     before = _draft(db, reviewed.id)
 
     for response in (_correct(client, reviewed.id, CORRECTED, 1), _regenerate(client, reviewed.id),
@@ -567,7 +544,7 @@ def test_legacy_case_recovers_through_the_normal_workflow(client, db, make_case)
     legacy = make_case(text=ORIGINAL, entities=ENTITIES, legacy_entities=True)
     _add_legacy_draft(db, legacy.id, CaseStatusEnum.REVIEWED, reviewed_by="Earlier Officer")
 
-    assert _set_status(client, legacy.id, "APPROVED").status_code == 409
+    assert _set_status(client, legacy.id, "APPROVED").status_code == 400  # never through the draft
     assert _regenerate(client, legacy.id).status_code == 409
 
     assert client.post(f"/api/ner/extract/{legacy.id}").status_code == 200
@@ -577,7 +554,8 @@ def test_legacy_case_recovers_through_the_normal_workflow(client, db, make_case)
     assert draft["source_transcript_id"] == _version_id(db, legacy.id, 1)
 
     assert _set_status(client, legacy.id, "REVIEWED").status_code == 200
-    assert _set_status(client, legacy.id, "APPROVED").status_code == 200
+    # Approval itself is field approval (tests/test_field_approval.py)
+    assert _set_status(client, legacy.id, "APPROVED").status_code == 400
 
 
 # --- responses -----------------------------------------------------------------------

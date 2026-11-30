@@ -15,6 +15,7 @@ import uuid
 import pytest
 
 from conftest import TEST_OFFICER_LABEL, officer_label
+from conftest import assign_officer, legacy_approve
 from models.models import Case, CaseStatusEnum, FIRDraft
 from routes.review import STALE_DRAFT_MESSAGE
 from schemas.schemas import ReviewStatusUpdate
@@ -62,24 +63,24 @@ def test_the_status_request_has_no_officer_field():
     assert not hasattr(update, "officer_name")
 
 
-def test_review_and_approval_record_the_signed_in_officers_not_the_submitted_name(
+def test_review_records_the_signed_in_officer_and_a_draft_approval_records_nobody(
         client, db, drafted, officer_client, test_officer_id):
+    """The draft route no longer approves (M5): the refused approval records no approver."""
     approver = officer_client("ID-APPROVER", "Identity Approver")
+    assign_officer(drafted.id, "ID-APPROVER")
 
     assert _status(client, drafted.id, "REVIEWED").status_code == 200
-    assert _status(approver, drafted.id, "APPROVED").status_code == 200
+    assert _status(approver, drafted.id, "APPROVED").status_code == 400
 
     draft = _row(db, drafted.id)
-    assert _identity(draft) == (
-        TEST_OFFICER_LABEL, test_officer_id,
-        officer_label("ID-APPROVER", "Identity Approver"), _officer_id(approver),
-        None, None)
+    assert _identity(draft) == (TEST_OFFICER_LABEL, test_officer_id, None, None, None, None)
     stored = " ".join(str(value) for value in _identity(draft) + (draft.officer_notes,))
     assert IMPERSONATED not in stored
 
 
 def test_rejection_records_the_signed_in_officer(client, db, drafted, officer_client, test_officer_id):
     rejecter = officer_client("ID-REJECTER", "Identity Rejecter")
+    assign_officer(drafted.id, "ID-REJECTER")
     assert _status(client, drafted.id, "REVIEWED").status_code == 200
 
     response = _status(rejecter, drafted.id, "REJECTED", notes="Synthetic reason.")
@@ -171,11 +172,13 @@ def test_historical_rejection_is_kept_while_the_new_review_is_authenticated(
 
 
 def test_a_historically_approved_case_stays_final_and_unchanged(client, db, drafted):
+    # Written with SQL, as such rows exist in an older database (the models
+    # refuse an approval without a snapshot: models.APPROVAL_INVARIANT)
     draft = _row(db, drafted.id)
-    case = db.query(Case).filter(Case.id == drafted.id).one()
-    draft.status = case.status = CaseStatusEnum.APPROVED
-    draft.reviewed_by, draft.approved_by = "Legacy Reviewer", "Legacy Approver"
+    draft.reviewed_by = "Legacy Reviewer"
     db.commit()
+    legacy_approve(drafted.id, approved_by="Legacy Approver")
+    db.expire_all()
     before = _identity(_row(db, drafted.id))
 
     for status in ("DRAFT", "REVIEWED", "REJECTED", "APPROVED"):
@@ -206,12 +209,13 @@ def test_a_stale_draft_still_cannot_be_reviewed_and_records_nobody(client, db, d
     assert _identity(_row(db, drafted.id)) == (None,) * 6
 
 
-def test_an_approved_case_records_no_later_officer(client, db, drafted, officer_client):
+def test_an_approved_case_records_no_later_officer(client, db, drafted, officer_client, test_officer_id):
     assert _status(client, drafted.id, "REVIEWED").status_code == 200
-    assert _status(client, drafted.id, "APPROVED").status_code == 200
+    legacy_approve(drafted.id, approved_by=TEST_OFFICER_LABEL, approved_by_officer_id=test_officer_id)
     before = _identity(_row(db, drafted.id))
 
     other = officer_client("ID-LATE", "Late Officer")
+    assign_officer(drafted.id, "ID-LATE")
     for status in ("DRAFT", "REVIEWED", "REJECTED", "APPROVED"):
         assert _status(other, drafted.id, status).status_code == 400
 

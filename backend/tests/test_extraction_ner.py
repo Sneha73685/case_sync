@@ -29,7 +29,10 @@ FAKE_SNAPSHOT = f"/fake-cache/models--dslim--bert-base-NER/snapshots/{ENGLISH_MO
 
 
 def fake_transformers(monkeypatch, pipeline, snapshot_download=None):
-    """Mocked transformers and huggingface_hub (no model, no cache read)."""
+    """Mocked transformers and huggingface_hub (no model, no cache read). The
+    fake snapshot has no files, so the file check is faked to pass as well
+    (it is tested in tests/test_model_readiness.py)."""
+    monkeypatch.setattr(ner, "model_file_problems", lambda snapshot, manifest: [])
     module = types.ModuleType("transformers")
     module.pipeline = pipeline
     monkeypatch.setitem(sys.modules, "transformers", module)

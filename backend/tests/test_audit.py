@@ -44,6 +44,8 @@ ALLOWED = {
     'undecided_field_ids': ['IIF1.01.DISTRICT', 'IIF1.06H.INF_TEL_NO'],
     'content_sha256': 'a' * 64, 'role': 'ACCUSED', 'person_id': str(uuid.uuid4()),
     'extractor_version': 'c10-v1', 'transcript_version': 3, 'refusal_kind': 'hash_mismatch',
+    # case.officer_* / case.owner_transferred (services/case_access.py)
+    'officer_id': str(uuid.uuid4()), 'previous_owner_id': str(uuid.uuid4()), 'via': 'api',
 }
 
 

@@ -16,6 +16,8 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import text
+from conftest import legacy_approve
 from sqlalchemy import event, text
 from sqlalchemy.orm import Session
 
@@ -788,8 +790,9 @@ def test_listing_people_uses_a_fixed_number_of_queries(client, db, make_case):
             _assign(client, case_.id, person["id"], "WITNESS")
 
     assert [len(_people(client, c.id).json()["people"]) for c in (small, large)] == [1, 12]
-    # One of them is the session lookup of the signed-in officer (core/auth.py)
-    assert count_queries(large.id) == count_queries(small.id) <= 5
+    # One of them is the session lookup of the signed-in officer (core/auth.py),
+    # one the case-officer check (services/case_access.py)
+    assert count_queries(large.id) == count_queries(small.id) <= 6
 
 
 # --- case deletion -------------------------------------------------------------------------------------
@@ -823,9 +826,9 @@ def test_approved_case_people_cannot_be_changed(client, db, imported):
     officer = _add(client, imported.id, "Meera Iyer").json()
     _assign(client, imported.id, person_id, "WITNESS")
     assert client.post(f"/api/fir/generate/{imported.id}").status_code == 200
-    for status in ("REVIEWED", "APPROVED"):
-        assert client.put(f"/api/review/status/{imported.id}",
-                          json={"status": status, "officer_name": "Officer Synthetic"}).status_code == 200
+    assert client.put(f"/api/review/status/{imported.id}",
+                      json={"status": "REVIEWED", "officer_name": "Officer Synthetic"}).status_code == 200
+    legacy_approve(imported.id)  # an approved case (the draft route no longer approves)
     before = _stored(db, imported.id)
 
     for response in (
@@ -929,7 +932,9 @@ def test_approval_committed_during_a_people_change_is_respected(client, db, impo
 
     def approve_elsewhere():
         def approve(session):
-            session.query(Case).filter(Case.id == imported.id).one().status = "APPROVED"
+            # SQL: the models refuse an approval without a snapshot
+            session.execute(text("UPDATE cases SET status = 'APPROVED' WHERE id = :id"),
+                            {"id": imported.id.hex})
         _run_in_another_session(approve)
 
     with _BeforeFlush(_writes(CasePersonRole), approve_elsewhere) as hook:

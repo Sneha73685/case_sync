@@ -14,6 +14,7 @@ import uuid
 from pathlib import Path
 
 import pytest
+from conftest import legacy_approve
 
 from core.config import settings
 from database import SessionLocal
@@ -627,7 +628,7 @@ def test_a_case_deleted_during_extraction_stores_nothing(new_case, fakes):
 def test_an_approved_case_is_never_processed(new_case, fakes):
     record, _ = fakes
     case_id = new_case()
-    _set(case_id, status=CaseStatusEnum.APPROVED)
+    legacy_approve(case_id, draft=False)  # SQL: the models refuse it without a snapshot
 
     assert run(case_id) is None
 

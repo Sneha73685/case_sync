@@ -16,6 +16,7 @@ import pytest
 
 from conftest import TEST_ORIGIN
 from conftest import INTAKE_FORM
+from conftest import legacy_approve
 from core.config import settings
 from models.models import Case, CaseStatusEnum, Entity, FIRDraft, Transcript
 from services.case_status import PROCESSING_IN_PROGRESS_MESSAGE
@@ -321,8 +322,8 @@ def test_only_a_failed_case_can_be_retried(client, db, make_case, scheduled, sta
 def test_an_approved_case_cannot_be_retried(client, db, make_case, scheduled):
     case = make_case(text=STATEMENT)
     set_processing(db, case.id, "failed", "internal")
-    stored(db, case.id).status = CaseStatusEnum.APPROVED
-    db.commit()
+    legacy_approve(case.id, draft=False)  # SQL: the models refuse it without a snapshot
+    db.expire_all()
 
     response = client.post(f"/api/cases/{case.id}/retry")
 
@@ -565,8 +566,8 @@ def test_the_guard_reads_the_persisted_status(client, make_case):
 def test_an_approved_case_answers_400_before_the_processing_guard(client, db, make_case):
     case = make_case(entities=ENTITIES, text=STATEMENT)
     set_processing(db, case.id, "queued")
-    stored(db, case.id).status = CaseStatusEnum.APPROVED
-    db.commit()
+    legacy_approve(case.id, draft=False)  # SQL: the models refuse it without a snapshot
+    db.expire_all()
 
     assert client.post(f"/api/ner/extract/{case.id}").status_code == 400
     assert client.delete(f"/api/review/case/{case.id}").status_code == 400

@@ -153,13 +153,14 @@ def test_client_supplied_text_leaves_existing_entities_unchanged(client, db, cas
     assert _entity_rows(db, case.id) == before
 
 
-@pytest.mark.parametrize("case_id", ["not-a-uuid", "00000000-0000-4000-8000-000000000000"],
+@pytest.mark.parametrize("case_id, status", [("not-a-uuid", 400),
+                                             ("00000000-0000-4000-8000-000000000000", 404)],
                          ids=["malformed case ID", "unknown case"])
-def test_client_supplied_text_is_refused_whatever_the_case_id(client, counting_extractor, case_id):
+def test_client_supplied_text_is_refused_whatever_the_case_id(client, counting_extractor, case_id, status):
+    """The case-officer check (services/case_access.py) answers first; nothing runs."""
     response = _extract(client, case_id, json={"text": "Other text."})
 
-    assert response.status_code == 422
-    assert "current stored transcript" in response.json()["detail"]
+    assert response.status_code == status
     assert counting_extractor == []
 
 

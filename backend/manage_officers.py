@@ -10,6 +10,8 @@ configured by DATABASE_URL (as the application uses it):
     python manage_officers.py deactivate --badge MH-1234
     python manage_officers.py activate --badge MH-1234
     python manage_officers.py list
+    python manage_officers.py assign-case --case <case id> --owner MH-1234 --authorised-by MH-0001
+    python manage_officers.py assign-case --all-unowned --owner MH-1234 --authorised-by MH-0001
 
 Passwords are typed at an interactive prompt (twice, not echoed). They are
 never accepted as arguments, environment variables or piped input, and are
@@ -17,6 +19,14 @@ never printed or logged. The database must already be at the migration
 head: this tool never creates, initialises or migrates a database, and
 refuses to run otherwise. Officers are never deleted; deactivating one ends
 all of their sessions immediately.
+
+``assign-case`` makes an officer the owner of a case (services/case_access.py):
+for a case created before case ownership existed (0015_case_officers), which
+nobody can open until it has an owner, or to hand a case over when its
+owner cannot. ``--authorised-by`` names the active officer who authorised
+the change; it is recorded as the actor of the audit event
+(case.owner_transferred, via "operator"). The previous owner, if any, no
+longer works on the case.
 """
 
 import argparse
@@ -178,6 +188,46 @@ def cmd_list(args, prompt=None) -> str:
     return "\n".join(lines)
 
 
+def cmd_assign_case(args, prompt=None) -> str:
+    from uuid import UUID
+
+    from fastapi import HTTPException
+
+    from models.models import CASE_OFFICER_OWNER, Case, CaseOfficer
+    from services.case_access import transfer_ownership
+
+    owner_badge = _badge(args.owner)
+    authoriser_badge = _badge(args.authorised_by)
+    with _open_database() as db:
+        authoriser = _find(db, authoriser_badge)
+        if not authoriser.is_active:
+            raise ToolError(f"Officer {authoriser_badge} is not active. Nothing was changed.")
+        owner = _find(db, owner_badge)
+        if not owner.is_active:
+            raise ToolError(f"Officer {owner_badge} is not active. Nothing was changed.")
+        if args.all_unowned:
+            owned = db.query(CaseOfficer.case_id).filter(CaseOfficer.role == CASE_OFFICER_OWNER)
+            case_ids = [row[0] for row in db.query(Case.id).filter(~Case.id.in_(owned))
+                        .order_by(Case.created_at).all()]
+        else:
+            try:
+                case_id = UUID(args.case)
+            except ValueError:
+                raise ToolError("Invalid case ID. Nothing was changed.") from None
+            if db.get(Case, case_id) is None:
+                raise ToolError("No case with that ID. Nothing was changed.")
+            case_ids = [case_id]
+        for case_id in case_ids:
+            try:
+                transfer_ownership(db, authoriser, case_id, owner_badge, via="operator")
+            except HTTPException as exc:
+                db.rollback()
+                raise ToolError(f"Case {case_id}: {exc.detail}") from None
+    if not case_ids:
+        return "No case without an owner. Nothing was changed."
+    return f"{owner_badge} now owns {len(case_ids)} case(s); authorised by {authoriser_badge} (audited)."
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="manage_officers.py",
@@ -203,6 +253,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("list", help="List officers (never shows passwords or hashes)").set_defaults(
         handler=cmd_list)
+
+    assign = sub.add_parser("assign-case", help="Make an officer the owner of a case (audited)")
+    which = assign.add_mutually_exclusive_group(required=True)
+    which.add_argument("--case", help="Case ID")
+    which.add_argument("--all-unowned", action="store_true",
+                       help="Every case without an owner (created before case ownership existed)")
+    assign.add_argument("--owner", required=True, help="Badge ID of the new owner (active)")
+    assign.add_argument("--authorised-by", required=True,
+                        help="Badge ID of the active officer who authorised the change")
+    assign.set_defaults(handler=cmd_assign_case)
     return parser
 
 

@@ -41,6 +41,7 @@ from services.asr import AsrModelUnavailableError, AsrNotConfiguredError
 from services.case_files import (
     AUDIO_EXTENSIONS, audio_path_for_case, converted_audio_path, delete_case_and_files,
 )
+from services.case_access import add_owner
 from services.case_status import (
     APPROVED_CASE_MESSAGE, ensure_not_approved, ensure_not_processing,
 )
@@ -237,7 +238,9 @@ async def upload_audio(
     more than 0 s and at most MAX_AUDIO_DURATION_SECONDS. The client's file
     name is never stored.
 
-    The case is then created with processing status ``queued`` and the
+    The signed-in officer becomes the owner of the new case
+    (services/case_access.py). The case is then created with processing
+    status ``queued`` and the
     intake facts (declared language, consent time and officer, SHA-256,
     duration), and **202** is returned at once with ``case_id`` and
     ``processing_status``. Transcription (transcript version 1) and
@@ -279,6 +282,9 @@ async def upload_audio(
                         **_intake_values(language, officer_id, stored, probe))
         mark_queued(new_case)
         db.add(new_case)
+        # The signed-in officer owns the new case (services/case_access.py),
+        # stored with it in the same transaction
+        add_owner(db, officer, new_case)
         db.commit()
         committed = True
     except Exception as e:

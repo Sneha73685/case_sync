@@ -1,6 +1,11 @@
 /**
  * Review Page Component
- * Handles FIR review, editing, approval, and PDF download
+ * Handles the case: transcript, extraction, people, field review and
+ * approval (C12, components/FieldReviewPanel.jsx), the template FIR draft
+ * (edit, review, reject) and the PDF download.
+ *
+ * A case is approved only through field review, which stores the immutable
+ * FIR snapshot on the server. The draft's own workflow no longer approves.
  */
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
@@ -24,6 +29,7 @@ import TranscriptView from "../components/TranscriptView";
 import EntitiesPanel from "../components/EntitiesPanel";
 import PeoplePanel from "../components/PeoplePanel";
 import ExtractionWarnings from "../components/ExtractionWarnings";
+import FieldReviewPanel from "../components/FieldReviewPanel";
 import {
   useUnsavedChangesGuard,
   UnsavedChangesDialog,
@@ -168,6 +174,10 @@ function Review() {
   const [entitiesDirty, setEntitiesDirty] = useState(false);
   // The people panel holds a typed name (a new person or a rename) not saved yet
   const [peopleDirty, setPeopleDirty] = useState(false);
+  // A field decision is open in the field review panel and not recorded yet
+  const [fieldsDirty, setFieldsDirty] = useState(false);
+  // Incremented whenever the case is reloaded: the field review reloads with it
+  const [caseVersion, setCaseVersion] = useState(0);
   // The extracted information was saved on this page since the draft was
   // last generated here. Only what happened on this page is known: edits
   // made before it was opened are not detected.
@@ -196,6 +206,7 @@ function Review() {
     try {
       const fullCase = await getCaseDetail(caseId);
       loadFullCase(fullCase);
+      setCaseVersion((version) => version + 1);
       const typed = typedRef.current;
       const storedContent = fullCase.fir_draft?.content || "";
       const storedNotes = fullCase.fir_draft?.officer_notes || "";
@@ -227,6 +238,7 @@ function Review() {
     setTranscriptDirty(false);
     setEntitiesDirty(false);
     setPeopleDirty(false);
+    setFieldsDirty(false);
     setEntitiesSavedHere(false);
     refreshCase().then((loaded) => {
       if (!active) return;
@@ -434,12 +446,17 @@ function Review() {
     }
   };
 
-  // Download PDF
+  // Download PDF: the server prints the approved snapshot of an approved
+  // case, or the draft (marked as a draft) of any other case
   const handleDownloadPDF = async () => {
     try {
       setLoading(true);
-      await downloadPDF(caseId);
-      setSuccess("PDF downloaded successfully");
+      const result = await downloadPDF(caseId);
+      setSuccess(
+        result?.document === "approved-snapshot"
+          ? "Approved FIR downloaded (printed from the approved snapshot)."
+          : "Draft PDF downloaded. It is not an approved FIR.",
+      );
     } catch (error) {
       setError(error.message);
     } finally {
@@ -466,6 +483,7 @@ function Review() {
     transcriptDirty && "transcript correction",
     entitiesDirty && "extracted information",
     peopleDirty && "people and roles",
+    fieldsDirty && "field decision",
   ].filter(Boolean);
   function statusBlockedReason() {
     return unsavedWork.length > 0
@@ -474,7 +492,8 @@ function Review() {
   }
 
   const { blocker } = useUnsavedChangesGuard(
-    hasUnsavedChanges || registrationDirty || transcriptDirty || entitiesDirty || peopleDirty,
+    hasUnsavedChanges || registrationDirty || transcriptDirty || entitiesDirty || peopleDirty ||
+      fieldsDirty,
   );
 
   if (loadingLocal) {
@@ -502,7 +521,10 @@ function Review() {
     );
   }
 
-  const isApproved = firDraft?.status === "APPROVED";
+  // Approved: by field approval (the case, with its snapshot), or a draft
+  // approved before field approval existed. Either way the case is final.
+  const caseIsFinal = firDraft?.status === "APPROVED" || currentCase?.status === "APPROVED";
+  const isApproved = caseIsFinal;
   // Officer names recorded before sign-in existed have no officer ID: they
   // are free text that nobody verified, and are marked as such.
   const unverifiedRoles = [
@@ -515,7 +537,6 @@ function Review() {
 
   // Which processing steps are missing. A step is offered only when the data
   // it needs is stored, the step has not been done, and the case is not final.
-  const caseIsFinal = isApproved || currentCase?.status === "APPROVED";
   // While the recording is being processed, the server refuses these steps
   // (409): they are not offered (the processing panel says what is running)
   const canExtract = !!transcript?.text && !entities && !caseIsFinal && !processingActive;
@@ -561,7 +582,9 @@ function Review() {
                 ? "Your changes to the extracted information have not been saved. If you leave this page they will be lost."
                 : peopleDirty && !registrationDirty
                   ? "A name you typed under People and Roles has not been saved. If you leave this page it will be lost."
-                  : "Your changes to the registration details have not been saved. If you leave this page they will be lost."
+                  : fieldsDirty && !registrationDirty
+                    ? "A field decision you started has not been recorded. If you leave this page it will be lost."
+                    : "Your changes to the registration details have not been saved. If you leave this page they will be lost."
         }
       />
 
@@ -572,7 +595,9 @@ function Review() {
             <h1 className="text-3xl font-bold text-gray-900">
               Case: {caseId.substring(0, 8).toUpperCase()}
             </h1>
-            <StatusBadge status={firDraft?.status || "DRAFT"} />
+            <StatusBadge
+              status={currentCase?.status === "APPROVED" ? "APPROVED" : firDraft?.status || "DRAFT"}
+            />
             <LanguageBadge language={currentCase?.language} />
           </div>
           <p className="text-gray-600">
@@ -790,8 +815,8 @@ function Review() {
                     : "Not signed in"}
                 </p>
                 <p className="text-xs text-gray-500 mt-1">
-                  Reviews, approvals and rejections are recorded under this
-                  signed-in officer.
+                  Field decisions, approval, and reviews and rejections of
+                  the draft are recorded under this signed-in officer.
                 </p>
               </div>
 
@@ -817,9 +842,38 @@ function Review() {
               fields, never applied to the draft. Absent when there are none. */}
           <ExtractionWarnings entities={entities} />
 
+          {/* Field review and approval (C12): the only way a case is
+              approved. Reloaded with the case. */}
+          {transcript && (
+            <FieldReviewPanel
+              key={`fields-${caseId}`}
+              caseId={caseId}
+              transcriptId={transcript?.id ?? null}
+              transcriptText={transcript?.text ?? ""}
+              refreshKey={caseVersion}
+              processingActive={processingActive}
+              blockedReason={
+                unsavedWork.filter((work) => work !== "field decision").length > 0
+                  ? `Save or discard your unsaved changes first (${unsavedWork
+                      .filter((work) => work !== "field decision")
+                      .join(", ")}).`
+                  : null
+              }
+              onCaseChanged={refreshCase}
+              onEditingChange={setFieldsDirty}
+              formatDate={formatDate}
+            />
+          )}
+
           <div className="card">
             <div className="flex items-center justify-between mb-4">
-              <h3 className="text-lg font-semibold text-gray-900">FIR Draft</h3>
+              <div>
+                <h3 className="text-lg font-semibold text-gray-900">FIR Draft</h3>
+                <p className="text-xs text-gray-500">
+                  The template draft. It is never the approved FIR: approval
+                  is made in field review.
+                </p>
+              </div>
 
               {!isApproved && firDraft && (
                 <div className="flex items-center space-x-2">
@@ -989,7 +1043,7 @@ function Review() {
                   disabled={statusBlockedReason() !== null}
                   className="flex items-center space-x-3 disabled:opacity-50"
                 >
-                  {firDraft?.status === "DRAFT" && !draftStale && (
+                  {firDraft?.status === "DRAFT" && !draftStale && !caseIsFinal && (
                     <button
                       onClick={() => handleStatusUpdate("REVIEWED")}
                       className="btn btn-secondary"
@@ -998,7 +1052,7 @@ function Review() {
                     </button>
                   )}
 
-                  {firDraft?.status === "REVIEWED" && (
+                  {firDraft?.status === "REVIEWED" && !caseIsFinal && (
                     <>
                       <button
                         onClick={() => handleStatusUpdate("DRAFT")}
@@ -1012,18 +1066,13 @@ function Review() {
                       >
                         Reject FIR
                       </button>
-                      {!draftStale && (
-                        <button
-                          onClick={() => handleStatusUpdate("APPROVED")}
-                          className="btn btn-success"
-                        >
-                          Approve FIR
-                        </button>
-                      )}
+                      <span className="text-xs text-gray-600" data-testid="approval-moved">
+                        Approve the FIR in field review.
+                      </span>
                     </>
                   )}
 
-                  {firDraft?.status === "REJECTED" && (
+                  {firDraft?.status === "REJECTED" && !caseIsFinal && (
                     <>
                       <button
                         onClick={() => handleStatusUpdate("DRAFT")}
@@ -1066,8 +1115,9 @@ function Review() {
                   )}
                 </fieldset>
 
-                {/* PDF Download (needs a draft) */}
-                {firDraft && (
+                {/* PDF download: the approved FIR (printed from the
+                    snapshot by the server) once approved, else the draft */}
+                {(firDraft || caseIsFinal) && (
                 <button
                   onClick={handleDownloadPDF}
                   className="btn btn-primary flex items-center"
@@ -1085,7 +1135,7 @@ function Review() {
                       d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
                     />
                   </svg>
-                  Download PDF
+                  {caseIsFinal ? "Download approved FIR (PDF)" : "Download draft PDF"}
                 </button>
                 )}
               </div>

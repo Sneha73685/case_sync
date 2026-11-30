@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from conftest import TEST_ORIGIN, create_officer, sign_in
+from conftest import assign_officer, legacy_approve
 from fastapi.testclient import TestClient
 from sqlalchemy import text as sql
 from sqlalchemy.exc import IntegrityError
@@ -277,9 +278,8 @@ def test_whole_text_revision_of_a_transcript_without_segments(client, make_case)
 
 
 def test_revision_of_an_approved_case_is_refused(client, db, segmented):
-    case = db.get(Case, segmented)
-    case.status = CaseStatusEnum.APPROVED
-    db.commit()
+    legacy_approve(segmented, draft=False)  # SQL: the models refuse it without a snapshot
+    db.expire_all()
     before = _rows(segmented)
     response = _revise(client, segmented, base_version=1, reason="Too late",
                        segment_edits=[{"index": 0, "text": "Changed."}])
@@ -472,6 +472,7 @@ def test_a_deactivated_officer_loses_access(segmented):
 
     badge = f"C9-{uuid.uuid4().hex[:6].upper()}"
     officer_id = create_officer(badge, "c9-synthetic-password-1")
+    assign_officer(segmented, badge)
     with TestClient(app, raise_server_exceptions=False, headers={"Origin": TEST_ORIGIN}) as c:
         sign_in(c, badge, "c9-synthetic-password-1")
         assert c.get(f"/api/cases/{segmented}/audio").status_code == 200

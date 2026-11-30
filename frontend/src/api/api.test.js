@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import api, {
   DECLARED_LANGUAGES,
+  approveFields,
+  downloadPDF,
+  getApprovalPreview,
+  getFieldReview,
+  recordFieldDecision,
+  reextractFields,
   PERSON_ORIGINS,
   PERSON_ROLES,
   addPerson,
@@ -829,6 +835,84 @@ describe("recording declarations in uploads", () => {
 
       await expect(upload({ consent: true, declaredLanguage: "en" })).rejects.toMatchObject({ status: 401 });
       expect(handler).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+// ============== Field review (C12) and the approval flow ==============
+
+describe("field review requests", () => {
+  const CASE = "11111111-2222-3333-4444-555555555555";
+
+  it("reads, decides, re-extracts, previews and approves on the field routes only", async () => {
+    const seen = [];
+    useAdapter(async (config) => {
+      seen.push([config.method, config.url, config.data ? JSON.parse(config.data) : undefined, config.timeout]);
+      return { status: 200, data: { ok: config.url }, headers: {}, config };
+    });
+    const decision = { field_id: "IIF1.06A.INF_NAME", action: "accept", source_transcript_id: "t1",
+      expected_revision: null, candidate_id: "c".repeat(64) };
+
+    await getFieldReview(CASE);
+    await recordFieldDecision(CASE, decision);
+    await reextractFields(CASE);
+    await getApprovalPreview(CASE);
+    await approveFields(CASE, "a".repeat(64));
+
+    expect(seen.map(([m, u]) => [m, u])).toEqual([
+      ["get", `/fields/${CASE}`],
+      ["post", `/fields/${CASE}/decisions`],
+      ["post", `/fields/${CASE}/reextract`],
+      ["get", `/fields/${CASE}/approval`],
+      ["post", `/fields/${CASE}/approve`],
+    ]);
+    expect(seen[1][2]).toEqual(decision);
+    expect(seen[2][3]).toBe(300000); // re-extraction may load the language model
+    // The approval sends the server's hash and nothing else (no officer, no values)
+    expect(seen[4][2]).toEqual({ content_sha256: "a".repeat(64) });
+    // Approval never goes through the draft status route
+    expect(seen.some(([, u]) => u.startsWith("/review/status"))).toBe(false);
+  });
+
+  it("keeps a structured refusal (field approval not ready) and shows its message", async () => {
+    const detail = { message: "The fields cannot be approved yet. Nothing was changed.",
+      blocked_by: ["undecided_fields"], undecided: [{ field_id: "IIF1.01.DISTRICT", label: "District" }],
+      needs_review: [] };
+    const error = await toApiError(httpError(422, { detail }));
+    expect(error.message).toBe(detail.message);
+    expect(error.status).toBe(422);
+    expect(error.detail).toEqual(detail);
+  });
+
+  it("a plain refusal has no structured detail", async () => {
+    const error = await toApiError(httpError(409, { detail: "Reload the fields." }));
+    expect(error.detail).toBe(null);
+    expect(error.message).toBe("Reload the fields.");
+  });
+});
+
+describe("PDF download", () => {
+  it("reports which document the server produced", async () => {
+    globalThis.URL.createObjectURL = vi.fn(() => "blob:x");
+    globalThis.URL.revokeObjectURL = vi.fn();
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    useAdapter(async (config) => ({
+      status: 200, data: new Blob(["%PDF"]), config,
+      headers: { "content-disposition": "attachment; filename=FIR_x.pdf",
+        "x-casesync-document": "approved-snapshot" },
+    }));
+    const result = await downloadPDF("11111111-2222-3333-4444-555555555555");
+    expect(result).toEqual({ success: true, filename: "FIR_x.pdf", document: "approved-snapshot" });
+    click.mockRestore();
+  });
+
+  it("shows the server's refusal of an approved case without a snapshot", async () => {
+    const body = { detail: "This case is approved but has no approved FIR snapshot, so an approved FIR PDF cannot be produced." };
+    useAdapter((config) => {
+      throw httpError(409, body, config);
+    });
+    await expect(downloadPDF("11111111-2222-3333-4444-555555555555")).rejects.toMatchObject({
+      status: 409, message: body.detail,
     });
   });
 });

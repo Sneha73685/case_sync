@@ -293,9 +293,12 @@ def test_a_snapshot_alone_makes_the_case_approved(db, case, officer):
 
 
 def test_existing_approval_states_are_still_recognised(db, case):
-    other = Case(language=LanguageEnum("en"), status=CaseStatusEnum.APPROVED)
+    other = Case(language=LanguageEnum("en"))
     db.add(other)
     db.commit()
+    from conftest import legacy_approve
+    legacy_approve(other.id, draft=False)  # an approval made before snapshots existed
+    db.expire_all()
     assert is_approved(db, other.id) and not is_approved(db, case.id)
     assert not is_approved(db, uuid.uuid4())
 

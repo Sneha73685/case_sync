@@ -467,7 +467,7 @@ def test_the_route_list_is_complete():
 
 @pytest.mark.parametrize("method, path", [r for r in _api_routes() if r not in PUBLIC_API_ROUTES])
 def test_every_application_api_route_requires_a_signed_in_officer(anon_client, method, path):
-    url = path.format(case_id=uuid.uuid4(), person_id=uuid.uuid4(), role="WITNESS")
+    url = path.format(case_id=uuid.uuid4(), person_id=uuid.uuid4(), role="WITNESS", officer_id=uuid.uuid4())
 
     response = anon_client.request(method, url, json={"content": "x", "status": "REVIEWED"})
 

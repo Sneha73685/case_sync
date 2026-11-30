@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from conftest import INTAKE_FORM
+from conftest import legacy_approve
 from fastapi import HTTPException
 
 from core.config import settings
@@ -104,8 +105,8 @@ def test_missing_audio_file_is_handled_safely(client, db, make_case, endpoint):
 
 def test_non_draft_case_and_its_audio_are_preserved(client, db, make_case):
     case = make_case()
-    case.status = CaseStatusEnum.APPROVED
-    db.commit()
+    legacy_approve(case.id, draft=False)  # SQL: the models refuse it without a snapshot
+    db.expire_all()
     audio = audio_file(case.id)
 
     for endpoint in ENDPOINTS:
@@ -466,11 +467,15 @@ def test_pdf_of_an_approved_fir_is_not_replaced_or_deleted(client, db, make_case
 
     case = with_fir(client, make_case(entities={"incident": "Synthetic incident."}))
     case_id = case.id
+    # SQL, as such rows exist in an older database (models.APPROVAL_INVARIANT)
+    from sqlalchemy import text
     if approved_on in ("case", "both"):
-        case.status = CaseStatusEnum.APPROVED
+        db.execute(text("UPDATE cases SET status = 'APPROVED' WHERE id = :id"), {"id": case_id.hex})
     if approved_on in ("draft", "both"):
-        db.query(FIRDraft).filter(FIRDraft.case_id == case_id).one().status = CaseStatusEnum.APPROVED
+        db.execute(text("UPDATE fir_drafts SET status = 'APPROVED' WHERE case_id = :id"),
+                   {"id": case_id.hex})
     db.commit()
+    db.expire_all()
     existing = pdf_file(case_id)
 
     for response in (client.post(f"/api/pdf/regenerate/{case_id}"), client.delete(f"/api/pdf/{case_id}")):
@@ -479,8 +484,9 @@ def test_pdf_of_an_approved_fir_is_not_replaced_or_deleted(client, db, make_case
 
     assert find_case_pdfs(case_id) == [str(existing)]
     assert existing.read_bytes() == b"%PDF synthetic"
-    # Downloading the approved FIR as a PDF still works
-    assert client.get(f"/api/pdf/generate/{case_id}").status_code == 200
+    # No approved snapshot: no approved PDF (M5; routes/pdf.py), and no new file
+    assert client.get(f"/api/pdf/generate/{case_id}").status_code == 409
+    assert find_case_pdfs(case_id) == [str(existing)]
     for path in find_case_pdfs(case_id):
         os.remove(path)
 

@@ -624,7 +624,9 @@ The officer must be the signed-in `Officer` object.
   roles it held are audited as removed.
 - **Other case changes:** registration changes, transcript corrections,
   extraction through `POST /api/ner/extract`, legacy FIR draft edits and status
-  changes (`/api/review/status`), case deletion and PDF generation.
+  changes (`/api/review/status`; approval there is refused and writes
+  nothing), case deletion and PDF generation. Case-officer changes are
+  audited (section 9.4).
 - **The confirmation label.** `confirmed_by_label` (person confirmation) is
   unauthenticated free text. It is copied into the snapshot's `people` as
   stored, and the snapshot does **not** mark it as unverified.
@@ -692,37 +694,109 @@ fixed-text 500. The snapshot is never repaired or rebuilt.
 - **The snapshot.** `fir_snapshots` is immutable and is the authoritative
   record of the field-approved content of a case.
 - **The draft.** The legacy FIR draft (`fir_drafts`) is a separate, template-
-  generated text with its own DRAFT → REVIEWED → APPROVED workflow. It is
-  editable until its case is approved.
-- **No link between them.** Neither is derived from the other.
+  generated text with its own DRAFT → REVIEWED / REJECTED workflow. It is
+  never approved (M5, section 9) and is editable until its case is approved.
+- **No link between them.** Neither is derived from the other. The approved
+  PDF is rendered from the snapshot only (section 9.3).
 
-## 9. PDF Integration Boundary and Known Limitation
+## 9. Approval Invariant, Legacy Route, Snapshot-Backed PDF and Case Access (M5)
 
-Implemented behaviour today:
+M4 recorded two gaps as strict xfails: the legacy draft route could approve a
+case without C12, and the PDF never read the snapshot. M5 closes both; the
+xfails are plain tests now (`tests/test_approval_route_security.py`).
 
-- **Field approval.** C12 field approval sets the case status to APPROVED and
-  stores the immutable FIR snapshot. It does not change the FIR draft.
-- **The legacy draft.** The FIR draft (`fir_drafts`) remains a separate
-  representation of the case.
-- **PDF approval marking.** `GET /api/pdf/generate/{case_id}` renders the
-  draft text. Its approval marking follows the draft's own status
-  (`fir_draft.status` in `routes/pdf.py`), not the case status or the snapshot.
-- **The consequence.** A case approved through `/api/fields/{case_id}/approve`
-  may therefore produce a PDF without the approval block.
-- **No snapshot input yet.** PDF generation has not been migrated to read the
-  C12 snapshot. No PDF code references `fir_snapshots`.
-- **The legacy approval route.** Draft approval through `PUT
-  /api/review/status/{case_id}` still exists. A case approved that way has no
-  snapshot. Afterwards, field decisions and field approval are refused,
-  because the case is approved.
+### 9.1 The approval invariant
 
-These are known integration limitations. They do not mean that the snapshot is
-mutable or invalid: the snapshot's immutability and integrity checks
-(sections 2 and 8) are independent of the PDF path.
+A case enters APPROVED only together with its immutable snapshot:
 
-**Future requirements (not implemented):**
+```
+POST /api/fields/{id}/approve
+  readiness (every required field decided, no blocking needs_review,
+             extraction usable, not processing)
+  -> rebuild the snapshot on the server, hash it, compare with the
+     reviewed content_sha256 (format-checked)
+  -> INSERT fir_snapshots, cases.status = APPROVED       (one flush)
+  -> rebuild again inside the write transaction, compare the hash again
+  -> INSERT audit_events approval.approved
+  -> COMMIT  (or roll back all of it; refusals audited separately)
+```
 
-- Evaluate using the immutable C12 snapshot as the authoritative input for the
-  PDF of a field-approved FIR.
-- Define the transition and retirement policy for the legacy draft-approval
-  route and its relation to field approval before changing either.
+- **Domain boundary.** `models.APPROVAL_INVARIANT` is checked on every flush
+  of every session (`before_flush`): setting a case to APPROVED without a
+  snapshot of that case in the same flush or already stored, or setting an
+  FIR draft to APPROVED, raises `ApprovalInvariantError` and nothing is
+  written. No route or service can approve another way, whatever it does
+  with the ORM. Rows changed by raw SQL are outside it; for those the
+  snapshot lock (`case_status.is_approved`) and the triggers of section 2
+  apply.
+- **Duplicate approval.** A second approval is refused (400): the case is
+  approved, and `fir_snapshots.case_id` is unique (a concurrent loser gets
+  the same 400 from the IntegrityError path).
+- **Failed approval.** No snapshot, no status change, no `approval.approved`
+  event; an officer-actionable refusal is audited as `approval.refused` in
+  its own transaction.
+
+### 9.2 The legacy draft route
+
+`PUT /api/review/status/{case_id}` keeps the template draft's DRAFT,
+REVIEWED and REJECTED transitions (the case page uses them) and refuses
+APPROVED with 400 ("A case is approved only through field review ...
+Nothing was changed."), before reading the draft. Order of answers: 404
+unknown case; 400 approved case (also when only the snapshot or the draft
+says so: the M4 snapshot lock); 400 approval refused; 404 no draft;
+transition rules; 409 stale draft. A case whose status is APPROVED keeps
+its "Invalid status transition" answer.
+
+Cases approved through this route before M5 (case and/or draft APPROVED, no
+snapshot, no audit event) are left as they are: final, no field approval,
+no PDF (9.3). Nothing is backfilled or changed.
+
+The frontend approves only through `/api/fields` (`FieldReviewPanel.jsx`);
+`updateCaseStatus` sends DRAFT, REVIEWED and REJECTED only.
+
+### 9.3 Snapshot-backed PDF
+
+`GET /api/pdf/generate/{case_id}` chooses its source in `routes/pdf.py`; the
+D4 renderer, its layout hooks and compatibility layer are unchanged:
+
+| Case | Source | Result |
+|---|---|---|
+| Not approved | FIR draft | Draft document, first line `NOT AN APPROVED FIR - DRAFT FOR OFFICER REVIEW ONLY (draft status: ...)`, no approval block; 404 without a draft |
+| Approved, snapshot passes `stored_snapshot`'s check | The snapshot only | `services/snapshot_document.render`: snapshot id and SHA-256, versions, the 51 fields by section with the decided value, "Not stated by the informant" or "Not decided"; rendered with status APPROVED, the approver's label and the snapshot's `approved_at` (D4 approval block) |
+| Approved, no snapshot | none | 409, fixed message; nothing rendered |
+| Approved, snapshot fails its check | none | 409, fixed message; the snapshot id is logged by `stored_snapshot` |
+
+- The draft is never read for an approved case, so later changes to it
+  cannot reach the approved PDF; the same snapshot always yields the same
+  renderer input (only the footer's generation time differs).
+- A rendering failure keeps the approval and the snapshot; logging is as
+  before (error type and location, never text). No export record exists.
+- Headers: `X-CaseSync-Document` (`approved-snapshot` or `draft`),
+  `X-CaseSync-Snapshot-Id`, `X-CaseSync-Content-SHA256`.
+- Tests: `tests/test_snapshot_pdf.py`, `tests/test_approved_pdf.py` (D3 block
+  and draft route), the D4 suites unchanged.
+
+### 9.4 Case-level authorisation
+
+`case_officers` (0015): at most one `owner` per case (its creator, until
+transferred) and any number of `assigned` officers. Only they reach the case;
+a router dependency (`services/case_access.require_case_access`) answers 404
+"Case not found", identical to an unknown case, for every route with
+`{case_id}` before the route runs. The case list and counts are filtered the
+same way. Every officer of a case may decide fields and approve. Only the
+owner assigns, removes and transfers (403 for other officers), not on an
+approved case; operators use `manage_officers.py assign-case` (also for
+cases created before 0015, which have no officers). Changes are audited
+(`case.officer_assigned`, `case.officer_unassigned`,
+`case.owner_transferred`; details are officer ids and `via` only).
+
+### 9.5 Remaining limitations
+
+- No separation of duties: the officer who decides the fields may approve.
+- The approved PDF lists the IIF-I fields; it is not the narrative template
+  and not a validated legal FIR layout.
+- Cases approved through the draft route before M5 have no snapshot and get
+  no PDF; handling them (for example an explicit re-approval procedure) is a
+  product decision.
+- Existing cases have no owner after migration 0015 and are invisible until
+  an operator assigns them.

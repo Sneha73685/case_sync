@@ -212,7 +212,9 @@ def test_the_consenting_officer_comes_from_the_session_never_the_request(
     assert response.status_code == 202
     recorded = stored(db, response.json()["case_id"]).recording_consent_by
     assert recorded is not None and recorded != test_officer_id
-    remove_case(client, db, response.json()["case_id"])
+    # The case is the other officer's (services/case_access.py): only they can delete it
+    assert client.delete(f"/api/review/case/{response.json()['case_id']}").status_code == 404
+    remove_case(other, db, response.json()["case_id"])
 
 
 def test_an_upload_without_a_session_is_refused(anon_client, db):

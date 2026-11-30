@@ -912,3 +912,14 @@ class FieldApprovalCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     content_sha256: str
+
+
+class CaseOfficerAssign(BaseModel):
+    """
+    An officer to assign to a case, or to make its owner (POST
+    /api/cases/{case_id}/officers, POST /api/cases/{case_id}/owner), by
+    badge ID. The officer acting is the signed-in officer.
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    badge_id: str = Field(..., min_length=1, max_length=64)

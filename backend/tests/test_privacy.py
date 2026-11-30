@@ -219,8 +219,9 @@ def test_fir_edit_still_refuses_approved_drafts(client, db, make_case):
 
     case = make_case(entities={"incident": "Synthetic incident."})
     assert client.post(f"/api/fir/generate/{case.id}").status_code == 200
-    draft = db.query(FIRDraft).filter(FIRDraft.case_id == case.id).one()
-    draft.status = CaseStatusEnum.APPROVED
+    # SQL: the models never approve a draft (models.APPROVAL_INVARIANT)
+    from sqlalchemy import text
+    db.execute(text("UPDATE fir_drafts SET status = 'APPROVED' WHERE case_id = :id"), {"id": case.id.hex})
     db.commit()
 
     assert client.put(f"/api/review/edit/{case.id}", json={"content": "x"}).status_code == 400

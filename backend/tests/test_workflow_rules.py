@@ -12,8 +12,9 @@ Everything here is synthetic and runs on the isolated test database.
 """
 
 import pytest
+from sqlalchemy import text
 
-from conftest import TEST_OFFICER_LABEL, officer_label
+from conftest import TEST_OFFICER_LABEL, assign_officer, legacy_approve, officer_label
 from conftest import INTAKE_FORM
 from models.models import Case, CaseStatusEnum, Entity, FIRDraft, Transcript
 
@@ -22,6 +23,9 @@ from models.models import Case, CaseStatusEnum, Entity, FIRDraft, Transcript
 OFFICER_A = TEST_OFFICER_LABEL
 
 APPROVED_DETAIL = {"detail": "This case is approved and can no longer be changed."}
+# PUT /api/review/status/{id} no longer approves (M5): routes/review.py
+from routes.review import LEGACY_APPROVAL_RETIRED_MESSAGE  # noqa: E402
+LEGACY_REFUSED = {"detail": LEGACY_APPROVAL_RETIRED_MESSAGE}
 REGISTRATION_COLUMNS = (
     "official_fir_number", "police_station", "district", "complainant_name",
     "complainant_address", "complainant_phone", "incident_date", "incident_time",
@@ -65,8 +69,13 @@ def reviewed_case(client, draft_case):
 
 
 @pytest.fixture()
-def approved_case(client, reviewed_case):
-    assert set_status(client, reviewed_case.id, "APPROVED").status_code == 200
+def approved_case(client, reviewed_case, test_officer_id):
+    """
+    A case approved through the retired draft approval, as an older
+    database holds it (case and draft APPROVED, no snapshot): the lock must
+    hold for such records too. Field-approved cases: test_approval_route_security.py.
+    """
+    legacy_approve(reviewed_case.id, approved_by=OFFICER_A, approved_by_officer_id=test_officer_id)
     return reviewed_case
 
 
@@ -117,6 +126,11 @@ PROHIBITED_ON_APPROVED = {
     "recording upload to the case": lambda c, i: c.post(
         f"/api/upload/audio/{i}", data=INTAKE_FORM, files={"file": ("synthetic.wav", b"synthetic audio", "audio/wav")}),
     "processing retry": lambda c, i: c.post(f"/api/cases/{i}/retry"),
+    # Who works on the case (services/case_access.py): not changed once approved
+    "officer assignment": lambda c, i: c.post(f"/api/cases/{i}/officers", json={"badge_id": "TEST-0001"}),
+    "officer unassignment": lambda c, i: c.delete(
+        f"/api/cases/{i}/officers/00000000-0000-0000-0000-000000000000"),
+    "ownership transfer": lambda c, i: c.post(f"/api/cases/{i}/owner", json={"badge_id": "TEST-0001"}),
 }
 
 
@@ -171,10 +185,11 @@ def test_approved_case_status_cannot_be_changed(client, db, approved_case, new_s
 @pytest.mark.parametrize("approved_on", ["case", "draft"])
 def test_lock_applies_when_only_one_of_case_and_draft_is_approved(client, db, draft_case, approved_on):
     """An inconsistent pair is treated as approved, never as editable."""
-    if approved_on == "case":
-        draft_case.status = CaseStatusEnum.APPROVED
-    else:
-        db.query(FIRDraft).filter(FIRDraft.case_id == draft_case.id).one().status = CaseStatusEnum.APPROVED
+    # Written with SQL, as such rows exist in an older database: the models
+    # refuse to approve either without a snapshot (models.APPROVAL_INVARIANT)
+    table, column = ("cases", "id") if approved_on == "case" else ("fir_drafts", "case_id")
+    db.execute(text(f"UPDATE {table} SET status = 'APPROVED' WHERE {column} = :id"),
+               {"id": draft_case.id.hex})
     db.commit()
     before = snapshot(db, draft_case.id)
 
@@ -201,10 +216,11 @@ def test_approved_case_stays_readable(client, approved_case):
     ):
         assert client.get(url).status_code == 200, url
 
-    # The approved FIR can still be downloaded as a PDF
+    # No approved FIR snapshot: no approved PDF, and never the draft instead
+    # (M5; the PDF of a field-approved case: test_snapshot_pdf.py)
+    from routes.pdf import NO_SNAPSHOT_MESSAGE
     pdf = client.get(f"/api/pdf/generate/{case_id}")
-    assert pdf.status_code == 200
-    assert pdf.content.startswith(b"%PDF")
+    assert (pdf.status_code, pdf.json()) == (409, {"detail": NO_SNAPSHOT_MESSAGE})
 
 
 def test_every_mutating_route_is_covered_by_the_approval_tests(client):
@@ -236,6 +252,9 @@ def test_every_mutating_route_is_covered_by_the_approval_tests(client):
         ("patch", "/api/review/case/{case_id}"),
         ("post", "/api/upload/audio/{case_id}"),
         ("post", "/api/cases/{case_id}/retry"),
+        ("post", "/api/cases/{case_id}/officers"),
+        ("delete", "/api/cases/{case_id}/officers/{officer_id}"),
+        ("post", "/api/cases/{case_id}/owner"),
         # People routes need a person: their approval locks are tested in
         # tests/test_case_people.py (test_approved_case_people_cannot_be_changed)
         ("post", "/api/people/{case_id}"),
@@ -299,13 +318,15 @@ def test_edited_draft_cannot_be_approved_without_a_new_review(client, db, review
     assert set_status(client, reviewed_case.id, "APPROVED").status_code == 400
     assert statuses(db, reviewed_case.id) == ("DRAFT", "DRAFT")
 
-    # Reviewed again, the current text can be approved
+    # Reviewed again: the review holds, but the draft route never approves
+    # (approval is field approval only, M5)
     assert set_status(client, reviewed_case.id, "REVIEWED").status_code == 200
-    assert set_status(client, reviewed_case.id, "APPROVED").status_code == 200
+    response = set_status(client, reviewed_case.id, "APPROVED")
+    assert (response.status_code, response.json()) == (400, LEGACY_REFUSED)
     db.expire_all()
     draft = db.query(FIRDraft).filter(FIRDraft.case_id == reviewed_case.id).one()
     assert draft.content == "Edited after review."
-    assert draft.status == CaseStatusEnum.APPROVED
+    assert draft.status == CaseStatusEnum.REVIEWED
 
 
 @pytest.mark.parametrize("route", EDIT_ROUTES)
@@ -423,6 +444,7 @@ def test_returning_a_rejected_draft_to_draft_clears_the_reviewer(client, db, rev
 def test_a_new_review_records_the_new_reviewer(client, db, reviewed_case, officer_client):
     set_status(client, reviewed_case.id, "DRAFT")
     second = officer_client("WF-SECOND", "Second Officer")
+    assign_officer(reviewed_case.id, "WF-SECOND")
 
     response = second.put(
         f"/api/review/status/{reviewed_case.id}",
@@ -435,21 +457,22 @@ def test_a_new_review_records_the_new_reviewer(client, db, reviewed_case, office
     assert str(draft.reviewed_by_officer_id) == second.get("/api/auth/me").json()["id"]
 
 
-def test_approval_keeps_the_reviewer_and_records_the_approver(
+def test_draft_approval_by_another_officer_is_refused_and_keeps_the_reviewer(
         client, db, reviewed_case, officer_client, test_officer_id):
+    """The draft route never approves (M5), whoever asks: nothing is recorded."""
     approver = officer_client("WF-APPROVER", "Approving Officer")
+    assign_officer(reviewed_case.id, "WF-APPROVER")
     response = approver.put(
         f"/api/review/status/{reviewed_case.id}",
         json={"status": "APPROVED", "officer_name": "Spoofed Name"},
     )
 
-    assert response.status_code == 200
+    assert (response.status_code, response.json()) == (400, LEGACY_REFUSED)
     draft = draft_row(db, reviewed_case.id)
     assert draft.reviewed_by == OFFICER_A
     assert draft.reviewed_by_officer_id == test_officer_id
-    assert draft.approved_by == officer_label("WF-APPROVER", "Approving Officer")
-    assert str(draft.approved_by_officer_id) == approver.get("/api/auth/me").json()["id"]
-    assert statuses(db, reviewed_case.id) == ("APPROVED", "APPROVED")
+    assert (draft.approved_by, draft.approved_by_officer_id, draft.approved_at) == (None, None, None)
+    assert statuses(db, reviewed_case.id) == ("REVIEWED", "REVIEWED")
 
 
 def test_rejection_by_another_officer_records_the_rejecter_and_keeps_the_reviewer(
@@ -458,6 +481,7 @@ def test_rejection_by_another_officer_records_the_rejecter_and_keeps_the_reviewe
     before = client.get(f"/api/fir/draft/{reviewed_case.id}").json()
     assert before["reviewed_by"] == OFFICER_A  # officer A
     rejecter = officer_client("WF-REJECTER", "Rejecting Officer")
+    assign_officer(reviewed_case.id, "WF-REJECTER")
     officer_b = officer_label("WF-REJECTER", "Rejecting Officer")
 
     response = rejecter.put(
@@ -491,9 +515,14 @@ def attribution(db, case_id):
 def test_rejection_attribution_is_kept_as_history_and_names_only_its_own_rejection(
         client, db, reviewed_case, officer_client):
     case_id = reviewed_case.id
+    assigned = set()
 
     def acting(key):
-        return officer_client(f"WF-{key}")
+        acting_client = officer_client(f"WF-{key}")
+        if key not in assigned:
+            assign_officer(case_id, f"WF-{key}")
+            assigned.add(key)
+        return acting_client
 
     def label(key):
         return officer_label(f"WF-{key}")
@@ -533,16 +562,17 @@ def test_rejection_attribution_is_kept_as_history_and_names_only_its_own_rejecti
     assert attribution(db, case_id) == ("DRAFT", None, label("E"), None)
     assert draft_row(db, case_id).reviewed_by_officer_id is None
 
-    # A new review and approval record their own officers and keep the rejection history
+    # A new review records its own officer and keeps the rejection history;
+    # the draft route then refuses an approval, recording nothing (M5)
     review_by("F")
     assert acting("G").put(f"/api/review/status/{case_id}",
-                           json={"status": "APPROVED", "officer_name": "Spoofed"}).status_code == 200
-    assert attribution(db, case_id) == ("APPROVED", label("F"), label("E"), label("G"))
+                           json={"status": "APPROVED", "officer_name": "Spoofed"}).status_code == 400
+    assert attribution(db, case_id) == ("REVIEWED", label("F"), label("E"), None)
     body = client.get(f"/api/fir/draft/{case_id}").json()
     assert body["rejected_by"] == label("E")
-    me = {key: acting(key).get("/api/auth/me").json()["id"] for key in "EFG"}
+    me = {key: acting(key).get("/api/auth/me").json()["id"] for key in "EF"}
     assert (body["reviewed_by_officer_id"], body["rejected_by_officer_id"],
-            body["approved_by_officer_id"]) == (me["F"], me["E"], me["G"])
+            body["approved_by_officer_id"]) == (me["F"], me["E"], None)
 
 
 @pytest.mark.parametrize("status", ["DRAFT", "REVIEWED", "REJECTED"])

@@ -12,6 +12,15 @@ D3: approval status, approver and approval time on an approved FIR's PDF.
   draft document unchanged. The case status never decides this.
 - Generating a PDF reads the draft and changes nothing stored.
 
+Since M5 the draft route no longer approves (approval is field approval,
+which stores the immutable snapshot), and the PDF of an approved case is
+rendered from its snapshot only (tests/test_snapshot_pdf.py). The D3
+renderer behaviour above (approval block, notice omission) is unchanged and
+is what the snapshot PDF uses. Drafts approved before M5 still exist in
+older databases (made here with conftest.legacy_approve); their approval
+values are still returned by the API, but they get no PDF: they have no
+snapshot, and the draft is never printed as an approved FIR.
+
 The checks read the document structure the renderer builds and build real
 PDFs into the temporary PDF directory of the test run. All data is synthetic.
 """
@@ -22,7 +31,9 @@ from pathlib import Path
 import pytest
 from reportlab.platypus import Paragraph
 
-from conftest import TEST_OFFICER_LABEL, officer_label
+from conftest import TEST_OFFICER_LABEL, assign_officer, legacy_approve, officer_label
+from routes.pdf import NO_SNAPSHOT_MESSAGE
+from routes.review import LEGACY_APPROVAL_RETIRED_MESSAGE
 from core.timeutils import utc_now
 from models.models import Case, CaseStatusEnum, FIRDraft
 from schemas.schemas import FIRDraftResponse
@@ -144,10 +155,19 @@ def _acting_officers(officer_client):
     _officer_client = None
 
 
+_ASSIGNED = set()
+NO_SNAPSHOT = (409, {"detail": NO_SNAPSHOT_MESSAGE})
+LEGACY_REFUSED = (400, {"detail": LEGACY_APPROVAL_RETIRED_MESSAGE})
+
+
 def set_status(client, case_id, status, officer_name="Synthetic Officer", notes=None):
     acting = client
     if officer_name in BADGES:
         acting = _officer_client(BADGES[officer_name], officer_name)
+        # The officer works on the case (services/case_access.py)
+        if (case_id, officer_name) not in _ASSIGNED:
+            assign_officer(case_id, BADGES[officer_name])
+            _ASSIGNED.add((case_id, officer_name))
     body = {"status": status, "officer_name": officer_name}
     if notes is not None:
         body["notes"] = notes
@@ -186,9 +206,17 @@ def reviewed(client, drafted):
     return drafted
 
 
+LEGACY_APPROVED_AT = datetime(2026, 11, 21, 9, 15, 30)  # naive UTC, as stored
+
+
 @pytest.fixture()
-def approved_case(client, reviewed):
-    assert set_status(client, reviewed.id, "APPROVED", "Synthetic Approver").status_code == 200
+def approved_case(client, reviewed, officer_client):
+    """Approved through the retired draft approval, as an older database holds it."""
+    officer_client(BADGES["Synthetic Approver"], "Synthetic Approver")
+    approver_id = client.get("/api/auth/me").json()["id"]  # any real officer id will do
+    from uuid import UUID
+    legacy_approve(reviewed.id, approved_by=L("Synthetic Approver"),
+                   approved_by_officer_id=UUID(approver_id), approved_at=LEGACY_APPROVED_AT)
     return reviewed
 
 
@@ -237,35 +265,29 @@ def test_notice_lines_are_exactly_the_template_lines():
 
 # ============================================================ approval time: lifecycle
 
-def test_approval_sets_approved_at_in_naive_utc(client, db, reviewed):
-    before = utc_now()
+def test_the_draft_route_no_longer_approves_or_records_an_approval_time(client, db, reviewed):
+    """M5: approval is field approval only; the draft keeps no approval values."""
     response = set_status(client, reviewed.id, "APPROVED", "Synthetic Approver")
-    after = utc_now()
 
-    assert response.status_code == 200
+    assert (response.status_code, response.json()) == LEGACY_REFUSED
     fir = draft_row(db, reviewed.id)
-    assert fir.approved_at is not None
-    assert fir.approved_at.tzinfo is None  # stored as naive UTC (D1)
-    assert before <= fir.approved_at <= after
-    assert fir.approved_by == L("Synthetic Approver")
-    assert fir.reviewed_by == L("Synthetic Reviewer")  # the review the approval rests on is kept
+    assert (fir.status, fir.approved_at, fir.approved_by, fir.approved_by_officer_id) == (
+        CaseStatusEnum.REVIEWED, None, None, None)
+    assert fir.reviewed_by == L("Synthetic Reviewer")
 
 
-def test_approval_without_an_officer_name_records_the_time_and_the_signed_in_officer(
-        client, db, reviewed, test_officer_id):
-    """No name in the request: the approver is still the signed-in officer."""
-    assert set_status(client, reviewed.id, "APPROVED", officer_name=None).status_code == 200
+def test_a_refused_draft_approval_without_an_officer_name_records_nothing(client, db, reviewed):
+    assert set_status(client, reviewed.id, "APPROVED", officer_name=None).status_code == 400
 
     fir = draft_row(db, reviewed.id)
-    assert fir.approved_at is not None
-    assert fir.approved_by == TEST_OFFICER_LABEL
-    assert fir.approved_by_officer_id == test_officer_id
+    assert (fir.approved_at, fir.approved_by, fir.approved_by_officer_id) == (None, None, None)
 
 
 def test_api_returns_approved_at_as_utc_with_z(client, db, approved_case):
     body = client.get(f"/api/fir/draft/{approved_case.id}").json()
     stored_value = draft_row(db, approved_case.id).approved_at
 
+    assert stored_value == LEGACY_APPROVED_AT
     assert body["approved_at"].endswith("Z")
     parsed = datetime.fromisoformat(body["approved_at"].replace("Z", "+00:00"))
     assert parsed.replace(tzinfo=None) == stored_value  # the same instant, not shifted
@@ -288,17 +310,14 @@ def test_unapproved_draft_returns_null(client, drafted):
 
 def test_historical_approval_without_a_time_stays_null(client, db, reviewed):
     """A draft approved before the time was recorded: NULL, never filled in from another field."""
-    fir = draft_row(db, reviewed.id)
-    case = case_row(db, reviewed.id)  # loaded first: case_row expires pending changes
-    fir.status = CaseStatusEnum.APPROVED
-    fir.approved_by = "Historical Approver"
-    case.status = CaseStatusEnum.APPROVED
-    db.commit()
+    legacy_approve(reviewed.id, approved_by="Historical Approver", approved_at=None)
 
     body = client.get(f"/api/fir/draft/{reviewed.id}").json()
     assert body["approved_at"] is None
     assert body["status"] == "APPROVED"
-    assert client.get(f"/api/pdf/generate/{reviewed.id}").status_code == 200
+    # No snapshot: no approved PDF (M5), and nothing is filled in
+    response = client.get(f"/api/pdf/generate/{reviewed.id}")
+    assert (response.status_code, response.json()) == NO_SNAPSHOT
     assert draft_row(db, reviewed.id).approved_at is None
 
 
@@ -322,17 +341,16 @@ def test_refused_approval_sets_nothing(client, db, drafted):
     assert (fir.approved_at, fir.approved_by) == (None, None)
 
 
-def test_approval_after_an_earlier_rejection_records_this_approval(client, db, reviewed):
+def test_a_refused_draft_approval_after_an_earlier_rejection_records_nothing(client, db, reviewed):
     assert set_status(client, reviewed.id, "REJECTED", "Synthetic Rejecter", "Synthetic reason.").status_code == 200
     assert set_status(client, reviewed.id, "DRAFT").status_code == 200
     assert set_status(client, reviewed.id, "REVIEWED", "Second Reviewer").status_code == 200
-    before = utc_now()
-    assert set_status(client, reviewed.id, "APPROVED", "Synthetic Approver").status_code == 200
+    assert set_status(client, reviewed.id, "APPROVED", "Synthetic Approver").status_code == 400
 
     fir = draft_row(db, reviewed.id)
-    assert fir.approved_at >= before
+    assert fir.approved_at is None
     assert (fir.approved_by, fir.reviewed_by, fir.rejected_by) == (
-        L("Synthetic Approver"), L("Second Reviewer"), L("Synthetic Rejecter"))
+        None, L("Second Reviewer"), L("Synthetic Rejecter"))
 
 
 def test_later_requests_never_change_approved_at(client, db, approved_case):
@@ -351,7 +369,8 @@ def test_later_requests_never_change_approved_at(client, db, approved_case):
     ]
 
     assert [r.status_code for r in requests[:5]] == [400, 400, 400, 400, 400]
-    assert [r.status_code for r in requests[5:]] == [200, 200, 200]
+    # The PDF is refused (no snapshot, M5); reading still works
+    assert [r.status_code for r in requests[5:]] == [409, 200, 200]
     fir = draft_row(db, case_id)
     assert fir.approved_at == first
     assert fir.approved_by == L("Synthetic Approver")
@@ -555,38 +574,33 @@ def test_existing_service_callers_are_unchanged():
 
 
 # ============================================================ the download route
+#
+# Since M5 the route chooses the document by whether the case is approved
+# (case_status.is_approved): an approved case is printed from its snapshot
+# only (tests/test_snapshot_pdf.py); a case approved without a snapshot
+# (here: by the retired draft approval) gets no PDF at all, never its draft.
 
-def test_route_passes_the_drafts_own_status_and_approval(client, db, approved_case, captured):
+from routes.pdf import DRAFT_BANNER  # noqa: E402
+
+
+def test_route_refuses_a_draft_approved_before_snapshots(client, db, approved_case, captured):
+    """The approved draft is final but has no snapshot: refused, nothing rendered."""
     response = client.get(f"/api/pdf/generate/{approved_case.id}")
 
-    assert response.status_code == 200
-    assert response.headers["content-type"] == "application/pdf"
-    assert response.content.startswith(b"%PDF")
-    assert "attachment" in response.headers["content-disposition"]
-    fir = draft_row(db, approved_case.id)
-    kwargs = captured[-1]["kwargs"]
-    assert kwargs["status"] == CaseStatusEnum.APPROVED
-    assert kwargs["approved_by"] == L("Synthetic Approver")
-    assert kwargs["approved_at"] == fir.approved_at
-    block = block_from(captured[-1]["elements"])
-    assert block[0] == "Status: APPROVED"
-    assert block[1] == f"Approved by: {L('Synthetic Approver')}"
-    assert block[2].endswith(" UTC") and "Not recorded" not in block[2]
-    assert EN_NOTICE not in text_from(captured[-1]["elements"])
+    assert (response.status_code, response.json()) == NO_SNAPSHOT
+    assert captured == []
 
 
-def test_route_for_a_hindi_approved_case(client, db, make_case, captured):
+def test_route_refuses_a_hindi_draft_approved_before_snapshots(client, db, make_case, captured):
     case = make_case(language="hi", entities=HI_ENTITIES)
     assert client.post(f"/api/fir/generate/{case.id}").status_code == 200
     assert set_status(client, case.id, "REVIEWED", "समीक्षक").status_code == 200
-    assert set_status(client, case.id, "APPROVED", "निरीक्षक कृष्णा").status_code == 200
+    legacy_approve(case.id, approved_by=L("निरीक्षक कृष्णा"))
 
     response = client.get(f"/api/pdf/generate/{case.id}")
 
-    assert response.status_code == 200
-    block = block_from(captured[-1]["elements"])
-    assert block[:2] == ["Status: APPROVED", f"Approved by: {L('निरीक्षक कृष्णा')}"]
-    assert HI_NOTICE not in text_from(captured[-1]["elements"])
+    assert (response.status_code, response.json()) == NO_SNAPSHOT
+    assert captured == []
 
 
 @pytest.mark.parametrize("path", [[], ["REVIEWED"], ["REVIEWED", "REJECTED"]])
@@ -598,56 +612,50 @@ def test_route_for_unapproved_drafts_has_no_approval_block(client, drafted, capt
 
     assert response.status_code == 200
     assert response.content.startswith(b"%PDF")
+    assert response.headers["x-casesync-document"] == "draft"
     assert block_from(captured[-1]["elements"]) is None
-    assert EN_NOTICE in text_from(captured[-1]["elements"])
+    text = text_from(captured[-1]["elements"])
+    assert EN_NOTICE in text
+    # Marked as a draft whatever its text says (M5)
+    final_status = path[-1] if path else "DRAFT"
+    assert DRAFT_BANNER.format(status=final_status) in text
 
 
-def test_no_other_attribution_is_used_when_the_approver_is_missing(client, db, reviewed, captured):
-    """
-    Approved with no approver recorded (as a draft approved before sign-in
-    existed may be): reviewer, rejecter and notes are never shown as the
-    approver. An approval through the API always records the signed-in
-    officer, so the missing approver is set up directly in the database.
-    """
-    assert set_status(client, reviewed.id, "REJECTED", "Synthetic Rejecter", "Synthetic reason.").status_code == 200
-    assert set_status(client, reviewed.id, "DRAFT").status_code == 200
-    assert set_status(client, reviewed.id, "REVIEWED", "Synthetic Reviewer").status_code == 200
-    assert set_status(client, reviewed.id, "APPROVED", officer_name=None,
-                      notes="Approval note by Synthetic Noter.").status_code == 200
-    fir = draft_row(db, reviewed.id)
-    fir.approved_by, fir.approved_by_officer_id = None, None
-    db.commit()
-
-    assert client.get(f"/api/pdf/generate/{reviewed.id}").status_code == 200
-
-    block = block_from(captured[-1]["elements"])
-    assert block[1] == "Approved by: Not recorded"
-    for name in ("Synthetic Rejecter", "Synthetic Reviewer", "Synthetic Noter", TEST_OFFICER_LABEL):
-        assert name not in " ".join(block)
-
-
-def test_case_approved_but_draft_not_gives_the_draft_document(client, db, drafted, captured):
-    case = case_row(db, drafted.id)
-    case.status = CaseStatusEnum.APPROVED
-    db.commit()
+def test_a_draft_whose_notice_was_edited_away_is_still_marked_as_a_draft(client, db, drafted, captured):
+    content = client.get(f"/api/fir/draft/{drafted.id}").json()["content"]
+    edited = "\n".join(line for line in content.split("\n") if line != EN_NOTICE)
+    assert client.put(f"/api/fir/draft/{drafted.id}", json={"content": edited}).status_code == 200
 
     assert client.get(f"/api/pdf/generate/{drafted.id}").status_code == 200
 
+    text = text_from(captured[-1]["elements"])
+    assert EN_NOTICE not in text
+    assert DRAFT_BANNER.format(status="DRAFT") in text
     assert block_from(captured[-1]["elements"]) is None
-    assert EN_NOTICE in text_from(captured[-1]["elements"])
+
+
+def test_case_approved_but_draft_not_is_refused_not_printed_as_a_draft(client, db, drafted, captured):
+    """Was: the draft document. Now an approved case without a snapshot gets no PDF (M5)."""
+    legacy_approve(drafted.id, draft=False)
+
+    response = client.get(f"/api/pdf/generate/{drafted.id}")
+
+    assert (response.status_code, response.json()) == NO_SNAPSHOT
+    assert captured == []
     # Neither status was changed to resolve the disagreement
     assert (case_row(db, drafted.id).status, draft_row(db, drafted.id).status) == (
         CaseStatusEnum.APPROVED, CaseStatusEnum.DRAFT)
 
 
-def test_draft_approved_is_the_authority_even_if_the_case_disagrees(client, db, approved_case, captured):
-    case = case_row(db, approved_case.id)
-    case.status = CaseStatusEnum.REVIEWED
+def test_an_approved_draft_of_a_case_not_marked_approved_is_refused(client, db, approved_case, captured):
+    from sqlalchemy import text
+    db.execute(text("UPDATE cases SET status = 'REVIEWED' WHERE id = :id"), {"id": approved_case.id.hex})
     db.commit()
 
-    assert client.get(f"/api/pdf/generate/{approved_case.id}").status_code == 200
+    response = client.get(f"/api/pdf/generate/{approved_case.id}")
 
-    assert block_from(captured[-1]["elements"])[0] == "Status: APPROVED"
+    assert (response.status_code, response.json()) == NO_SNAPSHOT
+    assert captured == []
     assert (case_row(db, approved_case.id).status, draft_row(db, approved_case.id).status) == (
         CaseStatusEnum.REVIEWED, CaseStatusEnum.APPROVED)
 
@@ -658,7 +666,8 @@ def test_generating_a_pdf_changes_nothing_stored(client, db, request, fixture):
     before = stored(db, case.id)
 
     for _ in range(2):
-        assert client.get(f"/api/pdf/generate/{case.id}").status_code == 200
+        assert client.get(f"/api/pdf/generate/{case.id}").status_code == (
+            409 if fixture == "approved_case" else 200)
 
     assert stored(db, case.id) == before
 
@@ -668,4 +677,3 @@ def test_generating_a_pdf_never_approves(client, db, reviewed):
 
     fir = draft_row(db, reviewed.id)
     assert (fir.status, fir.approved_by, fir.approved_at) == (CaseStatusEnum.REVIEWED, None, None)
-    assert case_row(db, reviewed.id).status == CaseStatusEnum.REVIEWED

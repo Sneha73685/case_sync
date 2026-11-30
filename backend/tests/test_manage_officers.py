@@ -170,7 +170,7 @@ def test_a_non_interactive_terminal_is_refused(db, capsys, monkeypatch):
 
 def test_there_is_no_delete_command():
     commands = manage_officers.build_parser()._subparsers._group_actions[0].choices
-    assert set(commands) == {"create", "set-password", "deactivate", "activate", "list"}
+    assert set(commands) == {"create", "set-password", "deactivate", "activate", "list", "assign-case"}
 
 
 # ------------------------------------------------------------------ other commands
