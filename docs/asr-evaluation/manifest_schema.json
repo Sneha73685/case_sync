@@ -1,9 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "casesync-asr-evaluation/manifest-row/1.0",
+  "$id": "casesync-asr-evaluation/manifest-row/1.1",
   "title": "CaseSync ASR evaluation manifest row",
   "description": "One row of manifest.csv (UTF-8, comma-separated, header row with exactly these columns in this order). CSV cells are strings, so every field is described as a string. Filenames are bare names inside fixed directories; see dataset_specification.md.",
-  "x-version": "1.0",
+  "x-version": "1.1",
   "x-file": "manifest.csv",
   "type": "object",
   "additionalProperties": false,
@@ -24,7 +24,8 @@
     "reference_filename",
     "entity_annotation_filename",
     "annotation_status",
-    "consent_status"
+    "consent_status",
+    "cohort"
   ],
   "properties": {
     "recording_id": {
@@ -39,8 +40,8 @@
     },
     "speaker_id": {
       "type": "string",
-      "pattern": "^SPK\\d{3}$",
-      "description": "Anonymous speaker ID (SPK001-SPK008 in the full design). Never a name."
+      "pattern": "^(SPK\\d{3}|PILOT-SPK-\\d{3})$",
+      "description": "Anonymous speaker ID identifying a person, never a cohort. Never a name. Core recordings use SPK001 style IDs; a supplemental recording by a person who already has a PILOT-SPK-NNN ID keeps that ID (see allOf)."
     },
     "scenario": {
       "type": "string",
@@ -52,9 +53,12 @@
         "harassment_altercation",
         "missing_documents",
         "property_damage",
-        "witness_description"
+        "witness_description",
+        "online_payment_fraud",
+        "physical_assault",
+        "mobile_snatching"
       ],
-      "description": "Fictional scenario the speaker was asked to narrate."
+      "description": "Fictional scenario the speaker was asked to narrate. The first eight values are core scenarios, the last three supplemental scenarios (see allOf)."
     },
     "duration_seconds": {
       "type": "string",
@@ -120,6 +124,32 @@
       "type": "string",
       "enum": ["granted_local", "granted_local_and_external", "pending", "withdrawn"],
       "description": "Only the two 'granted' values are valid for a recording present in the dataset. 'granted_local_and_external' additionally authorizes sending the audio to a named external ASR provider."
+    },
+    "cohort": {
+      "type": "string",
+      "enum": ["core", "supplemental"],
+      "description": "Evaluation cohort, stated explicitly and never inferred from the ID. core: the fixed 24-recording design, IDs 001-008. supplemental: open-ended, IDs from 009. Results are reported per cohort and never pooled."
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"cohort": {"const": "core"}}, "required": ["cohort"]},
+      "then": {
+        "properties": {
+          "recording_id": {"pattern": "^CS-(HI|EN|HG)-00[1-8]$"},
+          "speaker_id": {"pattern": "^SPK\\d{3}$"},
+          "scenario": {"enum": ["theft_missing_property", "lost_mobile_phone", "vehicle_incident", "financial_fraud", "harassment_altercation", "missing_documents", "property_damage", "witness_description"]}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"cohort": {"const": "supplemental"}}, "required": ["cohort"]},
+      "then": {
+        "properties": {
+          "recording_id": {"pattern": "^CS-(HI|EN|HG)-(0(09|[1-9]\\d)|[1-9]\\d{2})$"},
+          "scenario": {"enum": ["online_payment_fraud", "physical_assault", "mobile_snatching"]}
+        }
+      }
+    }
+  ]
 }

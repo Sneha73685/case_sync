@@ -92,7 +92,7 @@ class Dataset:
                     "recording_id": rid,
                     "language": language,
                     "speaker_id": f"SPK{n:03d}",
-                    "scenario": validator.SCENARIOS[n - 1],
+                    "scenario": validator.CORE_SCENARIOS[n - 1],
                     "duration_seconds": "0.5",
                     "original_filename": original.name,
                     "normalized_filename": normalized.name,
@@ -106,6 +106,7 @@ class Dataset:
                     "entity_annotation_filename": f"{rid}.entities.json",
                     "annotation_status": "frozen",
                     "consent_status": "granted_local",
+                    "cohort": "core",
                 })
         self.save()
 
@@ -960,3 +961,246 @@ def test_format_characters_in_transcripts_are_reported_not_removed(ds, char, nam
     finding = next(f for f in report.warnings if f["code"] == "TRANSCRIPT_FORMAT_CHARS")
     assert name in finding["message"]
     assert char in target.read_text(encoding="utf-8")  # file untouched
+
+
+# ---------------------------------------------------------------------------
+# Cohorts (dataset spec 1.1): core and supplemental, pilot exclusion
+# ---------------------------------------------------------------------------
+
+def add_recording(ds, rid, *, cohort="supplemental", scenario="online_payment_fraud",
+                  speaker="PILOT-SPK-001", noise="quiet", seconds=0.5, seed=None):
+    """Add one complete, frozen recording (synthetic audio and references)."""
+    language = {"HI": "hi", "EN": "en", "HG": "hg"}[rid.split("-")[1]]
+    text, category, span = TRANSCRIPTS[language]
+    # The synthetic byte pattern repeats with the seed modulo 256; the fixture
+    # uses seeds 1-24 and 101-124, so new recordings use 40-89 and 140-189.
+    seed = seed if seed is not None else 40 + len(ds.rows) % 50
+    original = ds.root / "audio/original" / f"{rid}.wav"
+    normalized = ds.root / "audio/normalized" / f"{rid}.wav"
+    _write_wav(original, seed + 100, rate=44100, channels=2)
+    _write_wav(normalized, seed, seconds=seconds)
+    transcript = ds.root / "references/transcripts" / f"{rid}.txt"
+    transcript.write_bytes((text + "\n").encode("utf-8"))
+    start = text.index(span)
+    ds.write_entities(rid, [{
+        "entity_id": f"{rid}-E001", "recording_id": rid, "category": category,
+        "exact_text": span, "start_offset": start, "end_offset": start + len(span),
+        "normalized_value": None, "annotation_notes": "",
+    }])
+    ds.rows.append({
+        "recording_id": rid, "language": language, "speaker_id": speaker,
+        "scenario": scenario, "duration_seconds": f"{seconds:.3f}",
+        "original_filename": original.name, "normalized_filename": normalized.name,
+        "original_sha256": _sha(original), "normalized_sha256": _sha(normalized),
+        "recording_device": "synthetic generator", "noise_condition": noise,
+        "sample_rate": "44100", "channels": "2", "reference_filename": transcript.name,
+        "entity_annotation_filename": f"{rid}.entities.json",
+        "annotation_status": "frozen", "consent_status": "granted_local", "cohort": cohort,
+    })
+    ds.save()
+
+
+def add_three_supplemental(ds):
+    add_recording(ds, "CS-HG-009", scenario="online_payment_fraud")
+    add_recording(ds, "CS-EN-009", scenario="physical_assault")
+    add_recording(ds, "CS-HI-009", scenario="mobile_snatching")
+
+
+def test_core_only_full_dataset_reports_an_empty_supplemental_cohort(tmp_path):
+    full = Dataset(tmp_path / "full", per_language=8)
+    report = full.validate()
+    assert report.errors == [] and report.profile == "full"
+    assert len(report.cohorts["core"]) == 24 and report.cohorts["supplemental"] == []
+
+
+def test_core_and_supplemental_dataset_passes(ds):
+    add_three_supplemental(ds)
+    report = ds.validate()
+    assert report.errors == []
+    assert report.profile == "fallback"          # still decided by the core cohort
+    assert report.recordings == 15
+    assert sorted(report.cohorts["supplemental"]) == ["CS-EN-009", "CS-HG-009", "CS-HI-009"]
+    assert len(report.cohorts["core"]) == 12
+
+
+def test_supplemental_recordings_do_not_affect_core_balance(ds):
+    # Unbalanced supplemental noise and three extra recordings: core unaffected.
+    add_three_supplemental(ds)
+    add_recording(ds, "CS-HI-010", scenario="online_payment_fraud", noise="moderate_noise")
+    assert error_codes(ds.validate()) == set()
+    # And they never fill a gap in the core cohort.
+    ds.rows = [r for r in ds.rows if r["recording_id"] != "CS-HI-004"]
+    for rel in ("audio/original/CS-HI-004.wav", "audio/normalized/CS-HI-004.wav",
+                "references/transcripts/CS-HI-004.txt",
+                "references/entities/CS-HI-004.entities.json"):
+        ds.path(rel).unlink()
+    ds.save()
+    report = ds.validate(profile="fallback")
+    assert "MISSING_RECORDING" in error_codes(report)
+    assert any("CS-HI-004" in f["message"] for f in report.errors)
+
+
+def test_core_composition_rules_are_unchanged(tmp_path):
+    full = Dataset(tmp_path / "full", per_language=8)
+    for row in full.rows:
+        if row["language"] == "en":
+            row["noise_condition"] = "quiet"
+    full.save()
+    assert error_codes(full.validate()) == {"CORPUS_COMPOSITION"}
+
+
+@pytest.mark.parametrize("rid, cohort", [
+    ("CS-HI-008", "supplemental"), ("CS-HI-001", "supplemental"),
+    ("CS-EN-009", "core"), ("CS-HG-010", "core"),
+])
+def test_cohort_must_agree_with_the_recording_id(ds, rid, cohort):
+    ds.rows = [r for r in ds.rows if r["recording_id"] != rid]
+    scenario = "theft_missing_property" if cohort == "core" else "physical_assault"
+    speaker = "SPK001" if cohort == "core" else "PILOT-SPK-001"
+    add_recording(ds, rid, cohort=cohort, scenario=scenario, speaker=speaker)
+    assert "INVALID_COHORT" in error_codes(ds.validate())
+
+
+@pytest.mark.parametrize("value", ["Core", "pilot", "extra", "pending"])
+def test_invalid_cohort_value_fails(ds, value):
+    ds.row("CS-EN-002")["cohort"] = value
+    ds.save()
+    assert "INVALID_COHORT" in error_codes(ds.validate())
+
+
+def test_empty_cohort_fails(ds):
+    ds.row("CS-EN-002")["cohort"] = ""
+    ds.save()
+    assert "MANIFEST_EMPTY_FIELD" in error_codes(ds.validate())
+
+
+def test_duplicate_supplemental_recording_id_fails(ds):
+    add_recording(ds, "CS-HG-009")
+    add_recording(ds, "CS-HG-009", seed=900)
+    assert "DUPLICATE_RECORDING_ID" in error_codes(ds.validate())
+
+
+def test_supplemental_scenario_repeat_within_a_language_fails(ds):
+    add_recording(ds, "CS-HG-009", scenario="online_payment_fraud")
+    add_recording(ds, "CS-HG-010", scenario="online_payment_fraud")
+    assert "SUPPLEMENTAL_SCENARIO_REPEAT" in error_codes(ds.validate())
+
+
+def test_same_supplemental_scenario_in_different_languages_passes(ds):
+    add_recording(ds, "CS-HG-009", scenario="online_payment_fraud")
+    add_recording(ds, "CS-EN-009", scenario="online_payment_fraud")
+    assert error_codes(ds.validate()) == set()
+
+
+@pytest.mark.parametrize("rid, cohort, scenario, speaker", [
+    ("CS-HG-009", "supplemental", "financial_fraud", "PILOT-SPK-001"),   # core scenario
+    ("CS-EN-002", "core", "physical_assault", "SPK002"),                 # supplemental one
+])
+def test_scenario_must_belong_to_the_cohort(ds, rid, cohort, scenario, speaker):
+    if cohort == "core":
+        ds.row(rid)["scenario"] = scenario
+        ds.save()
+    else:
+        add_recording(ds, rid, cohort=cohort, scenario=scenario, speaker=speaker)
+    assert "INVALID_SCENARIO" in error_codes(ds.validate())
+
+
+def test_existing_pilot_speaker_id_is_valid_only_in_the_supplemental_cohort(ds):
+    add_recording(ds, "CS-HG-009", speaker="PILOT-SPK-001")
+    add_recording(ds, "CS-EN-009", scenario="physical_assault", speaker="SPK003")
+    assert error_codes(ds.validate()) == set()
+    ds.row("CS-EN-002")["speaker_id"] = "PILOT-SPK-001"
+    ds.save()
+    assert "INVALID_SPEAKER_ID" in error_codes(ds.validate())
+
+
+def test_supplemental_duration_above_the_hard_maximum_fails(ds):
+    add_recording(ds, "CS-HI-009", scenario="mobile_snatching", seconds=121.0)
+    report = ds.validate()
+    assert "DURATION_EXCEEDS_MAXIMUM" in error_codes(report)
+
+
+def test_documented_111_second_supplemental_recording_only_warns(ds):
+    add_recording(ds, "CS-HI-009", scenario="mobile_snatching", seconds=111.363)
+    report = ds.validate()
+    assert error_codes(report) == set()
+    assert any(f["code"] == "DURATION_OUT_OF_TARGET" and f["recording_id"] == "CS-HI-009"
+               for f in report.warnings)
+
+
+def test_core_duration_limit_is_still_a_target_warning_only(ds):
+    ds.rows = [r for r in ds.rows if r["recording_id"] != "CS-HI-001"]
+    ds.path("audio/normalized/CS-HI-001.wav").unlink()
+    ds.path("audio/original/CS-HI-001.wav").unlink()
+    add_recording(ds, "CS-HI-001", cohort="core", scenario="theft_missing_property",
+                  speaker="SPK001", seconds=121.0)
+    assert "DURATION_EXCEEDS_MAXIMUM" not in error_codes(ds.validate())
+
+
+def test_pilot_audio_in_the_manifest_fails(ds, tmp_path):
+    row = ds.row("CS-HI-001")
+    registry = tmp_path / "pilots.csv"
+    registry.write_text(
+        ",".join(validator.PILOT_REGISTRY_FIELDS) + "\n"
+        f"CS-HI-001,PILOT-SPK-001,pilot,CS-HI-001.m4a,{row['original_sha256']},,,test\n",
+        encoding="utf-8")
+    report = ds.validate(pilot_registry=registry)
+    assert "PILOT_RECORDING" in error_codes(report)
+    assert any(f["recording_id"] == "CS-HI-001" for f in report.errors)
+
+
+@pytest.mark.parametrize("content", [
+    None,                                                     # missing
+    "recording_id,speaker_id\nCS-HI-001,PILOT-SPK-001\n",     # wrong columns
+    ",".join(validator.PILOT_REGISTRY_FIELDS) + "\nCS-HI-001,SPK001,pilot,a.m4a,"
+    + "0" * 64 + ",,x\n",                                     # not a pilot speaker
+    ",".join(validator.PILOT_REGISTRY_FIELDS) + "\nCS-HI-001,PILOT-SPK-001,pilot,a.m4a,abc,,x\n",
+])
+def test_missing_or_malformed_pilot_registry_fails_closed(ds, tmp_path, content):
+    registry = tmp_path / "pilots.csv"
+    if content is not None:
+        registry.write_text(content, encoding="utf-8")
+    assert "PILOT_REGISTRY_INVALID" in error_codes(ds.validate(pilot_registry=registry))
+
+
+def test_published_pilot_registry_lists_the_two_pilot_recordings():
+    hashes = validator.load_pilot_registry(validator.DEFAULT_PILOT_REGISTRY)
+    assert sorted(set(hashes.values())) == ["CS-HI-001", "CS-HI-002"]
+    assert len(hashes) == 4                       # original and standardized audio each
+    with validator.DEFAULT_PILOT_REGISTRY.open(encoding="utf-8", newline="") as handle:
+        records = list(csv.DictReader(handle))
+    assert {(r["speaker_id"], r["dataset_role"]) for r in records} == {("PILOT-SPK-001", "pilot")}
+
+
+def test_cohort_reports_are_separate(ds, tmp_path, capsys):
+    add_three_supplemental(ds)
+    report = ds.validate()
+    cohorts = report.to_dict()["cohorts"]
+    assert cohorts["core"]["recordings"] == 12
+    assert cohorts["supplemental"] == {
+        "recordings": 3, "recording_ids": ["CS-EN-009", "CS-HG-009", "CS-HI-009"]}
+    assert not set(cohorts["core"]["recording_ids"]) & set(
+        cohorts["supplemental"]["recording_ids"])
+    text = report.to_text()
+    assert "core cohort: 12" in text and "supplemental cohort: 3" in text
+
+
+def test_cohort_rules_in_the_published_schema_match_the_validator():
+    import re as _re
+    schema = json.loads((TOOL_DIR / "manifest_schema.json").read_text(encoding="utf-8"))
+    assert schema["x-version"] == validator.DATASET_SPEC_VERSION == "1.1"
+    assert schema["properties"]["cohort"]["enum"] == list(validator.COHORTS)
+    rules = {rule["if"]["properties"]["cohort"]["const"]: rule["then"]["properties"]
+             for rule in schema["allOf"]}
+    assert rules["core"]["scenario"]["enum"] == list(validator.CORE_SCENARIOS)
+    assert rules["supplemental"]["scenario"]["enum"] == list(validator.SUPPLEMENTAL_SCENARIOS)
+    core_id = _re.compile(rules["core"]["recording_id"]["pattern"])
+    supp_id = _re.compile(rules["supplemental"]["recording_id"]["pattern"])
+    for n in range(0, 1000):
+        rid = f"CS-HI-{n:03d}"
+        assert bool(core_id.match(rid)) == (validator.cohort_id_problem("core", rid) is None
+                                            and n >= 1)
+        assert bool(supp_id.match(rid)) == (n >= 9)
+    speaker = _re.compile(schema["properties"]["speaker_id"]["pattern"])
+    assert speaker.match("PILOT-SPK-001") and speaker.match("SPK001")
+    assert _re.compile(rules["core"]["speaker_id"]["pattern"]).match("PILOT-SPK-001") is None

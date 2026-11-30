@@ -11,7 +11,8 @@ validator, an intake tool and their tests. Nothing here is imported by the CaseS
 
 | File | Purpose |
 |---|---|
-| `dataset_specification.md` | Corpus design, storage layout, manifest, freeze process, quality control, privacy and consent |
+| `dataset_specification.md` | Corpus design (core and supplemental cohorts, pilot exclusion), storage layout, manifest, freeze process, quality control, privacy and consent |
+| `pilot_recordings.csv` | Pilot recordings (audio SHA-256) that the intake and validator never accept as dataset recordings |
 | `annotation_guidelines.md` | How annotators write reference transcripts and entity annotations |
 | `benchmark_normalization.md` | Versioned text normalization and metrics policy (`casesync-asr-norm` 1.0) |
 | `manifest_schema.json` | JSON Schema for one row of `manifest.csv` |
@@ -27,9 +28,9 @@ Recording preparation (templates and plans; no participant has been recorded):
 | File | Purpose |
 |---|---|
 | `participant_information_and_consent.md` | Participant information sheet and consent form template, with fields the project owner must complete |
-| `fictional_scenario_bank.md` | Eight fictional complaint-style scenarios (SCN-01 to SCN-08) with language notes and entity coverage |
+| `fictional_scenario_bank.md` | Fictional complaint-style scenarios: core SCN-01 to SCN-08 with language notes and entity coverage, and supplemental SCN-09 to SCN-11 |
 | `recording_instructions.md` | Participant-facing instructions for making and handing over recordings |
-| `recording_coverage_matrix.csv` | Which speaker records which scenario in which language and noise condition |
+| `recording_coverage_matrix.csv` | Which speaker records which scenario in which language and noise condition, and each recording's cohort; unconfirmed metadata is `pending` and blocks formal intake |
 | `recording_preparation_checklist.md` | Project-owner checklist from consent to hand-over for annotation |
 
 Policies fixed for the initial benchmark:

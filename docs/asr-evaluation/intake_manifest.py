@@ -26,8 +26,9 @@ import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Mapping, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
+import dataset_validator as spec
 import intake_fs as fs
 
 MANIFEST_TEMP_NAME = ".manifest.csv.intake-tmp"
@@ -44,6 +45,21 @@ class ManifestError(Exception):
     """The manifest or the coverage matrix cannot be used safely."""
 
 
+# The only placeholder the coverage matrix accepts for metadata that has not
+# been confirmed yet. A recording with any pending field is never formally
+# accepted; any other unrecognised value makes the whole matrix unusable.
+PENDING = "pending"
+
+# Columns every matrix row must have (dataset spec 1.1)
+MATRIX_REQUIRED_COLUMNS: Tuple[str, ...] = (
+    "scenario_id", "scenario",
+    "hindi_recording_id", "hindi_speaker_id", "hindi_noise_condition",
+    "english_recording_id", "english_speaker_id", "english_noise_condition",
+    "hinglish_recording_id", "hinglish_speaker_id", "hinglish_noise_condition",
+    "entity_categories", "cohort", "max_duration_seconds",
+)
+
+
 @dataclass(frozen=True)
 class CoverageEntry:
     """One planned recording from recording_coverage_matrix.csv."""
@@ -53,6 +69,16 @@ class CoverageEntry:
     speaker_id: str
     scenario: str
     noise_condition: str
+    cohort: str = spec.COHORT_CORE
+    # A named duration exception (supplemental only): the recording may be up
+    # to this many seconds long, never more than spec.SUPPLEMENTAL_MAX_DURATION.
+    max_duration_seconds: Optional[float] = None
+
+    @property
+    def pending_fields(self) -> List[str]:
+        """Metadata of this recording that is still explicitly 'pending'."""
+        return [name for name in ("speaker_id", "noise_condition")
+                if getattr(self, name) == PENDING]
 
 
 @dataclass
@@ -80,35 +106,102 @@ def _read_capped(path: Path, limit: int, what: str) -> bytes:
     return data
 
 
+def _matrix_duration(value: str, number: int) -> Optional[float]:
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise ManifestError(
+            f"coverage matrix line {number}: max_duration_seconds must be a number") from None
+    if not spec.TARGET_DURATION_RANGE[1] < seconds <= spec.SUPPLEMENTAL_MAX_DURATION:
+        raise ManifestError(
+            f"coverage matrix line {number}: max_duration_seconds must be above the "
+            f"{spec.TARGET_DURATION_RANGE[1]:g} s target and at most the "
+            f"{spec.SUPPLEMENTAL_MAX_DURATION:g} s supplemental maximum")
+    return seconds
+
+
 def load_coverage_matrix(path: Path) -> Dict[str, CoverageEntry]:
-    """Return every planned recording, keyed by recording ID."""
+    """Return every planned recording, keyed by recording ID.
+
+    The matrix is checked as a whole; any problem raises ManifestError, so an
+    intake never starts from a plan it cannot trust:
+    - every row states its cohort ('core' or 'supplemental'), and every
+      recording ID in it agrees with that cohort, its language column and the
+      ID format; no ID appears twice and no scenario has two rows;
+    - the scenario belongs to the row's cohort;
+    - a speaker ID or noise condition is either a valid value or exactly
+      'pending' (unconfirmed); any other placeholder is refused;
+    - a duration exception (max_duration_seconds) is allowed only on a
+      supplemental row with exactly one recording.
+    """
     if path.is_symlink() or not path.is_file():
         raise ManifestError(f"coverage matrix not found: {path}")
     try:
         text = _read_capped(path, MAX_MATRIX_BYTES, "coverage matrix").decode("utf-8-sig")
-        records = list(csv.DictReader(io.StringIO(text, newline=""), strict=True))
+        reader = csv.DictReader(io.StringIO(text, newline=""), strict=True)
+        records = list(reader)
     except (OSError, UnicodeDecodeError, csv.Error) as exc:
         raise ManifestError(f"coverage matrix could not be read ({exc})") from exc
+    missing = [c for c in MATRIX_REQUIRED_COLUMNS if c not in (reader.fieldnames or ())]
+    if missing:
+        raise ManifestError(f"coverage matrix lacks the column(s) {', '.join(missing)}")
 
     entries: Dict[str, CoverageEntry] = {}
+    scenarios_seen = set()
     for number, record in enumerate(records, start=2):
+        if None in record or any(value is None for value in record.values()):
+            raise ManifestError(f"coverage matrix line {number} has a wrong number of cells")
+        cohort = record["cohort"].strip()
+        if cohort not in spec.COHORTS:
+            raise ManifestError(f"coverage matrix line {number}: cohort must be one of "
+                                f"{', '.join(spec.COHORTS)}")
+        scenario = record["scenario"].strip()
+        if scenario not in spec.SCENARIOS_BY_COHORT[cohort]:
+            raise ManifestError(f"coverage matrix line {number}: scenario is not a "
+                                f"{cohort} scenario")
+        if scenario in scenarios_seen:
+            raise ManifestError(f"coverage matrix line {number}: scenario '{scenario}' "
+                                "already has a row")
+        scenarios_seen.add(scenario)
+        max_duration = _matrix_duration(record["max_duration_seconds"], number)
+        row_entries = []
         for prefix, language in _MATRIX_LANGUAGES:
-            try:
-                entry = CoverageEntry(
-                    recording_id=record[f"{prefix}_recording_id"].strip(),
-                    language=language,
-                    speaker_id=record[f"{prefix}_speaker_id"].strip(),
-                    scenario=record["scenario"].strip(),
-                    noise_condition=record[f"{prefix}_noise_condition"].strip(),
-                )
-            except (KeyError, AttributeError) as exc:
-                raise ManifestError(
-                    f"coverage matrix line {number} lacks a required column") from exc
-            if not entry.recording_id:
+            rid = record[f"{prefix}_recording_id"].strip()
+            if not rid:
                 continue
-            if entry.recording_id in entries:
+            match = spec.RECORDING_ID_RE.match(rid)
+            if not match or match.group(1) != spec.LANGUAGES[language]:
+                raise ManifestError(f"coverage matrix line {number}: {prefix}_recording_id "
+                                    "is not a valid ID for that language")
+            problem = spec.cohort_id_problem(cohort, rid)
+            if problem:
+                raise ManifestError(f"coverage matrix line {number}: {rid}: {problem}")
+            if rid in entries:
                 raise ManifestError(
-                    f"coverage matrix lists {entry.recording_id} more than once")
+                    f"coverage matrix lists {rid} more than once")
+            speaker = record[f"{prefix}_speaker_id"].strip()
+            if speaker != PENDING and not spec.speaker_id_allowed(cohort, speaker):
+                raise ManifestError(
+                    f"coverage matrix line {number}: {rid}: speaker ID must be a valid "
+                    f"{cohort} speaker ID or '{PENDING}'")
+            noise = record[f"{prefix}_noise_condition"].strip()
+            if noise != PENDING and noise not in spec.NOISE_CONDITIONS:
+                raise ManifestError(
+                    f"coverage matrix line {number}: {rid}: noise condition must be one "
+                    f"of {', '.join(spec.NOISE_CONDITIONS)} or '{PENDING}'")
+            row_entries.append(CoverageEntry(
+                recording_id=rid, language=language, speaker_id=speaker,
+                scenario=scenario, noise_condition=noise, cohort=cohort,
+                max_duration_seconds=max_duration))
+        if max_duration is not None and (cohort != spec.COHORT_SUPPLEMENTAL
+                                         or len(row_entries) != 1):
+            raise ManifestError(
+                f"coverage matrix line {number}: a duration exception is allowed only on "
+                "a supplemental row naming exactly one recording")
+        for entry in row_entries:
             entries[entry.recording_id] = entry
     if not entries:
         raise ManifestError("coverage matrix lists no recordings")
@@ -162,8 +255,9 @@ def build_row(fields: Sequence[str], entry: CoverageEntry, *, original_filename:
               consent_status: str) -> Dict[str, str]:
     """A manifest row for a newly accepted recording.
 
-    Speaker, scenario and noise condition come from the coverage matrix. The
-    reference files do not exist yet, so annotation_status starts as 'pending'.
+    Speaker, scenario, noise condition and cohort come from the coverage
+    matrix; an entry with pending metadata is refused. The reference files do
+    not exist yet, so annotation_status starts as 'pending'.
     """
     rid = entry.recording_id
     row = {
@@ -184,7 +278,10 @@ def build_row(fields: Sequence[str], entry: CoverageEntry, *, original_filename:
         "entity_annotation_filename": f"{rid}.entities.json",
         "annotation_status": "pending",
         "consent_status": consent_status,
+        "cohort": entry.cohort,
     }
+    if entry.pending_fields:
+        raise ManifestError(f"{rid} has unconfirmed metadata and cannot be registered")
     if set(row) != set(fields):
         raise ManifestError("intake row does not match the manifest schema columns")
     return {name: row[name] for name in fields}

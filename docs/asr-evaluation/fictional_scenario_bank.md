@@ -1,17 +1,23 @@
 # Fictional Scenario Bank
 
-Version 1.1
+Version 1.2
 
-Eight made-up situations that participants narrate for the CaseSync ASR
-evaluation corpus. Each scenario is recorded once in Hindi, once in English
-and once in Hinglish, by three different speakers (see
-`recording_coverage_matrix.csv`).
+Made-up situations that participants narrate for the CaseSync ASR evaluation
+corpus.
+
+- **Core scenarios SCN-01 to SCN-08** (sections 5 onwards): each is recorded
+  once in Hindi, once in English and once in Hinglish, by three different
+  speakers (see `recording_coverage_matrix.csv`). Unchanged in version 1.2.
+- **Supplemental scenarios SCN-09 to SCN-11** (section 6, added in version
+  1.2): one recording each, in the supplemental cohort (dataset
+  specification, section 1.1).
 
 **Everything here is invented.** The people, places, shops, bank, dates and
 amounts do not refer to anyone or anything real. Any resemblance to a real
 person or place is coincidental. The dates are details of the stories, not the
-dates on which anything is recorded. No recording has been made yet; this
-document is preparation material.
+dates on which anything is recorded. No core recording has been made yet; the
+three supplemental scenarios were recorded before they were written down here
+(section 6).
 
 ## 1. How to use a scenario
 
@@ -110,6 +116,9 @@ The ISO column is for annotators, who use it as the `normalized_value` of a
 | SCN-06 | Document folder left in an auto-rickshaw | `missing_documents` | Owner |
 | SCN-07 | Shop front damaged overnight | `property_damage` | Shop owner |
 | SCN-08 | Witness to a bag snatching | `witness_description` | Witness |
+| SCN-09 | Online payment fraud (supplemental) | `online_payment_fraud` | Complainant |
+| SCN-10 | Physical assault (supplemental) | `physical_assault` | Complainant |
+| SCN-11 | Mobile phone snatching (supplemental) | `mobile_snatching` | Complainant |
 
 ### Entity coverage
 
@@ -123,6 +132,7 @@ The ISO column is for annotators, who use it as the `normalized_value` of a
 | SCN-06 | yes | yes | yes | yes | - | - | yes | yes | yes |
 | SCN-07 | yes | yes | yes | yes | - | yes | - | yes | yes |
 | SCN-08 | yes | yes | yes | yes | yes | - | yes | yes | yes |
+| SCN-09 to SCN-11 | pending: determined from each recording during annotation (section 6) |||||||||
 | **Scenarios** | 8 | 7 | 8 | 8 | 3 | 4 | 3 | 5 | 8 |
 
 Person, date, time and incident appear in every scenario because any
@@ -771,3 +781,49 @@ snatching).
 - [ ] Which way they went
 - [ ] What was taken and what happened to the woman
 - [ ] Your contact number, spoken in full
+
+## 6. Supplemental scenarios (SCN-09 to SCN-11)
+
+These three scenarios belong to the **supplemental cohort**. Unlike SCN-01 to
+SCN-08, they were **recorded before they were written down**: the dataset
+owner narrated them without a prompt from this bank. This section therefore
+records only what is known about them. It does not add details: names,
+places, dates, amounts and other facts are whatever the speaker said, and the
+annotators take them from the audio. Anything marked *not specified* is not
+part of the definition.
+
+All three were spoken by the dataset owner (speaker `PILOT-SPK-001`, dataset
+specification section 1.3). The fictional complainant is a character of the
+scenario, not the speaker.
+
+| | SCN-09 | SCN-10 | SCN-11 |
+|---|---|---|---|
+| Title | Online payment fraud | Physical assault | Mobile phone snatching |
+| Manifest value | `online_payment_fraud` | `physical_assault` | `mobile_snatching` |
+| Cohort | supplemental | supplemental | supplemental |
+| Language (recording ID) | Hinglish (CS-HG-009) | English (CS-EN-009) | Hindi (CS-HI-009) |
+| Fictional complainant | Neha Verma (नेहा वर्मा) | Arjun Mehta (अर्जुन मेहता) | Rohit Sharma (रोहित शर्मा) |
+| Narrator is | The complainant | The complainant | The complainant |
+| Related core category | `financial_fraud` (SCN-04); a separate scenario, not a repeat | none (`harassment_altercation` is verbal) | `theft_missing_property` (SCN-01); a separate scenario |
+| Duration | 78.3 s | 68.5 s | 111.4 s (named duration exception, specification section 1.1) |
+| Other fictional details | not specified | not specified | not specified |
+| Scenario date | not specified | not specified | not specified |
+| Entity coverage | pending (from the recording) | pending (from the recording) | pending (from the recording) |
+
+The Devanagari spellings of the complainant names are the reference spellings
+for annotators, in the same way as the spelling tables of sections 5 onwards.
+If the recording uses a different name, the recording is what is transcribed.
+
+### Annotation notes
+
+- These recordings did not follow this bank's prompts, so they may contain
+  details that the bank's rules would have replaced: a phone number that is
+  not in the `000` placeholder form, a real-sounding address, or a real
+  organisation. The annotator checks for this first (`annotation_guidelines.md`,
+  section 7; dataset specification section 8). A real personal detail means
+  the recording is re-recorded, not edited.
+- Hinglish (SCN-09) follows the language conventions of section 2.
+
+### Required information checklist
+
+Not defined for these scenarios: they were not recorded from a checklist.
