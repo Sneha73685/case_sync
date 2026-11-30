@@ -121,10 +121,10 @@ def _checked_extension(file: UploadFile) -> str:
 
 def _ensure_transcription_configured() -> None:
     """
-    Fail clearly (before storing anything) if speech-to-text cannot run: the
-    local model is not installed (the default engine), or the external
-    adapter is selected but not enabled or has no key. Readiness never loads
-    the model.
+    Fail clearly (before storing anything) if speech-to-text cannot run:
+    Deepgram (the default engine) is not enabled (ENABLE_EXTERNAL_ASR) or
+    has no key, or the deferred local engine, selected explicitly, has no
+    model. Nothing is sent anywhere and readiness never loads a model.
     """
     try:
         asr.get_asr_adapter().ensure_ready()
@@ -138,8 +138,8 @@ def _ensure_transcription_configured() -> None:
         )
     except AsrNotConfiguredError:
         # The configuration hint (which setting to add) stays in the server log
-        logger.warning("Audio upload refused: the external speech-to-text adapter is not enabled "
-                       "(ENABLE_EXTERNAL_ASR) or DEEPGRAM_API_KEY is not configured")
+        logger.warning("Audio upload refused: external speech-to-text (Deepgram) is not enabled "
+                       "(ENABLE_EXTERNAL_ASR=true) or DEEPGRAM_API_KEY is not configured")
         raise HTTPException(
             status_code=503,
             detail="Speech-to-text is not configured on the server, so audio cannot be transcribed."

@@ -1,11 +1,13 @@
 # ── Backend Dockerfile ──────────────────────────────────────────────────────
-# Uses Python 3.11-slim. Torch is installed CPU-only to keep the image lean.
+# Uses Python 3.11.18-slim. Torch is installed CPU-only to keep the image lean.
+# Every Python package version comes from constraints.txt (the committed
+# lock, shared with CI), so a rebuild installs the same versions.
 # The HuggingFace NER model is not in the image and is never downloaded at run
 # time: provision it once into the hf_cache volume (README, "Docker"):
 #   docker compose run --rm backend python provision_models.py
 # ─────────────────────────────────────────────────────────────────────────────
 
-FROM python:3.11-slim
+FROM python:3.11.18-slim
 
 # System deps needed by psycopg2-binary and reportlab, and ffmpeg (C7):
 # the Debian package provides both ffprobe, which checks every uploaded
@@ -27,18 +29,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 # Install Python deps first (layer cache-friendly)
-COPY requirements.txt .
+COPY requirements.txt constraints.txt ./
 
 # Install CPU-only torch separately to avoid pulling the CUDA wheel (saves ~2 GB).
-# Transformers 5 requires torch >= 2.6: below that it disables PyTorch and the
-# NER model cannot load (extraction falls back to the rules).
-RUN pip install --no-cache-dir torch==2.6.0+cpu \
+# Its version (2.6.0+cpu) is the one in constraints.txt. Transformers 5
+# requires torch >= 2.6: below that it disables PyTorch and the NER model
+# cannot load (extraction falls back to the rules). --no-deps: torch's own
+# dependencies come from PyPI in the next step, at their locked versions.
+RUN pip install --no-cache-dir --no-deps -c constraints.txt torch \
         --index-url https://download.pytorch.org/whl/cpu
 
-# This image is validated with NumPy 1.26.4. numpy is pinned in this same,
-# final pip resolution so no requirement can bring NumPy 2 in (the dev and
-# D4 environments keep their own NumPy 2 requirement in requirements-dev.txt).
-RUN pip install --no-cache-dir -r requirements.txt "numpy==1.26.4"
+# Everything else at the locked versions (including NumPy 1.26.4, the version
+# this image is validated with); pip check fails the build on any conflict.
+RUN pip install --no-cache-dir -r requirements.txt -c constraints.txt \
+    && pip check
 
 # Copy application source
 COPY . .

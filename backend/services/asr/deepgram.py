@@ -1,8 +1,9 @@
 """
-Deepgram adapter: the optional external speech-to-text engine (C8).
+Deepgram adapter: the selected speech-to-text provider (ADR-001).
 
-Disabled by default. It runs only when ASR_ENGINE=deepgram *and*
-ENABLE_EXTERNAL_ASR=true *and* DEEPGRAM_API_KEY is set (services/asr/__init__.py).
+The default engine (ASR_ENGINE=deepgram), but opt-in: it sends a recording
+only when ENABLE_EXTERNAL_ASR=true *and* DEEPGRAM_API_KEY is set
+(services/asr/__init__.py). A key alone does not enable it.
 Use it only for synthetic data, or for recordings whose consent covers an
 external provider; never for the local-only evaluation recordings (ADR-001).
 
@@ -382,6 +383,7 @@ class DeepgramAdapter(AsrAdapter):
     """
     The AsrAdapter contract over DeepgramService. Off unless
     ENABLE_EXTERNAL_ASR is true; then it also needs DEEPGRAM_API_KEY.
+    While off, transcribe() raises AsrNotConfiguredError before any request.
     """
 
     engine = "deepgram"

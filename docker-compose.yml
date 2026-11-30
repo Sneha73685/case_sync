@@ -18,6 +18,15 @@ services:
       # The browser origin of the nginx frontend; the only Origin accepted on
       # state-changing API requests. Plain HTTP: single-machine use only (README).
       CORS_ORIGINS: '["http://localhost"]'
+      # Speech-to-text: the hosted Deepgram API (ADR-001). Opt-in: no
+      # recording leaves the server unless BOTH ENABLE_EXTERNAL_ASR=true and
+      # DEEPGRAM_API_KEY are set; a key alone does nothing. Otherwise the
+      # backend starts normally and audio upload is refused with 503
+      # ("Speech-to-text is not configured"). Set both in the shell or an
+      # untracked .env beside this file (see .env.example); never put a real
+      # key in this file.
+      ASR_ENGINE: deepgram
+      ENABLE_EXTERNAL_ASR: ${ENABLE_EXTERNAL_ASR:-false}
       DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
       DEEPGRAM_API_URL: https://api.deepgram.com/v1/listen
       SUPPORTED_LANGUAGES: '["en","hi"]'

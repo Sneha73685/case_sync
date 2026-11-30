@@ -29,7 +29,8 @@ os.environ["DATABASE_URL"] = f"sqlite:///{TEST_ROOT / 'test.db'}"
 os.environ["UPLOAD_DIR"] = str(TEST_ROOT / "uploads")
 os.environ["PDF_OUTPUT_DIR"] = str(TEST_ROOT / "pdfs")
 os.environ["ASR_MODEL_CACHE_DIR"] = str(TEST_ROOT / "empty-model-cache")
-os.environ["ASR_ENGINE"] = "faster_whisper"
+# The application default engine (Deepgram), disabled: no test sends audio out
+os.environ.pop("ASR_ENGINE", None)
 os.environ["ENABLE_EXTERNAL_ASR"] = "false"
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ.pop("DEBUG", None)

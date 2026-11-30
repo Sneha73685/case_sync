@@ -27,8 +27,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Test-only Python packages (the runtime pins are already installed in the
 # base image and are not changed here). PyMuPDF is used by the validation
 # script's extraction matrix only.
-COPY requirements.txt requirements-dev.txt /tmp/d4/
-RUN pip install --no-cache-dir -r /tmp/d4/requirements-dev.txt "pymupdf>=1.26" \
+COPY requirements.txt requirements-dev.txt constraints.txt /tmp/d4/
+RUN pip install --no-cache-dir -r /tmp/d4/requirements-dev.txt -c /tmp/d4/constraints.txt \
+        "pymupdf>=1.26" \
     && pip check
 
 COPY pytest.ini /app/pytest.ini

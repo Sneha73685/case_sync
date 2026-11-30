@@ -2,11 +2,55 @@
 
 | | |
 |---|---|
-| Status | Accepted, 2026-11-23 |
-| Milestone | C3 (accelerated plan); implemented in C8 |
-| Evidence | [`docs/asr-evaluation/asr_runtime_benchmark_2026-11-23/`](../../asr-evaluation/asr_runtime_benchmark_2026-11-23/REPORT.md), produced by `scripts/measure_asr.py` |
+| Status | Amended 2026-11-30: **Deepgram selected; local Faster-Whisper deferred**. Originally accepted 2026-11-23 (local Faster-Whisper) |
+| Milestone | C3 (accelerated plan); implemented in C8; amended for deployment readiness |
+| Evidence | [`docs/asr-evaluation/asr_runtime_benchmark_2026-11-23/`](../../asr-evaluation/asr_runtime_benchmark_2026-11-23/REPORT.md), produced by `scripts/measure_asr.py` (for the original decision) |
 
-## Decision
+## Decision (amended 2026-11-30)
+
+CaseSync transcribes with the hosted **Deepgram API**, model `nova-2`, with
+`mip_opt_out=true` on every request (Deepgram's Model Improvement Program
+opt-out). The local Faster-Whisper engine is **deferred**: it is not the
+default, not a fallback, and not installed in the Docker image.
+
+External transcription is **opt-in**:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ASR_ENGINE` | `deepgram` | The engine. `faster_whisper` selects the deferred local adapter, and only when set explicitly |
+| `ENABLE_EXTERNAL_ASR` | `false` | Must be `true` before any recording is sent to Deepgram. The default in the application, in `docker-compose.yml` and in every environment example |
+| `DEEPGRAM_API_KEY` | empty | Required for transcription. Read only when a recording is transcribed, never at startup. Never logged, stored or returned |
+
+- The application starts and is ready without a key and with external ASR
+  disabled. `/health` reports `"speech_service": "deepgram"` and
+  `"speech_service_configured": false`.
+- A key alone does **not** enable transcription. Unless
+  `ENABLE_EXTERNAL_ASR=true` **and** a key is set:
+  - audio upload is refused with 503 before anything is stored;
+  - a case already queued fails with `asr_not_configured`;
+  - no request is made to Deepgram, and nothing falls back to another engine.
+- Enable it only for recordings whose consent covers an external provider.
+  It must never be used for the local-only evaluation recordings
+  (`docs/asr-evaluation/`).
+- The model and request options are fixed in `backend/services/asr/deepgram.py`,
+  not settings: `nova-2`, `smart_format`, `punctuate`, `utterances`, no
+  diarisation, the language forced from the officer's declaration, and
+  `mip_opt_out=true`.
+
+**Why.** Deepgram is the selected hosted provider for this release. The local
+engine needs a 1.6 GB model on every machine and about 2 GB of RAM per
+backend, and its accuracy on real Hindi and Hinglish complaints is not yet
+measured (H1). The opt-in flag keeps the earlier safety property: by default,
+no recording leaves the server.
+
+**What remains of the local engine.** The adapter
+(`backend/services/asr/local_whisper.py`), its tests and
+`backend/requirements-asr.txt` are kept unchanged for a later decision. They
+are reached only with an explicit `ASR_ENGINE=faster_whisper`. The sections
+below record the original 2026-11-23 decision and its evidence. They are
+history, not the current configuration.
+
+## Original decision (2026-11-23, superseded)
 
 CaseSync transcribes locally with **Faster-Whisper large-v3-turbo, int8, on
 CPU**. Model artefact: `mobiuslabsgmbh/faster-whisper-large-v3-turbo` at commit
@@ -71,7 +115,7 @@ closely (1–7% CER between engines). Hinglish was unstable in all of them.
 
   It stays the planned fallback if CPU latency becomes a problem (below).
 
-## Configuration for C8
+## Configuration for C8 (the deferred local engine)
 
 | Setting | Value |
 |---|---|

@@ -721,12 +721,26 @@ def test_mixed_through_the_pipeline_sends_hindi_to_deepgram(new_queued_case, mon
 
 # ============================================================ adapter selection
 
-def test_the_default_adapter_is_local_and_reused():
+def test_the_default_adapter_is_deepgram_disabled_and_reused():
+    """ADR-001: Deepgram is the default engine, opt-in (off until enabled)."""
     first = asr.get_asr_adapter()
-    assert isinstance(first, FasterWhisperAdapter) and first.engine == "faster-whisper"
-    assert first.cache_dir == settings.ASR_MODEL_CACHE_DIR  # the tests' empty cache
+    assert isinstance(first, DeepgramAdapter) and first.engine == "deepgram"
     assert asr.get_asr_adapter() is first
-    assert first.is_ready() is False  # no model in the test environment
+    assert first.is_ready() is False  # ENABLE_EXTERNAL_ASR is false by default
+
+
+def test_the_deferred_local_engine_is_used_only_when_selected_explicitly(monkeypatch):
+    monkeypatch.setattr(settings, "ASR_ENGINE", "faster_whisper")
+    adapter = asr.get_asr_adapter()
+    assert isinstance(adapter, FasterWhisperAdapter) and adapter.engine == "faster-whisper"
+    assert adapter.cache_dir == settings.ASR_MODEL_CACHE_DIR  # the tests' empty cache
+    assert adapter.is_ready() is False  # no model in the test environment
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_deepgram_never_falls_back_to_the_local_engine(monkeypatch, enabled):
+    monkeypatch.setattr(settings, "ENABLE_EXTERNAL_ASR", enabled)
+    assert isinstance(asr.get_asr_adapter(), DeepgramAdapter)
 
 
 @pytest.mark.parametrize("enabled, key, ready", [
@@ -749,22 +763,83 @@ def test_deepgram_is_off_unless_enabled_and_configured(monkeypatch, enabled, key
             asyncio.run(adapter.transcribe("never-read.wav", language="hi"))
 
 
-def test_external_asr_is_disabled_by_default():
+def test_deepgram_is_the_default_engine_and_external_asr_is_off_by_default():
     from core.config import Settings
     fields = Settings.model_fields
-    assert fields["ASR_ENGINE"].default == "faster_whisper"
+    assert fields["ASR_ENGINE"].default == "deepgram"
     assert fields["ENABLE_EXTERNAL_ASR"].default is False
+    assert fields["DEEPGRAM_API_KEY"].default == ""
 
 
-def test_health_reports_the_local_engine(client):
+def test_health_reports_deepgram_not_configured(client):
     body = client.get("/health").json()
-    assert (body["speech_service"], body["speech_service_configured"]) == ("faster-whisper", False)
+    assert (body["speech_service"], body["speech_service_configured"]) == ("deepgram", False)
 
 
-def test_upload_is_refused_while_the_local_model_is_not_installed(client):
+def test_upload_is_refused_while_external_asr_is_disabled(client):
     response = client.post("/api/upload/audio", data=INTAKE_FORM,
                            files={"file": ("statement.wav", b"synthetic audio", "audio/wav")})
     assert response.status_code == 503
+
+
+class _CountingSession:
+    """Stands in for aiohttp.ClientSession: counts every attempt to open one."""
+    opened = 0
+
+    def __init__(self, *args, **kwargs):
+        type(self).opened += 1
+        raise AssertionError("A Deepgram request was attempted")
+
+
+def test_an_api_key_alone_does_not_enable_deepgram(client, monkeypatch):
+    """A key without ENABLE_EXTERNAL_ASR=true: health says not configured, the
+    upload is refused with 503 storing nothing, and no request is ever made."""
+    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
+    monkeypatch.setattr(_CountingSession, "opened", 0)
+    monkeypatch.setattr(aiohttp, "ClientSession", _CountingSession)
+    before = set(Path(settings.UPLOAD_DIR).iterdir())
+
+    assert client.get("/health").json()["speech_service_configured"] is False
+    response = client.post("/api/upload/audio", data=INTAKE_FORM,
+                           files={"file": ("statement.wav", b"synthetic audio", "audio/wav")})
+
+    assert response.status_code == 503
+    assert "dg-synthetic-key-not-real" not in response.text
+    assert set(Path(settings.UPLOAD_DIR).iterdir()) == before
+    with pytest.raises(AsrNotConfiguredError):
+        asyncio.run(asr.get_asr_adapter().transcribe("never-read.wav", language="hi"))
+    assert _CountingSession.opened == 0
+
+
+def test_disabling_external_asr_stops_a_queued_case_without_any_request(new_queued_case, monkeypatch):
+    """A case queued while Deepgram was enabled, processed after it was
+    disabled: it fails with asr_not_configured and nothing is sent."""
+    monkeypatch.setattr(settings, "DEEPGRAM_API_KEY", "dg-synthetic-key-not-real")
+    monkeypatch.setattr(_CountingSession, "opened", 0)
+    monkeypatch.setattr(aiohttp, "ClientSession", _CountingSession)
+    case_id = new_queued_case(declared_language="hi")
+
+    assert asyncio.run(process_case(case_id)) == "failed"
+
+    assert _CountingSession.opened == 0
+    with SessionLocal() as session:
+        assert session.get(Case, case_id).processing_error_code == "asr_not_configured"
+        assert session.query(Transcript).filter(Transcript.case_id == case_id).count() == 0
+
+
+def test_enabled_deepgram_with_a_key_transcribes_with_mip_opt_out_and_nova_2(new_queued_case, monkeypatch):
+    requests = []
+    deepgram_adapter(monkeypatch, _deepgram_payload(), requests)  # enables it, with a synthetic key
+    case_id = new_queued_case(declared_language="en")
+
+    assert asyncio.run(process_case(case_id)) == "ready"
+
+    assert len(requests) == 1
+    assert requests[0]["mip_opt_out"] == "true" and requests[0]["model"] == "nova-2"
+    with SessionLocal() as session:
+        v1 = session.query(Transcript).filter(Transcript.case_id == case_id).one()
+        assert (v1.asr_metadata["engine"], v1.asr_metadata["model"]) == ("deepgram", "nova-2")
+        assert v1.asr_metadata["request_options"]["mip_opt_out"] == "true"
 
 
 # ============================================================ timestamps

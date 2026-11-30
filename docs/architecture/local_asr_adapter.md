@@ -1,16 +1,25 @@
 # Local ASR adapter (C8)
 
-The decision behind this component is [ADR-001](adr/001_asr_runtime.md):
-Faster-Whisper large-v3-turbo, int8, on CPU, with Deepgram kept as an optional
-external adapter that is off by default. This document describes how C8
-implements that decision, and how to run the offline real-model test.
+> **Deferred (ADR-001, amended 2026-11-30).** Deepgram is the selected
+> speech-to-text provider and the default engine (`ASR_ENGINE=deepgram`). It is
+> opt-in: nothing is sent until `ENABLE_EXTERNAL_ASR=true` and
+> `DEEPGRAM_API_KEY` are both set. The local Faster-Whisper adapter described
+> here is kept for a later decision. It runs only with an explicit
+> `ASR_ENGINE=faster_whisper`, is never a default or a fallback, and is not in
+> the Docker image. The adapter contract, assembly, guards and storage below
+> apply to both engines.
+
+The original decision behind this component is [ADR-001](adr/001_asr_runtime.md):
+Faster-Whisper large-v3-turbo, int8, on CPU. This document describes how C8
+implements it, and how to run the offline real-model test.
 
 ## Components
 
 ```
-services/pipeline.py ──▶ asr.get_asr_adapter() ──▶ FasterWhisperAdapter   (default; local, offline)
-        │                                     └──▶ DeepgramAdapter        (ASR_ENGINE=deepgram and
-        │                                                                   ENABLE_EXTERNAL_ASR=true)
+services/pipeline.py ──▶ asr.get_asr_adapter() ──▶ DeepgramAdapter        (default; transcribes only with
+        │                                     │                             ENABLE_EXTERNAL_ASR=true + key)
+        │                                     └──▶ FasterWhisperAdapter   (deferred; explicit
+        │                                                                   ASR_ENGINE=faster_whisper only)
         ▼
 services/transcript_versions.new_original_transcript()
         ──▶ transcripts (version 1, ASR_ORIGINAL) + transcript_segments
@@ -226,11 +235,12 @@ The codes from C6 are unchanged. C8 adds two:
 
 Uploads are refused with 503 while the selected adapter is not ready.
 
-## Deepgram (optional, off by default)
+## Deepgram (the default engine; opt-in)
 
-`ASR_ENGINE=deepgram` has an effect only together with `ENABLE_EXTERNAL_ASR=true`
-and `DEEPGRAM_API_KEY`. Otherwise the adapter reports `asr_not_configured` and
-uploads are refused. It never falls back to another engine.
+Deepgram (`ASR_ENGINE=deepgram`, the default) transcribes only with
+`ENABLE_EXTERNAL_ASR=true` and `DEEPGRAM_API_KEY`. Otherwise the adapter
+reports `asr_not_configured`, uploads are refused, and no request is made. It
+never falls back to another engine.
 
 It sends the forced language (`hi`, or `en-IN` for `en`) and keeps
 `mip_opt_out=true`. It builds segments from Deepgram's timed utterances, which
@@ -255,9 +265,10 @@ pip install -r requirements.txt -r requirements-asr.txt
 python -c "from huggingface_hub import snapshot_download; snapshot_download('mobiuslabsgmbh/faster-whisper-large-v3-turbo', revision='0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf')"
 ```
 
-This downloads about 1.6 GB into the Hugging Face cache. From then on the app
-only reads that cache, and `GET /health` reports `"speech_service": "faster-whisper"`
-and `"speech_service_configured": true`.
+This downloads about 1.6 GB into the Hugging Face cache. Then set
+`ASR_ENGINE=faster_whisper` (the engine is deferred and never selected
+otherwise). From then on the app only reads that cache, and `GET /health`
+reports `"speech_service": "faster-whisper"` and `"speech_service_configured": true`.
 
 ## Tests
 

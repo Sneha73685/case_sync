@@ -22,7 +22,7 @@ Background processing of a case's recording (C6).
   Nothing of the upload checks (consent, size, duration, SHA-256) is
   repeated here.
 - Transcription calls the configured ASR adapter (services/asr,
-  get_asr_adapter(): local Faster-Whisper by default, C8) with the language
+  get_asr_adapter(): Deepgram, opt-in, ADR-001) with the language
   forced from the case's declaration (hi -> hi, en -> en, mixed -> hi; a
   case recorded before declarations existed uses its stored language). Its
   result becomes transcript version 1 (ASR_ORIGINAL, no author: machine

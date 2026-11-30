@@ -36,13 +36,13 @@ class AsrError(Exception):
 
 
 class AsrNotConfiguredError(AsrError, RuntimeError):
-    """The external (Deepgram) adapter is selected but not enabled, or has no API key.
+    """The Deepgram adapter is not enabled (ENABLE_EXTERNAL_ASR) or has no API key.
     The message names the settings, never a value."""
     code = "asr_not_configured"
     retryable = False
     message = (
-        "Speech-to-text is not configured: set DEEPGRAM_API_KEY in the "
-        "backend environment to enable audio transcription."
+        "Speech-to-text is not configured: set ENABLE_EXTERNAL_ASR=true and "
+        "DEEPGRAM_API_KEY in the backend environment to enable audio transcription."
     )
 
 

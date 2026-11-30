@@ -65,14 +65,17 @@ class Settings(BaseSettings):
         "audio/x-m4a", "audio/webm", "audio/ogg"
     ]
 
-    # Speech-to-text engine (C8, docs/architecture/adr/001_asr_runtime.md).
-    # "faster_whisper": local Faster-Whisper large-v3-turbo, int8, CPU; the
-    # default, fully offline. "deepgram": the optional external adapter,
-    # used only when ENABLE_EXTERNAL_ASR is also true (and DEEPGRAM_API_KEY
-    # is set); otherwise uploads are refused as not configured.
-    ASR_ENGINE: Literal["faster_whisper", "deepgram"] = "faster_whisper"
+    # Speech-to-text engine (docs/architecture/adr/001_asr_runtime.md).
+    # "deepgram" (default): the hosted Deepgram API, the selected provider.
+    # It is opt-in: no recording is sent unless ENABLE_EXTERNAL_ASR is true
+    # AND DEEPGRAM_API_KEY is set; otherwise uploads are refused with 503 as
+    # not configured, and nothing else is tried. A key alone never enables it.
+    # "faster_whisper": the local engine, DEFERRED (ADR-001). Used only when
+    # selected explicitly; never a default or a fallback.
+    ASR_ENGINE: Literal["deepgram", "faster_whisper"] = "deepgram"
     ENABLE_EXTERNAL_ASR: bool = False
-    # The local model: pinned repository and commit, read from the local
+    # Deferred local engine only (ASR_ENGINE=faster_whisper): the model,
+    # pinned repository and commit, read from the local
     # Hugging Face cache only (never downloaded at run time). Empty
     # ASR_MODEL_CACHE_DIR = the default Hugging Face cache
     # (~/.cache/huggingface/hub, or HF_HUB_CACHE / HF_HOME).
@@ -82,9 +85,9 @@ class Settings(BaseSettings):
     # CTranslate2 CPU threads: 4 = the M5's performance cores (ADR-001)
     ASR_CPU_THREADS: int = Field(4, ge=1, le=64)
 
-    # Deepgram API settings (the optional external adapter, off by default)
-    # Optional at startup: the app must boot without it. Transcription
-    # raises a clear error when invoked without a configured key.
+    # Deepgram API settings. Optional at startup: the app must boot without
+    # them. Transcription raises a clear error when invoked while external
+    # ASR is disabled or the key is missing.
     DEEPGRAM_API_KEY: str = ""
     DEEPGRAM_API_URL: str = "https://api.deepgram.com/v1/listen"
     # Explicit limits on the Deepgram request (services/asr/deepgram.py).

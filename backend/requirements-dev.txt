@@ -3,15 +3,20 @@
 pytest>=7.4.0
 httpx>=0.25.0
 
+# Install with the committed lock (exact versions, shared with the image):
+#   pip install -r requirements-dev.txt -c constraints.txt
+
 # D4 PDF layout validation (tests/test_pdf_layout_*.py, tests/d4_pdf_tools.py):
 # independent PDF parsing, glyph outline matching, text extraction and
-# page rendering. Versions validated with: pypdf 7.1.1, fonttools 4.68.0,
-# pypdfium2 5.15.2 (PDFium 159), pdfminer.six 20260107, numpy 2.4.6.
+# page rendering. Originally validated with: pypdf 7.1.1, fonttools 4.68.0,
+# pypdfium2 5.15.2 (PDFium 159), pdfminer.six 20260107, numpy 2.4.6. The
+# tests now run with the production image's NumPy (1.26.4, constraints.txt);
+# they use only basic array operations, which NumPy 1.26 provides.
 pypdf>=7.1.1
 fonttools>=4.68.0
 pypdfium2>=5.15.2
 pdfminer.six>=20260107
-numpy>=2.0
+numpy
 
 # C10 extraction offset property tests (tests/test_extraction_*.py)
 hypothesis>=6.100

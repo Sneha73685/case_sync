@@ -100,8 +100,8 @@ def test_upload_without_key_returns_503_and_stores_nothing(client, caplog):
     )
     assert "DEEPGRAM_API_KEY" not in response.text and "model" not in response.text
     # ... which stay in the server log for the operator (the default engine
-    # is local; the test environment's model cache is empty)
-    assert "the local speech-to-text model is not installed" in caplog.text
+    # is Deepgram, which is disabled until ENABLE_EXTERNAL_ASR=true)
+    assert "ENABLE_EXTERNAL_ASR=true" in caplog.text
     assert set(os.listdir(settings.UPLOAD_DIR)) == before
 
 

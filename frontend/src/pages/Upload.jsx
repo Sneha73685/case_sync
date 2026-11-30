@@ -469,7 +469,7 @@ function Upload() {
         <h3 className="font-medium text-gray-900 mb-2">How it works</h3>
         <ol className="list-decimal list-inside space-y-2 text-sm text-gray-600">
           <li>Upload an audio recording of the complaint (Hindi, English or mixed, up to {MAX_RECORDING_MINUTES} minutes), confirm the complainant&apos;s consent and declare its language; the case page opens at once</li>
-          <li>In the background, speech recognition transcribes it in the declared language (by default the local Faster-Whisper engine on this machine; Deepgram is an optional external engine), then persons, locations and dates are extracted; the case page shows the progress</li>
+          <li>In the background, speech recognition transcribes it in the declared language (by the Deepgram speech-to-text service, when the administrator has enabled it; the recording is then sent to Deepgram), then persons, locations and dates are extracted; the case page shows the progress</li>
           <li>On the case page, check and correct the transcript</li>
           <li>Check the extracted information: it is a suggestion, not a finding</li>
           <li>Generate the FIR draft when you choose to, then review, edit and approve it</li>

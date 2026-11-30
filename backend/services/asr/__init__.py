@@ -1,18 +1,22 @@
 """
 Speech-to-text adapters (C8; decision in docs/architecture/adr/001_asr_runtime.md).
 
-    get_asr_adapter()  ->  FasterWhisperAdapter   (default: local, offline)
-                       ->  DeepgramAdapter        (only ASR_ENGINE=deepgram
-                                                   and ENABLE_EXTERNAL_ASR=true)
+    get_asr_adapter()  ->  DeepgramAdapter        (default, ASR_ENGINE=deepgram;
+                                                   transcribes only with
+                                                   ENABLE_EXTERNAL_ASR=true and
+                                                   DEEPGRAM_API_KEY)
+                       ->  FasterWhisperAdapter   (deferred; only with an explicit
+                                                   ASR_ENGINE=faster_whisper)
 
 The pipeline and the upload route call ``asr.get_asr_adapter()`` (looked up
 on this module at call time, so tests can install a fake adapter). The
 adapter for the current settings is created once and reused, so the local
 model is loaded once per process and stays resident.
 
-Selecting Deepgram without ENABLE_EXTERNAL_ASR=true does not fall back to
-anything: the Deepgram adapter reports itself not configured
-(``asr_not_configured``), and uploads are refused with 503.
+Deepgram without ENABLE_EXTERNAL_ASR=true (or without a key) does not fall
+back to anything: the Deepgram adapter reports itself not configured
+(``asr_not_configured``), uploads are refused with 503, and no request is
+ever made. The local engine is never chosen implicitly.
 """
 
 import threading
@@ -42,9 +46,10 @@ def _settings_key() -> tuple:
 
 
 def _build() -> AsrAdapter:
-    if settings.ASR_ENGINE == EXTERNAL_ENGINE:
+    if settings.ASR_ENGINE != LOCAL_ENGINE:
         from services.asr.deepgram import DeepgramAdapter
         return DeepgramAdapter()
+    # Deferred engine: only ever reached by an explicit ASR_ENGINE=faster_whisper
     from services.asr.local_whisper import FasterWhisperAdapter
     return FasterWhisperAdapter(
         model_repo=settings.ASR_MODEL_REPO, model_revision=settings.ASR_MODEL_REVISION,
